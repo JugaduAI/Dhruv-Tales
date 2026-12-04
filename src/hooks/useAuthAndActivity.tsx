@@ -1,0 +1,1160 @@
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+} from 'react';
+import type { User } from '@supabase/supabase-js';
+import { createEmptyWallet } from '../../api/_lib/coinEngine';
+import { isSupabaseConfigured, supabase } from '../lib/supabase';
+import {
+  DEFAULT_ECONOMY_SETTINGS,
+  getRemainingDailyUnlocks,
+  getTodayDateKey,
+  resolveEffectiveEpisodePrice,
+} from '../services/access/episodeAccess';
+import {
+  clearActiveSessionId,
+  getActiveSessionId,
+  registerAccountBannedHandler,
+  registerSessionReplacedHandler,
+} from '../services/api/apiClient';
+import {
+  clearLegacyDemoWalletStorage,
+  fetchPublicEconomyConfig,
+  fetchWalletBundle,
+  purchaseCoinPackageWithRazorpay,
+  unlockEpisodeWithCoinsApi,
+  type CoinRuntimeMode,
+} from '../services/coins/coinService';
+import {
+  DEFAULT_COIN_PACKAGES,
+  type CoinCheckoutReceipt,
+} from '../services/payments/PaymentProvider';
+import { RazorpayCheckoutCancelledError } from '../services/payments/razorpayClient';
+import {
+  loadPendingBannedNotice,
+  loadPendingSessionReplacedNotice,
+  logoutDeviceSession,
+  registerDeviceSession,
+  savePendingBannedNotice,
+  savePendingSessionReplacedNotice,
+  type SessionReplacedNotice,
+} from '../services/session/sessionService';
+import {
+  applySiteBrandingToDocument,
+  DEFAULT_SITE_SETTINGS,
+  fetchSiteSettings,
+  loadCachedSiteSettings,
+  saveCachedSiteSettings,
+} from '../services/siteSettings/siteSettingsService';
+import {
+  buildFallbackUserProfile,
+  computeBookmarkToggle,
+  computeInitials,
+} from '../services/supabase/activityPersistence';
+import {
+  deleteAccountAndData,
+  resendVerificationEmail,
+  signInWithEmail,
+  signInWithGoogleAccount,
+  signOutAccount,
+  signUpWithEmail,
+  syncUserProfile,
+  updateUserPreferredFormat,
+  updateUserProfileRecord,
+} from '../services/supabase/authService';
+import { fetchCatalog } from '../services/supabase/catalogService';
+import { DEFAULT_CATEGORIES } from '../services/supabase/defaultCategories';
+import {
+  deleteCreatorRequestForAccount,
+  fetchMyCreatorRequest,
+  submitCreatorRequest as submitCreatorRequestToSupabase,
+} from '../services/supabase/studioService';
+import {
+  deleteUserChoices,
+  fetchUserActivity,
+  loadGuestActivity,
+  loadLocalActivityForUser,
+  recordDailyUnlock,
+  saveGuestActivity,
+  saveListeningProgress,
+  saveLocalActivityForUser,
+  saveUserChoice,
+  toggleBookmark as toggleBookmarkInSupabase,
+  type UserActivityState,
+} from '../services/supabase/userActivityService';
+import type {
+  BookmarkEntry,
+  BookmarkTargetType,
+  Category,
+  CoinPackage,
+  CoinTransaction,
+  CoinWallet,
+  ContentLanguage,
+  Creator,
+  CreatorRequest,
+  DailyUnlockEntry,
+  EconomySettings,
+  Episode,
+  EpisodeUnlockRecord,
+  LanguageCode,
+  ListeningHistoryEntry,
+  PlaybackFormat,
+  SiteSettings,
+  Story,
+  UserChoiceEntry,
+  UserProfile,
+} from '../types';
+import { useLanguage } from './useLanguage';
+
+export interface DeviceWarningState {
+  warningCount: number;
+  maxWarnings: number;
+  activeDeviceLabel?: string;
+}
+
+export interface AccountBannedState {
+  warningCount: number;
+  banReason: string;
+  supportContact: string;
+}
+
+const DEFAULT_SUPPORT_CONTACT = 'support@dhruvtales.com';
+
+interface AppDataContextValue {
+  // Auth & Profile
+  authUser: User | null;
+  /** Backwards-compatible alias referencing the same Supabase User object. */
+  firebaseUser: User | null;
+  profile: UserProfile | null;
+  authReady: boolean;
+  isVerifiedUser: boolean;
+  creatorRequest: CreatorRequest | null;
+  deviceWarning: DeviceWarningState | null;
+  accountBanned: AccountBannedState | null;
+  sessionReplaced: SessionReplacedNotice | null;
+  dismissDeviceWarning: () => void;
+  dismissAccountBanned: () => void;
+  dismissSessionReplaced: () => void;
+  loginWithGoogle: () => Promise<void>;
+  loginWithEmail: (email: string, password: string) => Promise<void>;
+  registerWithEmail: (
+    email: string,
+    password: string,
+    displayName: string
+  ) => Promise<{ needsEmailConfirmation?: boolean }>;
+  logout: () => Promise<void>;
+  sendVerification: () => Promise<void>;
+  refreshVerificationStatus: () => Promise<boolean>;
+  updateProfile: (updates: {
+    displayName: string;
+    bio: string;
+    preferredLanguage: LanguageCode;
+    preferredFormat?: PlaybackFormat;
+  }) => Promise<void>;
+  preferredFormat: PlaybackFormat;
+  setPreferredFormat: (format: PlaybackFormat) => Promise<void>;
+  deleteAccount: () => Promise<void>;
+  submitCreatorRequest: (form: {
+    studioName: string;
+    handle: string;
+    language: ContentLanguage;
+    pitch: string;
+    sampleLink?: string;
+  }) => Promise<CreatorRequest>;
+  refreshProfileAndRequest: () => Promise<void>;
+
+  // Live Catalog
+  categories: Category[];
+  creators: Creator[];
+  stories: Story[];
+  episodes: Episode[];
+  catalogLoading: boolean;
+  catalogSource: 'supabase';
+  catalogError: string | null;
+  refreshCatalog: () => Promise<void>;
+
+  // Site Settings
+  siteSettings: SiteSettings;
+  refreshSiteSettings: () => Promise<void>;
+  applyLocalSiteSettings: (next: SiteSettings) => void;
+
+  // Star Wallet & Episode Unlocks
+  wallet: CoinWallet;
+  coinTransactions: CoinTransaction[];
+  episodeUnlocks: EpisodeUnlockRecord[];
+  coinPackages: CoinPackage[];
+  economySettings: EconomySettings;
+  walletLoading: boolean;
+  walletMode: CoinRuntimeMode;
+  refreshWallet: () => Promise<void>;
+  buyCoinPackageWithRazorpay: (
+    pkg: CoinPackage
+  ) => Promise<{
+    receipt: CoinCheckoutReceipt;
+    wallet: CoinWallet;
+    transaction?: CoinTransaction;
+  }>;
+  unlockEpisodeWithCoins: (
+    episode: Episode,
+    story?: Story | null
+  ) => Promise<{
+    unlocked: boolean;
+    alreadyUnlocked?: boolean;
+    effectivePrice: number;
+    unlock?: EpisodeUnlockRecord;
+    wallet?: CoinWallet;
+    error?: string;
+    insufficientBalance?: boolean;
+  }>;
+  isEpisodeCoinUnlocked: (episodeId: string) => boolean;
+
+  // Activity (History, Bookmarks, Daily Unlocks, Interactive Choices)
+  history: ListeningHistoryEntry[];
+  bookmarks: BookmarkEntry[];
+  dailyUnlocks: DailyUnlockEntry[];
+  userChoices: UserChoiceEntry[];
+  dailyUnlocksRemaining: number;
+  saveProgress: (
+    entry: Omit<ListeningHistoryEntry, 'id' | 'userId' | 'updatedAt'>
+  ) => Promise<void>;
+  toggleBookmark: (targetType: BookmarkTargetType, targetId: string) => Promise<boolean>;
+  isBookmarked: (targetType: BookmarkTargetType, targetId: string) => boolean;
+  claimDailyUnlock: (storyId: string, episodeId: string) => Promise<DailyUnlockEntry | undefined>;
+  recordUserChoice: (
+    entry: Omit<UserChoiceEntry, 'id' | 'userId' | 'chosenAt'>
+  ) => Promise<void>;
+  pruneStoryChoicesFromEpisode: (storyId: string, fromEpisodeId: string) => Promise<void>;
+  resetStoryChoices: (storyId: string) => Promise<void>;
+  getStoryChoices: (storyId: string) => UserChoiceEntry[];
+}
+
+const AppDataContext = createContext<AppDataContextValue | null>(null);
+
+function isAccountVerified(user: User | null): boolean {
+  if (!user) return false;
+  return Boolean(user.email_confirmed_at || user.phone);
+}
+
+export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const { lang, setLang } = useLanguage();
+
+  const [authUser, setAuthUser] = useState<User | null>(null);
+  const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [creatorRequest, setCreatorRequest] = useState<CreatorRequest | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [deviceWarning, setDeviceWarning] = useState<DeviceWarningState | null>(null);
+  const [accountBanned, setAccountBanned] = useState<AccountBannedState | null>(() => {
+    const pending = loadPendingBannedNotice();
+    return pending
+      ? {
+          warningCount: 3,
+          banReason: pending.reason,
+          supportContact: DEFAULT_SUPPORT_CONTACT,
+        }
+      : null;
+  });
+  const [sessionReplaced, setSessionReplaced] = useState<SessionReplacedNotice | null>(() =>
+    loadPendingSessionReplacedNotice()
+  );
+
+  // Live Catalog state
+  const [categories, setCategories] = useState<Category[]>(DEFAULT_CATEGORIES);
+  const [creators, setCreators] = useState<Creator[]>([]);
+  const [stories, setStories] = useState<Story[]>([]);
+  const [episodes, setEpisodes] = useState<Episode[]>([]);
+  const [catalogLoading, setCatalogLoading] = useState(true);
+  const [catalogSource] = useState<'supabase'>('supabase');
+  const [catalogError, setCatalogError] = useState<string | null>(null);
+
+  // Site Settings
+  const [siteSettings, setSiteSettings] = useState<SiteSettings>(() => loadCachedSiteSettings());
+
+  // Star Wallet & Economy state
+  const [wallet, setWallet] = useState<CoinWallet>(() => createEmptyWallet('guest'));
+  const [coinTransactions, setCoinTransactions] = useState<CoinTransaction[]>([]);
+  const [episodeUnlocks, setEpisodeUnlocks] = useState<EpisodeUnlockRecord[]>([]);
+  const [coinPackages, setCoinPackages] = useState<CoinPackage[]>(DEFAULT_COIN_PACKAGES);
+  const [economySettings, setEconomySettings] = useState<EconomySettings>(DEFAULT_ECONOMY_SETTINGS);
+  const [walletLoading, setWalletLoading] = useState(false);
+  const [walletMode, setWalletMode] = useState<CoinRuntimeMode>('supabase');
+
+  // Personal Activity state
+  const [activity, setActivity] = useState<UserActivityState>(() => loadGuestActivity());
+  const activityRef = useRef<UserActivityState>(activity);
+  activityRef.current = activity;
+
+  const langRef = useRef<LanguageCode>(lang);
+  langRef.current = lang;
+
+  const authUserRef = useRef<User | null>(authUser);
+  authUserRef.current = authUser;
+
+  const sessionRegisteredForUidRef = useRef<string | null>(null);
+
+  const isVerifiedUser = isAccountVerified(authUser);
+
+  const preferredFormat: PlaybackFormat =
+    profile?.preferredFormat === 'video' || activity.preferredFormat === 'video'
+      ? 'video'
+      : 'audio';
+
+  const forceLocalSignOut = useCallback(async () => {
+    clearActiveSessionId();
+    sessionRegisteredForUidRef.current = null;
+    try {
+      await signOutAccount();
+    } catch {
+      // Ignore sign-out errors during forced logout
+    }
+    setAuthUser(null);
+    setProfile(null);
+    setCreatorRequest(null);
+    setActivity(loadGuestActivity());
+    setWallet(createEmptyWallet('guest'));
+    setCoinTransactions([]);
+    setEpisodeUnlocks([]);
+  }, []);
+
+  const triggerSessionReplaced = useCallback(
+    (message?: string) => {
+      const msg =
+        message ||
+        'You were signed out because your account was logged in on another device.';
+      savePendingSessionReplacedNotice(msg);
+      setSessionReplaced({ message: msg, replacedAt: Date.now() });
+      void forceLocalSignOut();
+    },
+    [forceLocalSignOut]
+  );
+
+  const triggerBannedNotice = useCallback(
+    (reason?: string | null) => {
+      const msg =
+        reason?.trim() ||
+        'Your account has been suspended by an administrator. Contact support for assistance.';
+      savePendingBannedNotice(msg);
+      setAccountBanned({
+        warningCount: 3,
+        banReason: msg,
+        supportContact: DEFAULT_SUPPORT_CONTACT,
+      });
+      void forceLocalSignOut();
+    },
+    [forceLocalSignOut]
+  );
+
+  // Register global 401 SESSION_REPLACED & 403 account_banned interceptors from apiClient
+  useEffect(() => {
+    registerSessionReplacedHandler((message) => {
+      triggerSessionReplaced(message);
+    });
+    registerAccountBannedHandler((reason) => {
+      triggerBannedNotice(reason);
+    });
+    return () => {
+      registerSessionReplacedHandler(null);
+      registerAccountBannedHandler(null);
+    };
+  }, [triggerSessionReplaced, triggerBannedNotice]);
+
+  useEffect(() => {
+    clearLegacyDemoWalletStorage();
+  }, []);
+
+  const dismissDeviceWarning = useCallback(() => setDeviceWarning(null), []);
+  const dismissAccountBanned = useCallback(() => setAccountBanned(null), []);
+  const dismissSessionReplaced = useCallback(() => setSessionReplaced(null), []);
+
+  const refreshSiteSettings = useCallback(async () => {
+    const live = await fetchSiteSettings();
+    setSiteSettings(live);
+    applySiteBrandingToDocument(live);
+  }, []);
+
+  const applyLocalSiteSettings = useCallback((next: SiteSettings) => {
+    setSiteSettings(next);
+    saveCachedSiteSettings(next);
+    applySiteBrandingToDocument(next);
+  }, []);
+
+  useEffect(() => {
+    applySiteBrandingToDocument(siteSettings);
+    void refreshSiteSettings();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const refreshCatalog = useCallback(async () => {
+    setCatalogLoading(true);
+    try {
+      const [bundle, economyConfig] = await Promise.all([
+        fetchCatalog(),
+        fetchPublicEconomyConfig(),
+      ]);
+      setCategories(bundle.categories.length > 0 ? bundle.categories : DEFAULT_CATEGORIES);
+      setCreators(bundle.creators);
+      setStories(bundle.stories);
+      setEpisodes(bundle.episodes);
+      setCatalogError(bundle.error ?? null);
+      setCoinPackages(economyConfig.packages);
+      setEconomySettings(economyConfig.economySettings);
+    } finally {
+      setCatalogLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshCatalog();
+  }, [refreshCatalog]);
+
+  const loadWalletForUser = useCallback(async (user: User | null) => {
+    setWalletLoading(true);
+    try {
+      const bundle = await fetchWalletBundle(user);
+      setWallet(bundle.wallet);
+      setCoinTransactions(bundle.transactions);
+      setEpisodeUnlocks(bundle.unlocks);
+      setCoinPackages(bundle.packages);
+      setEconomySettings(bundle.economySettings);
+      setWalletMode(bundle.mode);
+    } finally {
+      setWalletLoading(false);
+    }
+  }, []);
+
+  const refreshWallet = useCallback(async () => {
+    await loadWalletForUser(authUserRef.current);
+  }, [loadWalletForUser]);
+
+  const syncGuest = useCallback(
+    (updater: Partial<UserActivityState>) => {
+      setActivity((prev) => {
+        const next: UserActivityState = {
+          ...prev,
+          ...updater,
+        };
+        if (authUserRef.current) {
+          saveLocalActivityForUser(authUserRef.current.id, next);
+        } else {
+          saveGuestActivity(next);
+        }
+        return next;
+      });
+    },
+    []
+  );
+
+  const hydrateAuthenticatedUser = useCallback(
+    async (user: User, isFreshLogin: boolean) => {
+      setAuthUser(user);
+
+      // Register single-device session on login (or if no local session ID exists yet)
+      if (isFreshLogin || sessionRegisteredForUidRef.current !== user.id || !getActiveSessionId()) {
+        sessionRegisteredForUidRef.current = user.id;
+        const regResult = await registerDeviceSession(user, {
+          forceNewSessionId: isFreshLogin,
+        });
+        if (regResult.status === 'banned') {
+          triggerBannedNotice(regResult.reason);
+          setAuthReady(true);
+          return;
+        }
+      }
+
+      try {
+        const [syncedProfile, req, remoteActivity] = await Promise.all([
+          syncUserProfile(user, langRef.current).catch(() =>
+            buildFallbackUserProfile(user, langRef.current)
+          ),
+          fetchMyCreatorRequest(user.id).catch(() => null),
+          fetchUserActivity(user.id).catch(() => null),
+        ]);
+
+        if (syncedProfile.banned || syncedProfile.isDisabled) {
+          triggerBannedNotice(syncedProfile.banReason);
+          setAuthReady(true);
+          return;
+        }
+
+        setProfile(syncedProfile);
+        setCreatorRequest(req);
+        if (syncedProfile.preferredLanguage && syncedProfile.preferredLanguage !== langRef.current) {
+          setLang(syncedProfile.preferredLanguage);
+        }
+
+        const localCache = loadLocalActivityForUser(user.id);
+        if (remoteActivity) {
+          const merged: UserActivityState = {
+            history:
+              remoteActivity.history.length > 0 || !remoteActivity.failedCollections.includes('listeningHistory')
+                ? remoteActivity.history
+                : localCache.history,
+            bookmarks:
+              remoteActivity.bookmarks.length > 0 || !remoteActivity.failedCollections.includes('bookmarks')
+                ? remoteActivity.bookmarks
+                : localCache.bookmarks,
+            dailyUnlocks:
+              remoteActivity.dailyUnlocks.length > 0 || !remoteActivity.failedCollections.includes('dailyUnlocks')
+                ? remoteActivity.dailyUnlocks
+                : localCache.dailyUnlocks,
+            userChoices:
+              remoteActivity.userChoices.length > 0 || !remoteActivity.failedCollections.includes('userChoices')
+                ? remoteActivity.userChoices
+                : localCache.userChoices,
+            preferredFormat: syncedProfile.preferredFormat ?? localCache.preferredFormat ?? 'audio',
+          };
+          setActivity(merged);
+          saveLocalActivityForUser(user.id, merged);
+        } else {
+          setActivity({
+            ...localCache,
+            preferredFormat: syncedProfile.preferredFormat ?? localCache.preferredFormat ?? 'audio',
+          });
+        }
+
+        await loadWalletForUser(user);
+      } finally {
+        setAuthReady(true);
+      }
+    },
+    [setLang, loadWalletForUser, triggerBannedNotice]
+  );
+
+  // Supabase Auth session bootstrap + live auth state listener
+  useEffect(() => {
+    if (!isSupabaseConfigured) {
+      setAuthReady(true);
+      return;
+    }
+
+    let active = true;
+
+    void supabase.auth
+      .getSession()
+      .then(({ data }) => {
+        if (!active) return;
+        const sessionUser = data.session?.user ?? null;
+        if (sessionUser) {
+          void hydrateAuthenticatedUser(sessionUser, false);
+        } else {
+          setAuthUser(null);
+          setProfile(null);
+          setCreatorRequest(null);
+          setActivity(loadGuestActivity());
+          setWallet(createEmptyWallet('guest'));
+          setCoinTransactions([]);
+          setEpisodeUnlocks([]);
+          setAuthReady(true);
+        }
+      })
+      .catch(() => {
+        if (active) setAuthReady(true);
+      });
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((event, session) => {
+      if (!active) return;
+      const nextUser = session?.user ?? null;
+
+      if (!nextUser) {
+        setAuthUser(null);
+        setProfile(null);
+        setCreatorRequest(null);
+        setActivity(loadGuestActivity());
+        setWallet(createEmptyWallet('guest'));
+        setCoinTransactions([]);
+        setEpisodeUnlocks([]);
+        setAuthReady(true);
+        return;
+      }
+
+      if (event === 'SIGNED_IN') {
+        void hydrateAuthenticatedUser(nextUser, true);
+      } else if (event === 'USER_UPDATED' || event === 'TOKEN_REFRESHED') {
+        setAuthUser(nextUser);
+      }
+    });
+
+    return () => {
+      active = false;
+      subscription.unsubscribe();
+    };
+  }, [hydrateAuthenticatedUser]);
+
+  // Real-time Supabase listener for instant ban/disable & single-device session replacement
+  useEffect(() => {
+    if (!authUser || !isSupabaseConfigured) return;
+
+    const channel = supabase
+      .channel(`user-guard-${authUser.id}`)
+      .on(
+        'postgres_changes',
+        {
+          event: 'UPDATE',
+          schema: 'public',
+          table: 'profiles',
+          filter: `id=eq.${authUser.id}`,
+        },
+        (payload) => {
+          const next = payload.new as Record<string, unknown>;
+          if (next.banned === true || next.is_disabled === true) {
+            triggerBannedNotice(typeof next.ban_reason === 'string' ? next.ban_reason : null);
+          } else {
+            setProfile((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    displayName:
+                      typeof next.display_name === 'string' ? next.display_name : prev.displayName,
+                    role:
+                      next.role === 'admin' || next.role === 'creator' || next.role === 'listener'
+                        ? next.role
+                        : prev.role,
+                    warningCount:
+                      typeof next.warning_count === 'number'
+                        ? next.warning_count
+                        : prev.warningCount,
+                  }
+                : prev
+            );
+          }
+        }
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'sessions',
+          filter: `user_id=eq.${authUser.id}`,
+        },
+        (payload) => {
+          const next = (payload.new ?? {}) as Record<string, unknown>;
+          const remoteSessionId = typeof next.session_id === 'string' ? next.session_id.trim() : '';
+          const localSessionId = getActiveSessionId();
+          if (
+            remoteSessionId &&
+            localSessionId &&
+            (remoteSessionId.startsWith('revoked_') || remoteSessionId !== localSessionId)
+          ) {
+            triggerSessionReplaced(
+              remoteSessionId.startsWith('revoked_')
+                ? 'Your session was signed out by an administrator. Please sign in again.'
+                : 'You were signed out because your account was logged in on another device.'
+            );
+          }
+        }
+      )
+      .subscribe();
+
+    return () => {
+      void supabase.removeChannel(channel);
+    };
+  }, [authUser, triggerBannedNotice, triggerSessionReplaced]);
+
+  const loginWithGoogle = useCallback(async () => {
+    await signInWithGoogleAccount();
+  }, []);
+
+  const loginWithEmail = useCallback(async (email: string, password: string) => {
+    await signInWithEmail(email, password);
+  }, []);
+
+  const registerWithEmail = useCallback(
+    async (email: string, password: string, displayName: string) => {
+      const result = await signUpWithEmail(email, password, displayName, langRef.current);
+      return { needsEmailConfirmation: result.needsEmailConfirmation };
+    },
+    []
+  );
+
+  const logout = useCallback(async () => {
+    const current = authUserRef.current;
+    await logoutDeviceSession(current);
+    sessionRegisteredForUidRef.current = null;
+    await signOutAccount();
+    setAuthUser(null);
+    setProfile(null);
+    setCreatorRequest(null);
+    setActivity(loadGuestActivity());
+    setWallet(createEmptyWallet('guest'));
+    setCoinTransactions([]);
+    setEpisodeUnlocks([]);
+  }, []);
+
+  const sendVerification = useCallback(async () => {
+    const email = authUserRef.current?.email ?? profile?.email;
+    if (!email) {
+      throw new Error('No email address is attached to this account.');
+    }
+    await resendVerificationEmail(email);
+  }, [profile?.email]);
+
+  const refreshVerificationStatus = useCallback(async () => {
+    const { data } = await supabase.auth.getUser();
+    if (data.user) {
+      setAuthUser(data.user);
+      return isAccountVerified(data.user);
+    }
+    return false;
+  }, []);
+
+  const updateProfile = useCallback(
+    async (updates: {
+      displayName: string;
+      bio: string;
+      preferredLanguage: LanguageCode;
+      preferredFormat?: PlaybackFormat;
+    }) => {
+      if (!authUser) throw new Error('You must be signed in to update your profile.');
+      const trimmedName = updates.displayName.trim();
+      const trimmedBio = updates.bio.trim();
+      await updateUserProfileRecord(authUser.id, {
+        displayName: trimmedName,
+        bio: trimmedBio,
+        preferredLanguage: updates.preferredLanguage,
+        preferredFormat: updates.preferredFormat,
+      });
+      setLang(updates.preferredLanguage);
+      setProfile((prev) =>
+        prev
+          ? {
+              ...prev,
+              displayName: trimmedName,
+              bio: trimmedBio,
+              preferredLanguage: updates.preferredLanguage,
+              preferredFormat: updates.preferredFormat ?? prev.preferredFormat,
+              avatarInitials: computeInitials(trimmedName),
+            }
+          : prev
+      );
+      if (updates.preferredFormat) {
+        syncGuest({ preferredFormat: updates.preferredFormat });
+      }
+    },
+    [authUser, setLang, syncGuest]
+  );
+
+  const setPreferredFormat = useCallback(
+    async (format: PlaybackFormat) => {
+      syncGuest({ preferredFormat: format });
+      setProfile((prev) => (prev ? { ...prev, preferredFormat: format } : prev));
+      if (authUser) {
+        try {
+          await updateUserPreferredFormat(authUser.id, format);
+        } catch (err) {
+          console.warn('Could not persist preferredFormat to Supabase:', err);
+        }
+      }
+    },
+    [authUser, syncGuest]
+  );
+
+  const deleteAccount = useCallback(async () => {
+    const current = authUserRef.current;
+    if (!current) return;
+    await logoutDeviceSession(current);
+    await deleteCreatorRequestForAccount(current.id).catch(() => undefined);
+    await deleteAccountAndData(current);
+    sessionRegisteredForUidRef.current = null;
+    setAuthUser(null);
+    setProfile(null);
+    setCreatorRequest(null);
+    setActivity(loadGuestActivity());
+    setWallet(createEmptyWallet('guest'));
+    setCoinTransactions([]);
+    setEpisodeUnlocks([]);
+  }, []);
+
+  const buyCoinPackageWithRazorpay = useCallback(
+    async (coinPackage: CoinPackage) => {
+      const result = await purchaseCoinPackageWithRazorpay(authUser, coinPackage, {
+        name: profile?.displayName,
+        email: profile?.email ?? authUser?.email ?? undefined,
+      });
+      if (result.cancelled) {
+        throw new RazorpayCheckoutCancelledError();
+      }
+      if (!result.ok || !result.wallet) {
+        throw new Error(result.error ?? 'Payment verification failed.');
+      }
+
+      setWallet(result.wallet);
+      setWalletMode(result.mode);
+      if (result.transaction) {
+        setCoinTransactions((prev) => [
+          result.transaction!,
+          ...prev.filter((t) => t.id !== result.transaction!.id),
+        ]);
+      }
+
+      const baseCoins = Math.max(0, Math.floor(coinPackage.coins));
+      const bonusCoins = Math.max(0, Math.floor(coinPackage.bonusCoins));
+      const totalCoins = baseCoins + bonusCoins;
+      const receipt: CoinCheckoutReceipt = {
+        provider: 'razorpay',
+        receiptId: result.paymentId ?? result.transaction?.id ?? `rzp_${Date.now()}`,
+        packageId: coinPackage.id,
+        packageName: coinPackage.name,
+        baseCoins,
+        bonusCoins,
+        coinsCredited: totalCoins,
+        totalCoins,
+        priceInr: Math.max(0, coinPackage.priceInr),
+        isSimulated: false,
+        completedAt: Date.now(),
+        message: result.alreadyProcessed
+          ? 'This payment was already processed and credited to your wallet.'
+          : `Verified via Razorpay — credited ${totalCoins} Stars to your wallet.`,
+      };
+
+      return {
+        receipt,
+        wallet: result.wallet,
+        transaction: result.transaction,
+      };
+    },
+    [authUser, profile?.displayName, profile?.email]
+  );
+
+  const unlockEpisodeWithCoins = useCallback(
+    async (episode: Episode, story?: Story | null) => {
+      const effectivePrice = resolveEffectiveEpisodePrice(episode, story);
+      const result = await unlockEpisodeWithCoinsApi(authUser, episode, story);
+      if (result.ok) {
+        if (result.wallet) {
+          setWallet(result.wallet);
+        }
+        setWalletMode(result.mode);
+        if (result.transaction) {
+          setCoinTransactions((prev) => [
+            result.transaction!,
+            ...prev.filter((t) => t.id !== result.transaction!.id),
+          ]);
+        }
+        if (result.unlock) {
+          setEpisodeUnlocks((prev) => [
+            result.unlock!,
+            ...prev.filter((u) => u.episodeId !== result.unlock!.episodeId),
+          ]);
+        }
+        return {
+          unlocked: true,
+          alreadyUnlocked: result.alreadyUnlocked,
+          effectivePrice,
+          unlock: result.unlock,
+          wallet: result.wallet,
+        };
+      }
+      return {
+        unlocked: false,
+        effectivePrice,
+        error: result.error,
+        insufficientBalance: result.insufficientBalance,
+      };
+    },
+    [authUser]
+  );
+
+  const isEpisodeCoinUnlocked = useCallback(
+    (episodeId: string) => episodeUnlocks.some((u) => u.episodeId === episodeId),
+    [episodeUnlocks]
+  );
+
+  const saveProgress = useCallback(
+    async (entry: Omit<ListeningHistoryEntry, 'id' | 'userId' | 'updatedAt'>) => {
+      const uid = authUser?.id ?? 'guest';
+      const now = Date.now();
+      const id = `${uid}_${entry.episodeId}`.slice(0, 128);
+      const localEntry: ListeningHistoryEntry = {
+        ...entry,
+        id,
+        userId: uid,
+        updatedAt: now,
+      };
+
+      const nextHistory = [
+        localEntry,
+        ...activityRef.current.history.filter((h) => h.episodeId !== entry.episodeId),
+      ].sort((a, b) => b.updatedAt - a.updatedAt);
+
+      syncGuest({ history: nextHistory });
+
+      if (authUser) {
+        try {
+          await saveListeningProgress(authUser.id, {
+            ...entry,
+            storyOwnerUid: entry.storyOwnerUid,
+          });
+        } catch (err) {
+          console.warn('Could not persist listening progress:', err);
+        }
+      }
+    },
+    [authUser, syncGuest]
+  );
+
+  const toggleBookmark = useCallback(
+    async (targetType: BookmarkTargetType, targetId: string): Promise<boolean> => {
+      const uid = authUser?.id ?? 'guest';
+      const { currentlyActive, nextActive, nextBookmarks } = computeBookmarkToggle(
+        activityRef.current.bookmarks,
+        uid,
+        targetType,
+        targetId
+      );
+
+      syncGuest({ bookmarks: nextBookmarks });
+
+      if (authUser) {
+        try {
+          await toggleBookmarkInSupabase(authUser.id, targetType, targetId, currentlyActive);
+        } catch (err) {
+          console.warn('Could not persist bookmark toggle:', err);
+        }
+      }
+
+      return nextActive;
+    },
+    [authUser, syncGuest]
+  );
+
+  const isBookmarked = useCallback(
+    (targetType: BookmarkTargetType, targetId: string) =>
+      activity.bookmarks.some((b) => b.targetType === targetType && b.targetId === targetId),
+    [activity.bookmarks]
+  );
+
+  const claimDailyUnlock = useCallback(
+    async (storyId: string, episodeId: string): Promise<DailyUnlockEntry | undefined> => {
+      if (!economySettings.dailyFreeEnabled) return undefined;
+      const targetEp = episodes.find((e) => e.id === episodeId);
+      const targetStory = stories.find((s) => s.id === storyId);
+      if (targetEp && resolveEffectiveEpisodePrice(targetEp, targetStory) === 0) {
+        return undefined;
+      }
+
+      const remaining = getRemainingDailyUnlocks(
+        activityRef.current.dailyUnlocks,
+        economySettings
+      );
+      if (remaining <= 0) return undefined;
+
+      const uid = authUser?.id ?? 'guest';
+      const unlockDate = getTodayDateKey();
+      const id = `${uid}_${episodeId}`.slice(0, 128);
+      const localEntry: DailyUnlockEntry = {
+        id,
+        userId: uid,
+        storyId,
+        episodeId,
+        unlockDate,
+        createdAt: Date.now(),
+      };
+
+      const nextUnlocks = [
+        localEntry,
+        ...activityRef.current.dailyUnlocks.filter((u) => u.episodeId !== episodeId),
+      ];
+      syncGuest({ dailyUnlocks: nextUnlocks });
+
+      if (authUser) {
+        try {
+          await recordDailyUnlock(authUser.id, storyId, episodeId, unlockDate);
+        } catch (err) {
+          console.warn('Could not persist daily unlock:', err);
+        }
+      }
+
+      return localEntry;
+    },
+    [authUser, economySettings, episodes, stories, syncGuest]
+  );
+
+  const recordUserChoice = useCallback(
+    async (entry: Omit<UserChoiceEntry, 'id' | 'userId' | 'chosenAt'>) => {
+      const uid = authUser?.id ?? 'guest';
+      const id = `${uid}_${entry.storyId}_${entry.episodeId}`.slice(0, 128);
+      const localEntry: UserChoiceEntry = {
+        ...entry,
+        id,
+        userId: uid,
+        chosenAt: Date.now(),
+      };
+      const nextChoices = [
+        ...activityRef.current.userChoices.filter((c) => c.id !== id),
+        localEntry,
+      ];
+      syncGuest({ userChoices: nextChoices });
+
+      if (authUser) {
+        try {
+          await saveUserChoice(authUser.id, entry);
+        } catch (err) {
+          console.warn('Could not persist interactive choice:', err);
+        }
+      }
+    },
+    [authUser, syncGuest]
+  );
+
+  const pruneStoryChoicesFromEpisode = useCallback(
+    async (storyId: string, fromEpisodeId: string) => {
+      const storyChoices = activityRef.current.userChoices
+        .filter((c) => c.storyId === storyId)
+        .sort((a, b) => a.chosenAt - b.chosenAt);
+      const idx = storyChoices.findIndex((c) => c.episodeId === fromEpisodeId);
+      if (idx < 0) return;
+
+      const toRemove = storyChoices.slice(idx);
+      const removeIds = new Set(toRemove.map((c) => c.id));
+      const nextChoices = activityRef.current.userChoices.filter((c) => !removeIds.has(c.id));
+      syncGuest({ userChoices: nextChoices });
+
+      if (authUser) {
+        try {
+          await deleteUserChoices(toRemove.map((c) => c.id));
+        } catch (err) {
+          console.warn('Could not prune interactive choices:', err);
+        }
+      }
+    },
+    [authUser, syncGuest]
+  );
+
+  const resetStoryChoices = useCallback(
+    async (storyId: string) => {
+      const toRemove = activityRef.current.userChoices.filter((c) => c.storyId === storyId);
+      if (toRemove.length === 0) return;
+      const nextChoices = activityRef.current.userChoices.filter((c) => c.storyId !== storyId);
+      syncGuest({ userChoices: nextChoices });
+
+      if (authUser) {
+        try {
+          await deleteUserChoices(toRemove.map((c) => c.id));
+        } catch (err) {
+          console.warn('Could not reset interactive choices:', err);
+        }
+      }
+    },
+    [authUser, syncGuest]
+  );
+
+  const getStoryChoices = useCallback(
+    (storyId: string) =>
+      activity.userChoices
+        .filter((c) => c.storyId === storyId)
+        .sort((a, b) => a.chosenAt - b.chosenAt),
+    [activity.userChoices]
+  );
+
+  const submitCreatorRequest = useCallback(
+    async (form: {
+      studioName: string;
+      handle: string;
+      language: ContentLanguage;
+      pitch: string;
+      sampleLink?: string;
+    }) => {
+      if (!authUser || !profile) {
+        throw new Error('Sign in before applying to become a creator.');
+      }
+      const created = await submitCreatorRequestToSupabase(profile, form);
+      setCreatorRequest(created);
+      return created;
+    },
+    [authUser, profile]
+  );
+
+  const refreshProfileAndRequest = useCallback(async () => {
+    if (!authUser) return;
+    const [synced, req] = await Promise.all([
+      syncUserProfile(authUser, langRef.current),
+      fetchMyCreatorRequest(authUser.id),
+    ]);
+    setProfile(synced);
+    setCreatorRequest(req);
+  }, [authUser]);
+
+  const dailyUnlocksRemaining = getRemainingDailyUnlocks(activity.dailyUnlocks, economySettings);
+
+  return (
+    <AppDataContext.Provider
+      value={{
+        authUser,
+        firebaseUser: authUser,
+        profile,
+        authReady,
+        isVerifiedUser,
+        creatorRequest,
+        deviceWarning,
+        accountBanned,
+        sessionReplaced,
+        dismissDeviceWarning,
+        dismissAccountBanned,
+        dismissSessionReplaced,
+        loginWithGoogle,
+        loginWithEmail,
+        registerWithEmail,
+        logout,
+        sendVerification,
+        refreshVerificationStatus,
+        updateProfile,
+        preferredFormat,
+        setPreferredFormat,
+        deleteAccount,
+        submitCreatorRequest,
+        refreshProfileAndRequest,
+        categories,
+        creators,
+        stories,
+        episodes,
+        catalogLoading,
+        catalogSource,
+        catalogError,
+        refreshCatalog,
+        siteSettings,
+        refreshSiteSettings,
+        applyLocalSiteSettings,
+        wallet,
+        coinTransactions,
+        episodeUnlocks,
+        coinPackages,
+        economySettings,
+        walletLoading,
+        walletMode,
+        refreshWallet,
+        buyCoinPackageWithRazorpay,
+        unlockEpisodeWithCoins,
+        isEpisodeCoinUnlocked,
+        history: activity.history,
+        bookmarks: activity.bookmarks,
+        dailyUnlocks: activity.dailyUnlocks,
+        userChoices: activity.userChoices,
+        dailyUnlocksRemaining,
+        saveProgress,
+        toggleBookmark,
+        isBookmarked,
+        claimDailyUnlock,
+        recordUserChoice,
+        pruneStoryChoicesFromEpisode,
+        resetStoryChoices,
+        getStoryChoices,
+      }}
+    >
+      {children}
+    </AppDataContext.Provider>
+  );
+};
+
+export function useAppData(): AppDataContextValue {
+  const ctx = useContext(AppDataContext);
+  if (!ctx) {
+    throw new Error('useAppData must be used within AppDataProvider');
+  }
+  return ctx;
+}

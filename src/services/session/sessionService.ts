@@ -1,0 +1,290 @@
+import type { User } from '@supabase/supabase-js';
+import type {
+  ActiveDeviceSession,
+  AdminSessionActionType,
+} from '../../types';
+import {
+  clearActiveSessionId,
+  createFreshSessionId,
+  fetchApiJson,
+  getActiveSessionId,
+  setActiveSessionId,
+} from '../api/apiClient';
+
+export interface DeviceInfoSummary {
+  label: string;
+  platform: string;
+  userAgent?: string;
+}
+
+const DEVICE_ID_STORAGE_KEY = 'dhruv_tales_device_id_v1';
+const BANNED_NOTICE_STORAGE_KEY = 'dhruv_tales_banned_notice_v1';
+const SESSION_REPLACED_STORAGE_KEY = 'dhruv_tales_session_replaced_v1';
+
+export interface SessionRegistrationResult {
+  status: 'registered' | 'banned' | 'skipped' | 'error';
+  sessionId?: string;
+  activeDevice?: ActiveDeviceSession | null;
+  warningCount?: number;
+  banned?: boolean;
+  reason?: string | null;
+  message?: string;
+}
+
+export interface BannedNotice {
+  reason: string;
+  bannedAt: number;
+}
+
+export interface SessionReplacedNotice {
+  message: string;
+  replacedAt: number;
+}
+
+export function getOrCreateDeviceId(): string {
+  try {
+    const existing = localStorage.getItem(DEVICE_ID_STORAGE_KEY)?.trim();
+    if (existing && /^[a-zA-Z0-9_-]{8,128}$/.test(existing)) {
+      return existing;
+    }
+    const generated = createFreshSessionId();
+    localStorage.setItem(DEVICE_ID_STORAGE_KEY, generated);
+    return generated;
+  } catch {
+    return `dev_ephemeral_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  }
+}
+
+export function getCurrentDeviceInfo(): DeviceInfoSummary {
+  if (typeof navigator === 'undefined') {
+    return { label: 'Web Browser', platform: 'Web' };
+  }
+  const ua = navigator.userAgent || '';
+  const platform =
+    (navigator as Navigator & { userAgentData?: { platform?: string } }).userAgentData?.platform ||
+    navigator.platform ||
+    'Web';
+
+  let browser = 'Browser';
+  if (/Edg\//i.test(ua)) browser = 'Edge';
+  else if (/Chrome\//i.test(ua) && !/Chromium/i.test(ua)) browser = 'Chrome';
+  else if (/Firefox\//i.test(ua)) browser = 'Firefox';
+  else if (/Safari\//i.test(ua) && !/Chrome/i.test(ua)) browser = 'Safari';
+
+  let os = platform;
+  if (/Android/i.test(ua)) os = 'Android';
+  else if (/iPhone|iPad|iPod/i.test(ua)) os = 'iOS';
+  else if (/Mac OS X|Macintosh/i.test(ua)) os = 'macOS';
+  else if (/Windows/i.test(ua)) os = 'Windows';
+  else if (/Linux/i.test(ua)) os = 'Linux';
+
+  return {
+    label: `${browser} on ${os}`.slice(0, 120),
+    platform: String(os).slice(0, 60),
+    userAgent: ua.slice(0, 200),
+  };
+}
+
+export function savePendingBannedNotice(reason?: string | null): void {
+  try {
+    const notice: BannedNotice = {
+      reason:
+        reason?.trim() ||
+        'Your account has been suspended by an administrator. Contact support for assistance.',
+      bannedAt: Date.now(),
+    };
+    sessionStorage.setItem(BANNED_NOTICE_STORAGE_KEY, JSON.stringify(notice));
+  } catch {
+    // Ignore restricted frame storage errors
+  }
+}
+
+export function loadPendingBannedNotice(): BannedNotice | null {
+  try {
+    const raw = sessionStorage.getItem(BANNED_NOTICE_STORAGE_KEY);
+    if (!raw) return null;
+    sessionStorage.removeItem(BANNED_NOTICE_STORAGE_KEY);
+    const parsed = JSON.parse(raw) as Partial<BannedNotice>;
+    if (typeof parsed.reason === 'string') {
+      return {
+        reason: parsed.reason,
+        bannedAt: typeof parsed.bannedAt === 'number' ? parsed.bannedAt : Date.now(),
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function savePendingSessionReplacedNotice(message?: string): void {
+  try {
+    const notice: SessionReplacedNotice = {
+      message:
+        message?.trim() ||
+        'You were signed out because your account was logged in on another device.',
+      replacedAt: Date.now(),
+    };
+    sessionStorage.setItem(SESSION_REPLACED_STORAGE_KEY, JSON.stringify(notice));
+  } catch {
+    // Ignore restricted frame storage errors
+  }
+}
+
+export function loadPendingSessionReplacedNotice(): SessionReplacedNotice | null {
+  try {
+    const raw = sessionStorage.getItem(SESSION_REPLACED_STORAGE_KEY);
+    if (!raw) return null;
+    sessionStorage.removeItem(SESSION_REPLACED_STORAGE_KEY);
+    const parsed = JSON.parse(raw) as Partial<SessionReplacedNotice>;
+    if (typeof parsed.message === 'string') {
+      return {
+        message: parsed.message,
+        replacedAt: typeof parsed.replacedAt === 'number' ? parsed.replacedAt : Date.now(),
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Registers a fresh random `session_id` on `/api/session/register` right after login.
+ * Upserts the user's single row in `public.sessions`, invalidating any previous device.
+ */
+export async function registerDeviceSession(
+  user: User | null,
+  options?: { forceNewSessionId?: boolean }
+): Promise<SessionRegistrationResult> {
+  if (!user) return { status: 'skipped' };
+
+  const existing = getActiveSessionId();
+  const sessionId =
+    options?.forceNewSessionId || !existing ? createFreshSessionId() : existing;
+  setActiveSessionId(sessionId);
+
+  const deviceId = getOrCreateDeviceId();
+  const deviceInfo = getCurrentDeviceInfo();
+
+  const res = await fetchApiJson<{
+    ok?: boolean;
+    sessionId?: string;
+    activeDevice?: ActiveDeviceSession;
+    code?: string;
+    reason?: string;
+    error?: string;
+  }>('/api/session/register', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Session-Id': sessionId,
+    },
+    body: JSON.stringify({
+      sessionId,
+      deviceId,
+      deviceInfo,
+    }),
+  });
+
+  if (res.status === 403 && res.code === 'account_banned') {
+    return {
+      status: 'banned',
+      banned: true,
+      reason: res.data?.reason ?? res.error ?? null,
+    };
+  }
+
+  if (res.unreachable) {
+    return { status: 'skipped', sessionId };
+  }
+
+  if (!res.ok) {
+    return {
+      status: 'error',
+      sessionId,
+      message: res.error || 'Could not register session.',
+    };
+  }
+
+  return {
+    status: 'registered',
+    sessionId: res.data?.sessionId ?? sessionId,
+    activeDevice: res.data?.activeDevice ?? null,
+  };
+}
+
+/**
+ * Releases the current device's session on clean logout.
+ */
+export async function logoutDeviceSession(user: User | null): Promise<void> {
+  const sessionId = getActiveSessionId();
+  const deviceId = getOrCreateDeviceId();
+  clearActiveSessionId();
+
+  if (!user) return;
+
+  try {
+    await fetchApiJson('/api/session/logout', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(sessionId ? { 'X-Session-Id': sessionId } : {}),
+      },
+      body: JSON.stringify({ sessionId, deviceId }),
+    });
+  } catch {
+    // Non-blocking on sign-out
+  }
+}
+
+/**
+ * Admin session enforcement actions (ban, unban, reset_warnings, force_logout)
+ * executed exclusively on the server via `/api/session/admin`.
+ */
+export async function runAdminSessionActionApi(
+  _adminUser: User,
+  payload: {
+    targetUid: string;
+    action: AdminSessionActionType;
+    warningCount?: number;
+    reason?: string;
+  }
+): Promise<{
+  ok: boolean;
+  unreachable?: boolean;
+  summary?: string;
+  error?: string;
+}> {
+  const res = await fetchApiJson<{
+    ok?: boolean;
+    summary?: string;
+    error?: string;
+  }>('/api/session/admin', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+
+  if (res.unreachable) {
+    return {
+      ok: false,
+      unreachable: true,
+      error:
+        res.error ||
+        'Admin session enforcement requires the backend server (/api/session/admin) with SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY configured.',
+    };
+  }
+
+  if (!res.ok) {
+    return {
+      ok: false,
+      error: res.error || 'Session enforcement action failed.',
+    };
+  }
+
+  return {
+    ok: true,
+    summary: res.data?.summary,
+  };
+}

@@ -1,0 +1,6 @@
+{
+  "summary":  "Universal deployment portability plan fixing Cloudflare Workers error 100324 while keeping Cloudflare Pages, Netlify, Vercel, and Node/Docker hosts working cleanly.",
+  "updatedAt":  "2026-11-27T13:31:05.492855364Z",
+  "requestFeedback":  true,
+  "userFacing":  true
+}
