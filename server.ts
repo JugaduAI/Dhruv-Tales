@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { applyCorsHeaders } from './api/_lib/cors';
 import adminActionHandler from './api/admin/[action]';
+import authCallbackHandler, { renderOAuthCallbackHtml } from './api/auth-callback';
 import coinsActionHandler from './api/coins/[action]';
 import createOrderHandler from './api/create-order';
 import driveActionHandler from './api/drive/[action]';
@@ -22,6 +23,7 @@ type ApiHandler = (req: VercelRequest, res: VercelResponse) => Promise<void> | v
 
 const EXACT_API_ROUTES: Record<string, ApiHandler> = {
   '/api/health': healthHandler,
+  '/api/auth-callback': authCallbackHandler,
   '/api/create-order': createOrderHandler,
   '/api/verify-payment': verifyPaymentHandler,
 };
@@ -379,6 +381,15 @@ export async function startPortableServer(options?: {
     } catch {
       res.statusCode = 400;
       res.end('Bad Request');
+      return;
+    }
+
+    const normalizedPath = parsedUrl.pathname.replace(/\/+$/, '') || '/';
+    if (normalizedPath === '/auth/callback') {
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      res.end(renderOAuthCallbackHtml());
       return;
     }
 

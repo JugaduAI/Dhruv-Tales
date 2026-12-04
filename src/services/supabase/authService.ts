@@ -12,19 +12,199 @@ function requireSupabaseConfigured(): void {
   }
 }
 
+interface OAuthCallbackPayload {
+  type?: string;
+  hash?: string;
+  search?: string;
+}
+
+function isEmbeddedInIframe(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.self !== window.top;
+  } catch {
+    return true;
+  }
+}
+
+function parseOAuthCallbackParams(search: string, hash: string): {
+  accessToken: string | null;
+  refreshToken: string | null;
+  code: string | null;
+  error: string | null;
+} {
+  const queryParams = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search);
+  const hashParams = new URLSearchParams(hash.startsWith('#') ? hash.slice(1) : hash);
+
+  const errorDescription =
+    hashParams.get('error_description') ||
+    queryParams.get('error_description') ||
+    hashParams.get('error') ||
+    queryParams.get('error');
+
+  return {
+    accessToken: hashParams.get('access_token') || queryParams.get('access_token'),
+    refreshToken: hashParams.get('refresh_token') || queryParams.get('refresh_token'),
+    code: queryParams.get('code') || hashParams.get('code'),
+    error: errorDescription ? errorDescription.replace(/\+/g, ' ').trim() : null,
+  };
+}
+
+export function extractOAuthErrorFromLocation(): string | null {
+  if (typeof window === 'undefined') return null;
+  const parsed = parseOAuthCallbackParams(window.location.search, window.location.hash);
+  if (!parsed.error) return null;
+  try {
+    window.history.replaceState({}, document.title, window.location.pathname);
+  } catch {
+    // Ignore history state restrictions
+  }
+  return parsed.error;
+}
+
+async function completeSupabaseOAuthCallback(search: string, hash: string): Promise<void> {
+  const { accessToken, refreshToken, code, error } = parseOAuthCallbackParams(search, hash);
+  if (error) {
+    throw new Error(error);
+  }
+
+  if (code) {
+    const { error: exchangeErr } = await supabase.auth.exchangeCodeForSession(code);
+    if (exchangeErr) {
+      throw new Error(exchangeErr.message);
+    }
+    return;
+  }
+
+  if (accessToken && refreshToken) {
+    const { error: sessionErr } = await supabase.auth.setSession({
+      access_token: accessToken,
+      refresh_token: refreshToken,
+    });
+    if (sessionErr) {
+      throw new Error(sessionErr.message);
+    }
+    return;
+  }
+
+  throw new Error(
+    'Google sign-in returned without session tokens. Verify that your app callback URL is added to Supabase → Authentication → URL Configuration → Redirect URLs.'
+  );
+}
+
 export async function signInWithGoogleAccount(): Promise<void> {
   requireSupabaseConfigured();
-  const redirectTo =
-    typeof window !== 'undefined' ? `${window.location.origin}/profile` : undefined;
-  const { error } = await supabase.auth.signInWithOAuth({
+  if (typeof window === 'undefined') return;
+
+  // In a top-level browser tab / installed PWA, use standard full-page OAuth redirect.
+  if (!isEmbeddedInIframe()) {
+    const redirectTo = `${window.location.origin}/profile`;
+    const { error } = await supabase.auth.signInWithOAuth({
+      provider: 'google',
+      options: { redirectTo },
+    });
+    if (error) {
+      throw new Error(error.message);
+    }
+    return;
+  }
+
+  // Inside an iframe (e.g. AI Studio preview), accounts.google.com blocks iframe rendering
+  // (X-Frame-Options: DENY), so open the Supabase/Google authorize URL directly in a popup.
+  const callbackUrl = `${window.location.origin}/auth/callback`;
+  const { data, error } = await supabase.auth.signInWithOAuth({
     provider: 'google',
     options: {
-      ...(redirectTo ? { redirectTo } : {}),
+      redirectTo: callbackUrl,
+      skipBrowserRedirect: true,
     },
   });
-  if (error) {
-    throw new Error(error.message);
+
+  if (error || !data?.url) {
+    throw new Error(error?.message || 'Unable to start Google sign-in.');
   }
+
+  const width = 520;
+  const height = 680;
+  const left = Math.max(0, Math.round(window.screenX + (window.outerWidth - width) / 2));
+  const top = Math.max(0, Math.round(window.screenY + (window.outerHeight - height) / 2));
+  const popup = window.open(
+    data.url,
+    'dhruv_google_oauth',
+    `popup=yes,width=${width},height=${height},left=${left},top=${top}`
+  );
+
+  if (!popup) {
+    throw new Error(
+      'Popup was blocked by your browser. Please allow popups for this site and click "Continue with Google" again.'
+    );
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    let settled = false;
+    let closeGraceTimer: number | null = null;
+    let pollTimer: number | null = null;
+    let channel: BroadcastChannel | null = null;
+
+    const cleanup = () => {
+      window.removeEventListener('message', onMessage);
+      if (channel) {
+        try {
+          channel.close();
+        } catch {
+          // Ignore channel close errors
+        }
+        channel = null;
+      }
+      if (pollTimer !== null) {
+        window.clearInterval(pollTimer);
+        pollTimer = null;
+      }
+      if (closeGraceTimer !== null) {
+        window.clearTimeout(closeGraceTimer);
+        closeGraceTimer = null;
+      }
+    };
+
+    const handlePayload = (payload: OAuthCallbackPayload) => {
+      if (settled || payload?.type !== 'DHRUV_SUPABASE_OAUTH_CALLBACK') return;
+      settled = true;
+      cleanup();
+      void completeSupabaseOAuthCallback(payload.search ?? '', payload.hash ?? '')
+        .then(() => resolve())
+        .catch((err) => reject(err instanceof Error ? err : new Error('Google sign-in failed.')));
+    };
+
+    const onMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return;
+      handlePayload((event.data ?? {}) as OAuthCallbackPayload);
+    };
+
+    window.addEventListener('message', onMessage);
+
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        channel = new BroadcastChannel('dhruv_supabase_oauth');
+        channel.onmessage = (event: MessageEvent) => {
+          handlePayload((event.data ?? {}) as OAuthCallbackPayload);
+        };
+      }
+    } catch {
+      // Ignore storage partitioning errors; postMessage handles cross-partition iframes
+    }
+
+    pollTimer = window.setInterval(() => {
+      if (settled) return;
+      if (popup.closed && closeGraceTimer === null) {
+        closeGraceTimer = window.setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(new Error('Google sign-in window was closed before finishing.'));
+        }, 1200);
+      }
+    }, 400);
+  });
 }
 
 export async function signInWithEmail(email: string, password: string): Promise<User> {

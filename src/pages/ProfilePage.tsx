@@ -16,6 +16,7 @@ import {
 import { useAppData } from '../hooks/useAuthAndActivity';
 import { useLanguage } from '../hooks/useLanguage';
 import { resolveDisplayIdentity } from '../services/supabase/activityPersistence';
+import { extractOAuthErrorFromLocation } from '../services/supabase/authService';
 import { getSafeErrorMessage } from '../utils/validation';
 import type { ContentLanguage, LanguageCode, PlaybackFormat } from '../types';
 
@@ -77,6 +78,13 @@ export const ProfilePage: React.FC = () => {
   const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const identity = resolveDisplayIdentity(profile, firebaseUser);
+
+  useEffect(() => {
+    const oauthErr = extractOAuthErrorFromLocation();
+    if (oauthErr) {
+      setAuthError(oauthErr);
+    }
+  }, []);
 
   useEffect(() => {
     if (profile || firebaseUser) {

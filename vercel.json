@@ -27,6 +27,14 @@
   ],
   "rewrites": [
     {
+      "source": "/auth/callback",
+      "destination": "/api/auth-callback"
+    },
+    {
+      "source": "/auth/callback/",
+      "destination": "/api/auth-callback"
+    },
+    {
       "source": "/((?!api/|version\\.json$).*)",
       "destination": "/index.html"
     }
