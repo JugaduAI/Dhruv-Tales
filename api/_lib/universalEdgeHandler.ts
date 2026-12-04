@@ -10,16 +10,37 @@ import {
   type SecretBindingValue,
 } from './driveServiceAccount.js';
 import {
+  getDefaultMimeTypeForFormat,
   isValidId,
+  isValidUuid,
   mapCoinPackageRow,
+  mapDailyUnlockRow,
   mapEconomySettingsRow,
+  mapEpisodeRow,
   mapProfileRow,
+  mapStoryRow,
   mapTransactionRow,
   mapUnlockRow,
   mapWalletRow,
+  resolveDriveRefForFormat,
   sanitizeDeviceInfo,
   type DbRow,
 } from './dbMappers.js';
+import {
+  validatePriceChangePermission,
+} from './coinEngine.js';
+import {
+  canAccessEpisode,
+  resolveEffectiveEpisodePrice,
+} from './episodeAccess.js';
+import {
+  validateResetConfirmation,
+  type FreshLaunchResetOptions,
+} from './freshLaunchPure.js';
+import {
+  DEFAULT_SITE_SETTINGS,
+  sanitizeSiteSettings,
+} from './siteSettingsPure.js';
 import {
   DEFAULT_COIN_PACKAGES,
   type CoinCheckoutReceipt,
@@ -1455,6 +1476,1059 @@ async function handleSessionLogoutEdge(
   }
 }
 
+async function writeEdgeAuditLog(
+  supabaseUrl: string,
+  serviceRoleKey: string,
+  entry: {
+    adminId: string;
+    adminEmail: string;
+    action: string;
+    target: string;
+    targetId: string;
+    summary: string;
+    details?: Record<string, unknown>;
+  }
+): Promise<void> {
+  try {
+    await fetch(`${supabaseUrl}/rest/v1/audit_logs`, {
+      method: 'POST',
+      headers: supabaseServiceHeaders(serviceRoleKey, {
+        'Content-Type': 'application/json',
+        Prefer: 'return=minimal',
+      }),
+      body: JSON.stringify({
+        admin_id: isValidUuid(entry.adminId) ? entry.adminId : null,
+        admin_email: entry.adminEmail || '',
+        action: entry.action,
+        target: entry.target,
+        target_id: entry.targetId,
+        summary: entry.summary.slice(0, 400),
+        details: entry.details ?? {},
+        created_at: new Date().toISOString(),
+      }),
+    });
+  } catch {
+    // Audit logging is best-effort and should not break primary mutations
+  }
+}
+
+async function requireEdgeAdmin(
+  request: Request,
+  env: UniversalEdgeEnv,
+  cors: Record<string, string>
+): Promise<
+  | {
+      ok: true;
+      uid: string;
+      email: string;
+      profile: NonNullable<ReturnType<typeof mapProfileRow>>;
+      supabaseUrl: string;
+      serviceRoleKey: string;
+    }
+  | { ok: false; response: Response }
+> {
+  const authCheck = await verifySupabaseJwtEdge(request.headers.get('authorization'), env, {
+    requireServiceRole: true,
+  });
+  if (!authCheck.ok) {
+    return {
+      ok: false,
+      response: jsonResponse(
+        {
+          code: authCheck.code,
+          error: authCheck.message,
+          ...(authCheck.banReason ? { reason: authCheck.banReason } : {}),
+        },
+        authCheck.status,
+        cors
+      ),
+    };
+  }
+  if (!authCheck.profile || authCheck.profile.role !== 'admin') {
+    return {
+      ok: false,
+      response: jsonResponse(
+        { code: 'forbidden', error: 'Administrator privileges are required for this action.' },
+        403,
+        cors
+      ),
+    };
+  }
+  return {
+    ok: true,
+    uid: authCheck.uid,
+    email: authCheck.email,
+    profile: authCheck.profile,
+    supabaseUrl: authCheck.supabaseUrl,
+    serviceRoleKey: authCheck.serviceRoleKey,
+  };
+}
+
+async function handleMediaAuthorizeEdge(
+  request: Request,
+  env: UniversalEdgeEnv,
+  cors: Record<string, string>
+): Promise<Response> {
+  if (request.method !== 'POST') {
+    return jsonResponse(
+      { code: 'method_not_allowed', error: 'Use POST /api/media/authorize.' },
+      405,
+      cors
+    );
+  }
+
+  let body: { episodeId?: unknown; format?: unknown };
+  try {
+    body = (await request.json()) as { episodeId?: unknown; format?: unknown };
+  } catch {
+    return jsonResponse({ code: 'invalid_body', error: 'Invalid JSON request body.' }, 400, cors);
+  }
+
+  const episodeId =
+    typeof body.episodeId === 'string' && isValidId(body.episodeId.trim())
+      ? body.episodeId.trim()
+      : null;
+  const format = body.format === 'audio' || body.format === 'video' ? body.format : null;
+  if (!episodeId || !format) {
+    return jsonResponse(
+      {
+        code: 'invalid_request',
+        error: 'Request body must include valid episodeId and format ("audio" or "video").',
+      },
+      400,
+      cors
+    );
+  }
+
+  const supaCfg = await resolveEdgeSupabaseConfig(env);
+  if (!supaCfg.url || (!supaCfg.serviceRoleKey && !supaCfg.anonKey)) {
+    return jsonResponse(
+      {
+        code: 'server_not_configured',
+        error: 'Supabase credentials are not configured on the server.',
+      },
+      503,
+      cors
+    );
+  }
+
+  // Optional authentication: verify caller JWT if provided
+  const authHeader = request.headers.get('authorization');
+  let authedUid: string | null = null;
+  let authedProfile: ReturnType<typeof mapProfileRow> | null = null;
+  if (authHeader && /^Bearer\s+.+/i.test(authHeader)) {
+    const authCheck = await verifySupabaseJwtEdge(authHeader, env, { requireServiceRole: false });
+    if (!authCheck.ok) {
+      if (authCheck.status === 403 && authCheck.code === 'account_banned') {
+        return jsonResponse(
+          {
+            code: authCheck.code,
+            error: authCheck.message,
+            ...(authCheck.banReason ? { reason: authCheck.banReason } : {}),
+          },
+          403,
+          cors
+        );
+      }
+    } else {
+      authedUid = authCheck.uid;
+      authedProfile = authCheck.profile;
+    }
+  }
+
+  const dbKey = supaCfg.serviceRoleKey || supaCfg.anonKey;
+  const dbAuthHeader = supaCfg.serviceRoleKey
+    ? `Bearer ${supaCfg.serviceRoleKey}`
+    : authHeader && /^Bearer\s+.+/i.test(authHeader)
+      ? authHeader
+      : `Bearer ${supaCfg.anonKey}`;
+  const readHeaders: Record<string, string> = {
+    apikey: dbKey,
+    Authorization: dbAuthHeader,
+    Accept: 'application/json',
+  };
+
+  try {
+    const [epRes, ecoRes] = await Promise.all([
+      fetch(
+        `${supaCfg.url}/rest/v1/episodes?id=eq.${encodeURIComponent(episodeId)}&select=*&limit=1`,
+        { headers: readHeaders }
+      ),
+      fetch(`${supaCfg.url}/rest/v1/economy_settings?id=eq.economy&select=*&limit=1`, {
+        headers: readHeaders,
+      }),
+    ]);
+
+    const epRows = epRes.ok ? ((await epRes.json()) as DbRow[]) : [];
+    const epRow = epRows[0];
+    if (!epRow || epRow.is_deleted === true) {
+      return jsonResponse({ code: 'episode_not_found', error: 'Episode not found.' }, 404, cors);
+    }
+
+    const ecoRows = ecoRes.ok ? ((await ecoRes.json()) as DbRow[]) : [];
+    const episode = mapEpisodeRow(epRow);
+    const economySettings = mapEconomySettingsRow(ecoRows[0] ?? null);
+
+    let story: ReturnType<typeof mapStoryRow> | null = null;
+    if (episode.storyId) {
+      const storyRes = await fetch(
+        `${supaCfg.url}/rest/v1/stories?id=eq.${encodeURIComponent(episode.storyId)}&select=*&limit=1`,
+        { headers: readHeaders }
+      );
+      const storyRows = storyRes.ok ? ((await storyRes.json()) as DbRow[]) : [];
+      if (storyRows[0]?.is_deleted === true) {
+        return jsonResponse(
+          { code: 'episode_not_found', error: 'Story has been archived or removed.' },
+          404,
+          cors
+        );
+      }
+      if (storyRows[0]) {
+        story = mapStoryRow(storyRows[0]);
+      }
+    }
+
+    const { ref: driveRef, resolvedFormat } = resolveDriveRefForFormat(episode, format);
+    if (!driveRef) {
+      return jsonResponse(
+        {
+          code: 'file_not_found',
+          error: `This episode does not have a Google Drive ${format} file attached.`,
+        },
+        404,
+        cors
+      );
+    }
+
+    const effectivePrice = resolveEffectiveEpisodePrice(episode, story);
+    let episodeUnlocks: ReturnType<typeof mapUnlockRow>[] = [];
+    let dailyUnlocks: ReturnType<typeof mapDailyUnlockRow>[] = [];
+
+    if (authedUid) {
+      const [unlRes, dailyRes] = await Promise.all([
+        fetch(
+          `${supaCfg.url}/rest/v1/unlocks?user_id=eq.${encodeURIComponent(authedUid)}&episode_id=eq.${encodeURIComponent(episode.id)}&select=*&limit=1`,
+          { headers: readHeaders }
+        ),
+        fetch(
+          `${supaCfg.url}/rest/v1/daily_unlocks?user_id=eq.${encodeURIComponent(authedUid)}&select=*&limit=100`,
+          { headers: readHeaders }
+        ),
+      ]);
+      const unlRows = unlRes.ok ? ((await unlRes.json()) as DbRow[]) : [];
+      const dailyRows = dailyRes.ok ? ((await dailyRes.json()) as DbRow[]) : [];
+      episodeUnlocks = unlRows.map(mapUnlockRow);
+      dailyUnlocks = dailyRows.map(mapDailyUnlockRow);
+    } else if (effectivePrice > 0) {
+      return jsonResponse(
+        {
+          code: 'unauthenticated',
+          priceCoins: effectivePrice,
+          error: 'Sign in and unlock this episode with stars to play it.',
+        },
+        401,
+        cors
+      );
+    }
+
+    const access = canAccessEpisode(authedProfile, episode, {
+      story,
+      episodeUnlocks,
+      dailyUnlocks,
+      economySettings,
+    });
+
+    if (!access.allowed) {
+      return jsonResponse(
+        {
+          code: 'no_access',
+          reason: access.reason,
+          priceCoins: access.effectivePriceCoins,
+          error: `Unlock this episode for ${access.effectivePriceCoins} stars to watch or listen.`,
+        },
+        authedUid ? 403 : 401,
+        cors
+      );
+    }
+
+    const expiresAt = Date.now() + PROXY_TOKEN_TTL_MS;
+    const token = await signEdgeProxyToken(
+      { kind: 'drive', target: driveRef.id, format: resolvedFormat, exp: expiresAt },
+      env
+    );
+    const streamUrl = `/api/media/stream?token=${encodeURIComponent(token)}`;
+    return jsonResponse(
+      {
+        ok: true,
+        url: streamUrl,
+        streamUrl,
+        expiresAt,
+        format: resolvedFormat,
+        mimeType: getDefaultMimeTypeForFormat(resolvedFormat),
+      },
+      200,
+      cors
+    );
+  } catch {
+    return jsonResponse(
+      { code: 'internal_error', error: 'Unable to authorize media playback right now.' },
+      500,
+      cors
+    );
+  }
+}
+
+async function handleCoinsAdminAdjustEdge(
+  request: Request,
+  env: UniversalEdgeEnv,
+  cors: Record<string, string>
+): Promise<Response> {
+  if (request.method !== 'POST') {
+    return jsonResponse(
+      { code: 'method_not_allowed', error: 'Use POST /api/coins/admin-adjust.' },
+      405,
+      cors
+    );
+  }
+  const admin = await requireEdgeAdmin(request, env, cors);
+  if (!admin.ok) return admin.response;
+
+  let body: Record<string, unknown>;
+  try {
+    body = (await request.json()) as Record<string, unknown>;
+  } catch {
+    return jsonResponse({ code: 'invalid_body', error: 'Invalid JSON request body.' }, 400, cors);
+  }
+
+  const targetUid = typeof body.targetUid === 'string' ? body.targetUid.trim() : '';
+  const txType = typeof body.type === 'string' ? body.type.trim() : '';
+  const amount = typeof body.amount === 'number' ? Math.trunc(body.amount) : NaN;
+  const note = typeof body.note === 'string' ? body.note.trim() : '';
+  const episodeId =
+    typeof body.episodeId === 'string' && isValidId(body.episodeId.trim())
+      ? body.episodeId.trim()
+      : null;
+  const storyId =
+    typeof body.storyId === 'string' && isValidId(body.storyId.trim())
+      ? body.storyId.trim()
+      : null;
+
+  if (!isValidUuid(targetUid)) {
+    return jsonResponse({ code: 'invalid_user', error: 'Provide a valid targetUid.' }, 400, cors);
+  }
+  if (txType !== 'admin_adjust' && txType !== 'bonus' && txType !== 'refund') {
+    return jsonResponse(
+      { code: 'invalid_type', error: 'type must be "admin_adjust", "bonus", or "refund".' },
+      400,
+      cors
+    );
+  }
+  if (!Number.isFinite(amount) || amount === 0) {
+    return jsonResponse(
+      { code: 'invalid_adjustment', error: 'Amount must be a non-zero integer.' },
+      400,
+      cors
+    );
+  }
+  if (note.length < 3) {
+    return jsonResponse(
+      {
+        code: 'reason_required',
+        error: 'A written reason is required when adding or deducting stars (minimum 3 characters).',
+      },
+      400,
+      cors
+    );
+  }
+
+  try {
+    const rpcRes = await fetch(`${admin.supabaseUrl}/rest/v1/rpc/admin_adjust_wallet`, {
+      method: 'POST',
+      headers: supabaseServiceHeaders(admin.serviceRoleKey, {
+        'Content-Type': 'application/json',
+      }),
+      body: JSON.stringify({
+        p_user: targetUid,
+        p_type: txType,
+        p_stars: amount,
+        p_note: note,
+        p_episode_id: episodeId,
+        p_story_id: storyId,
+      }),
+    });
+
+    if (!rpcRes.ok) {
+      const errText = await rpcRes.text();
+      return jsonResponse(
+        { code: 'rpc_error', error: errText || 'Unable to adjust user Star wallet.' },
+        500,
+        cors
+      );
+    }
+
+    const result = (await rpcRes.json()) as {
+      ok?: boolean;
+      error?: string;
+      wallet?: { balance?: number } & Record<string, unknown>;
+      transaction?: Record<string, unknown>;
+    };
+
+    if (!result?.ok) {
+      return jsonResponse(
+        { code: 'invalid_adjustment', error: result?.error ?? 'Unable to apply wallet adjustment.' },
+        400,
+        cors
+      );
+    }
+
+    await writeEdgeAuditLog(admin.supabaseUrl, admin.serviceRoleKey, {
+      adminId: admin.uid,
+      adminEmail: admin.email,
+      action: 'wallet_admin_adjust',
+      target: 'wallets',
+      targetId: targetUid,
+      summary: `Admin ${txType} of ${amount > 0 ? `+${amount}` : amount} stars for ${targetUid} (new balance: ${result.wallet?.balance ?? 0}) — ${note}`,
+      details: {
+        type: txType,
+        amount,
+        note,
+        episodeId,
+        storyId,
+        newBalance: result.wallet?.balance ?? null,
+      },
+    });
+
+    return jsonResponse(
+      {
+        wallet: result.wallet,
+        transaction: result.transaction,
+      },
+      200,
+      cors
+    );
+  } catch {
+    return jsonResponse(
+      { code: 'internal_error', error: 'Unable to adjust user Star wallet right now.' },
+      500,
+      cors
+    );
+  }
+}
+
+async function handleCoinsPricingEdge(
+  request: Request,
+  env: UniversalEdgeEnv,
+  cors: Record<string, string>
+): Promise<Response> {
+  if (request.method !== 'POST') {
+    return jsonResponse(
+      { code: 'method_not_allowed', error: 'Use POST /api/coins/pricing.' },
+      405,
+      cors
+    );
+  }
+  const admin = await requireEdgeAdmin(request, env, cors);
+  if (!admin.ok) return admin.response;
+
+  let body: Record<string, unknown>;
+  try {
+    body = (await request.json()) as Record<string, unknown>;
+  } catch {
+    return jsonResponse({ code: 'invalid_body', error: 'Invalid JSON request body.' }, 400, cors);
+  }
+
+  const target = body.target;
+  if (target !== 'episode_price' && target !== 'story_override') {
+    return jsonResponse(
+      { code: 'invalid_target', error: 'target must be "episode_price" or "story_override".' },
+      400,
+      cors
+    );
+  }
+
+  const rawPrice = body.priceCoins;
+  const priceCoins = rawPrice === null ? null : typeof rawPrice === 'number' ? rawPrice : NaN;
+  const permission = validatePriceChangePermission({
+    actorRole: admin.profile.role,
+    target,
+    isExistingResource: true,
+    newPriceCoins: priceCoins,
+  });
+
+  if (!permission.allowed) {
+    return jsonResponse(
+      {
+        code: permission.code ?? 'forbidden',
+        error: permission.error ?? 'Not authorized to change pricing.',
+      },
+      permission.code === 'invalid_price' ? 400 : 403,
+      cors
+    );
+  }
+
+  const nowIso = new Date().toISOString();
+  try {
+    if (target === 'episode_price') {
+      const episodeId = typeof body.episodeId === 'string' ? body.episodeId.trim() : '';
+      if (!isValidId(episodeId)) {
+        return jsonResponse({ code: 'invalid_episode', error: 'Provide a valid episodeId.' }, 400, cors);
+      }
+
+      const patchRes = await fetch(
+        `${admin.supabaseUrl}/rest/v1/episodes?id=eq.${encodeURIComponent(episodeId)}`,
+        {
+          method: 'PATCH',
+          headers: supabaseServiceHeaders(admin.serviceRoleKey, {
+            'Content-Type': 'application/json',
+            Prefer: 'return=representation',
+          }),
+          body: JSON.stringify({ price_stars: priceCoins, updated_at: nowIso }),
+        }
+      );
+      const updatedRows = patchRes.ok ? ((await patchRes.json()) as DbRow[]) : [];
+      if (updatedRows.length === 0) {
+        return jsonResponse({ code: 'episode_not_found', error: 'Episode not found.' }, 404, cors);
+      }
+
+      const epTitle = String(updatedRows[0].title ?? episodeId);
+      await writeEdgeAuditLog(admin.supabaseUrl, admin.serviceRoleKey, {
+        adminId: admin.uid,
+        adminEmail: admin.email,
+        action: 'episode_price_change',
+        target: 'episodes',
+        targetId: episodeId,
+        summary: `Changed episode "${epTitle}" price to ${priceCoins} stars`,
+        details: { nextPrice: priceCoins },
+      });
+
+      return jsonResponse(
+        { ok: true, updated: true, target: 'episode_price', episodeId, priceCoins },
+        200,
+        cors
+      );
+    }
+
+    const storyId = typeof body.storyId === 'string' ? body.storyId.trim() : '';
+    if (!isValidId(storyId)) {
+      return jsonResponse({ code: 'invalid_story', error: 'Provide a valid storyId.' }, 400, cors);
+    }
+
+    const patchRes = await fetch(
+      `${admin.supabaseUrl}/rest/v1/stories?id=eq.${encodeURIComponent(storyId)}`,
+      {
+        method: 'PATCH',
+        headers: supabaseServiceHeaders(admin.serviceRoleKey, {
+          'Content-Type': 'application/json',
+          Prefer: 'return=representation',
+        }),
+        body: JSON.stringify({ price_override_coins: priceCoins, updated_at: nowIso }),
+      }
+    );
+    const updatedRows = patchRes.ok ? ((await patchRes.json()) as DbRow[]) : [];
+    if (updatedRows.length === 0) {
+      return jsonResponse({ code: 'story_not_found', error: 'Story not found.' }, 404, cors);
+    }
+
+    const storyTitle = String(updatedRows[0].title ?? storyId);
+    await writeEdgeAuditLog(admin.supabaseUrl, admin.serviceRoleKey, {
+      adminId: admin.uid,
+      adminEmail: admin.email,
+      action: 'story_price_override',
+      target: 'stories',
+      targetId: storyId,
+      summary:
+        priceCoins === null
+          ? `Cleared story-level Star price override for "${storyTitle}"`
+          : `Set story-level Star price override for "${storyTitle}" to ${priceCoins} stars`,
+      details: { nextOverride: priceCoins },
+    });
+
+    return jsonResponse(
+      { ok: true, updated: true, target: 'story_override', storyId, priceOverrideCoins: priceCoins },
+      200,
+      cors
+    );
+  } catch {
+    return jsonResponse(
+      { code: 'internal_error', error: 'Unable to update pricing right now.' },
+      500,
+      cors
+    );
+  }
+}
+
+async function handleSessionAdminEdge(
+  request: Request,
+  env: UniversalEdgeEnv,
+  cors: Record<string, string>
+): Promise<Response> {
+  if (request.method !== 'POST') {
+    return jsonResponse(
+      { code: 'method_not_allowed', error: 'Use POST /api/session/admin.' },
+      405,
+      cors
+    );
+  }
+  const admin = await requireEdgeAdmin(request, env, cors);
+  if (!admin.ok) return admin.response;
+
+  let body: Record<string, unknown>;
+  try {
+    body = (await request.json()) as Record<string, unknown>;
+  } catch {
+    return jsonResponse({ code: 'invalid_body', error: 'Invalid JSON request body.' }, 400, cors);
+  }
+
+  const targetUid = typeof body.targetUid === 'string' ? body.targetUid.trim() : '';
+  const action = typeof body.action === 'string' ? body.action.trim() : '';
+  const reason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 300) : '';
+  const warningCountOverride =
+    typeof body.warningCount === 'number' && Number.isFinite(body.warningCount)
+      ? Math.max(0, Math.min(10, Math.floor(body.warningCount)))
+      : 0;
+
+  if (!isValidUuid(targetUid)) {
+    return jsonResponse({ code: 'invalid_user', error: 'Provide a valid targetUid.' }, 400, cors);
+  }
+  if (
+    action !== 'ban' &&
+    action !== 'unban' &&
+    action !== 'reset_warnings' &&
+    action !== 'force_logout'
+  ) {
+    return jsonResponse(
+      {
+        code: 'invalid_action',
+        error: 'action must be "ban", "unban", "reset_warnings", or "force_logout".',
+      },
+      400,
+      cors
+    );
+  }
+  if ((action === 'ban' || action === 'force_logout') && targetUid === admin.uid) {
+    return jsonResponse(
+      {
+        code: 'invalid_request',
+        error: 'You cannot ban or force-logout your own administrator account.',
+      },
+      400,
+      cors
+    );
+  }
+
+  try {
+    const targetRes = await fetch(
+      `${admin.supabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(targetUid)}&select=*&limit=1`,
+      { headers: supabaseServiceHeaders(admin.serviceRoleKey) }
+    );
+    const targetRows = targetRes.ok ? ((await targetRes.json()) as DbRow[]) : [];
+    const targetProfile = targetRows[0];
+    if (!targetProfile) {
+      return jsonResponse({ code: 'user_not_found', error: 'User profile not found.' }, 404, cors);
+    }
+
+    const targetLabel = String(
+      targetProfile.email || targetProfile.phone_number || targetProfile.display_name || targetUid
+    );
+    const nowIso = new Date().toISOString();
+
+    let nextBanned = Boolean(targetProfile.banned);
+    let nextWarningCount =
+      typeof targetProfile.warning_count === 'number' ? targetProfile.warning_count : 0;
+    let clearedActiveDevice = false;
+    let auditAction = 'user_force_logout';
+    let sessionEventType = 'admin_force_logout';
+    let summary = '';
+    const profileUpdate: Record<string, unknown> = { updated_at: nowIso };
+
+    if (action === 'ban') {
+      const nextBanReason = reason || 'Banned by administrator.';
+      nextBanned = true;
+      profileUpdate.banned = true;
+      profileUpdate.is_disabled = true;
+      profileUpdate.banned_at = nowIso;
+      profileUpdate.ban_reason = nextBanReason;
+      clearedActiveDevice = true;
+      auditAction = 'user_ban';
+      sessionEventType = 'admin_ban';
+      summary = `Banned user ${targetLabel}: ${nextBanReason}`;
+    } else if (action === 'unban') {
+      nextBanned = false;
+      nextWarningCount = 0;
+      profileUpdate.banned = false;
+      profileUpdate.is_disabled = false;
+      profileUpdate.banned_at = null;
+      profileUpdate.ban_reason = null;
+      profileUpdate.warning_count = 0;
+      auditAction = 'user_unban';
+      sessionEventType = 'admin_unban';
+      summary = `Unbanned user ${targetLabel}${reason ? `: ${reason}` : ''}`;
+    } else if (action === 'reset_warnings') {
+      nextWarningCount = warningCountOverride;
+      profileUpdate.warning_count = nextWarningCount;
+      auditAction = 'user_warnings_reset';
+      sessionEventType = 'admin_reset_warnings';
+      summary = `Set warnings for ${targetLabel} to ${nextWarningCount}${reason ? `: ${reason}` : ''}`;
+    } else {
+      clearedActiveDevice = true;
+      auditAction = 'user_force_logout';
+      sessionEventType = 'admin_force_logout';
+      summary = `Forced logout on all devices for ${targetLabel}${reason ? `: ${reason}` : ''}`;
+    }
+
+    const updateRes = await fetch(
+      `${admin.supabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(targetUid)}`,
+      {
+        method: 'PATCH',
+        headers: supabaseServiceHeaders(admin.serviceRoleKey, {
+          'Content-Type': 'application/json',
+          Prefer: 'return=minimal',
+        }),
+        body: JSON.stringify(profileUpdate),
+      }
+    );
+    if (!updateRes.ok) {
+      throw new Error('Failed to update target user profile.');
+    }
+
+    if (clearedActiveDevice) {
+      const revokedToken = `revoked_${crypto.randomUUID()}`;
+      await fetch(`${admin.supabaseUrl}/rest/v1/sessions?on_conflict=user_id`, {
+        method: 'POST',
+        headers: supabaseServiceHeaders(admin.serviceRoleKey, {
+          'Content-Type': 'application/json',
+          Prefer: 'resolution=merge-duplicates,return=minimal',
+        }),
+        body: JSON.stringify({
+          user_id: targetUid,
+          session_id: revokedToken,
+          device_info: { label: 'Revoked by admin' },
+          updated_at: nowIso,
+        }),
+      });
+    }
+
+    // Best-effort Auth ban/unban via Supabase Admin Auth API
+    if (action === 'ban' || action === 'unban') {
+      try {
+        await fetch(
+          `${admin.supabaseUrl}/auth/v1/admin/users/${encodeURIComponent(targetUid)}`,
+          {
+            method: 'PUT',
+            headers: supabaseServiceHeaders(admin.serviceRoleKey, {
+              'Content-Type': 'application/json',
+            }),
+            body: JSON.stringify({
+              ban_duration: action === 'ban' ? '876000h' : 'none',
+            }),
+          }
+        );
+      } catch {
+        // Best-effort auth ban sync
+      }
+    }
+
+    await Promise.all([
+      fetch(`${admin.supabaseUrl}/rest/v1/session_logs`, {
+        method: 'POST',
+        headers: supabaseServiceHeaders(admin.serviceRoleKey, {
+          'Content-Type': 'application/json',
+          Prefer: 'return=minimal',
+        }),
+        body: JSON.stringify({
+          user_id: targetUid,
+          device_id: null,
+          device_info: null,
+          event_type: sessionEventType,
+          warning_count_after: nextWarningCount,
+          banned_after: nextBanned,
+          note: summary,
+        }),
+      }),
+      writeEdgeAuditLog(admin.supabaseUrl, admin.serviceRoleKey, {
+        adminId: admin.uid,
+        adminEmail: admin.email,
+        action: auditAction,
+        target: 'profiles',
+        targetId: targetUid,
+        summary,
+        details: {
+          action,
+          reason: reason || null,
+          banned: nextBanned,
+          warningCount: nextWarningCount,
+        },
+      }),
+    ]);
+
+    return jsonResponse(
+      {
+        ok: true,
+        action,
+        targetUid,
+        banned: nextBanned,
+        warningCount: nextWarningCount,
+        clearedActiveDevice,
+        summary,
+      },
+      200,
+      cors
+    );
+  } catch {
+    return jsonResponse(
+      { code: 'internal_error', error: 'Unable to apply admin session action right now.' },
+      500,
+      cors
+    );
+  }
+}
+
+async function deleteAllTableRowsEdge(
+  supabaseUrl: string,
+  serviceRoleKey: string,
+  table: string,
+  idColumn = 'id',
+  extraFilter = ''
+): Promise<number> {
+  const filter = `${idColumn}=not.is.null${extraFilter ? `&${extraFilter}` : ''}`;
+  const res = await fetch(`${supabaseUrl}/rest/v1/${table}?${filter}`, {
+    method: 'DELETE',
+    headers: supabaseServiceHeaders(serviceRoleKey, {
+      Prefer: 'return=representation',
+    }),
+  });
+  if (!res.ok) return 0;
+  try {
+    const rows = (await res.json()) as unknown[];
+    return Array.isArray(rows) ? rows.length : 0;
+  } catch {
+    return 0;
+  }
+}
+
+async function handleAdminCmsEdge(
+  request: Request,
+  env: UniversalEdgeEnv,
+  cors: Record<string, string>
+): Promise<Response> {
+  if (request.method !== 'POST') {
+    return jsonResponse(
+      { code: 'method_not_allowed', error: 'Use POST /api/admin/cms.' },
+      405,
+      cors
+    );
+  }
+  const admin = await requireEdgeAdmin(request, env, cors);
+  if (!admin.ok) return admin.response;
+
+  let body: { action?: unknown; payload?: unknown };
+  try {
+    body = (await request.json()) as { action?: unknown; payload?: unknown };
+  } catch {
+    return jsonResponse({ code: 'invalid_body', error: 'Invalid JSON request body.' }, 400, cors);
+  }
+
+  const action = typeof body.action === 'string' ? body.action.trim() : '';
+  const payload =
+    body.payload && typeof body.payload === 'object'
+      ? (body.payload as Record<string, unknown>)
+      : {};
+  const nowIso = new Date().toISOString();
+
+  try {
+    if (action === 'audit_logs_clear') {
+      const phrase = typeof payload.confirmPhrase === 'string' ? payload.confirmPhrase : '';
+      if (!validateResetConfirmation('audit_logs_clear', phrase)) {
+        return jsonResponse(
+          { code: 'confirmation_required', error: 'Type CLEAR to confirm clearing audit logs.' },
+          400,
+          cors
+        );
+      }
+      const deleted = await deleteAllTableRowsEdge(
+        admin.supabaseUrl,
+        admin.serviceRoleKey,
+        'audit_logs'
+      );
+      return jsonResponse({ ok: true, deleted }, 200, cors);
+    }
+
+    if (action === 'fresh_launch_reset') {
+      const phrase = typeof payload.confirmPhrase === 'string' ? payload.confirmPhrase : '';
+      if (!validateResetConfirmation('fresh_launch_reset', phrase)) {
+        return jsonResponse(
+          { code: 'confirmation_required', error: 'Type RESET to confirm fresh launch reset.' },
+          400,
+          cors
+        );
+      }
+      const opts = (payload.options ?? {}) as Partial<FreshLaunchResetOptions>;
+      const deletedByCollection: Record<string, number> = {};
+
+      if (opts.clearCatalog) {
+        deletedByCollection.episodes = await deleteAllTableRowsEdge(
+          admin.supabaseUrl,
+          admin.serviceRoleKey,
+          'episodes'
+        );
+        deletedByCollection.stories = await deleteAllTableRowsEdge(
+          admin.supabaseUrl,
+          admin.serviceRoleKey,
+          'stories'
+        );
+        deletedByCollection.creators = await deleteAllTableRowsEdge(
+          admin.supabaseUrl,
+          admin.serviceRoleKey,
+          'creators'
+        );
+      }
+      if (opts.clearEconomyRecords) {
+        deletedByCollection.unlocks = await deleteAllTableRowsEdge(
+          admin.supabaseUrl,
+          admin.serviceRoleKey,
+          'unlocks'
+        );
+        deletedByCollection.transactions = await deleteAllTableRowsEdge(
+          admin.supabaseUrl,
+          admin.serviceRoleKey,
+          'transactions'
+        );
+        await fetch(`${admin.supabaseUrl}/rest/v1/wallets?user_id=not.is.null`, {
+          method: 'PATCH',
+          headers: supabaseServiceHeaders(admin.serviceRoleKey, {
+            'Content-Type': 'application/json',
+            Prefer: 'return=minimal',
+          }),
+          body: JSON.stringify({
+            stars: 0,
+            lifetime_purchased: 0,
+            lifetime_spent: 0,
+            updated_at: nowIso,
+          }),
+        });
+      }
+      if (opts.clearUserActivity) {
+        for (const tbl of [
+          'listening_history',
+          'bookmarks',
+          'daily_unlocks',
+          'story_choices',
+          'creator_requests',
+          'session_logs',
+        ]) {
+          deletedByCollection[tbl] = await deleteAllTableRowsEdge(
+            admin.supabaseUrl,
+            admin.serviceRoleKey,
+            tbl
+          );
+        }
+      }
+      if (opts.clearAuditLogs) {
+        deletedByCollection.audit_logs = await deleteAllTableRowsEdge(
+          admin.supabaseUrl,
+          admin.serviceRoleKey,
+          'audit_logs'
+        );
+      }
+      let siteSettingsReset = false;
+      if (opts.resetSiteSettings) {
+        const clean = sanitizeSiteSettings(DEFAULT_SITE_SETTINGS);
+        await fetch(`${admin.supabaseUrl}/rest/v1/site_settings?on_conflict=id`, {
+          method: 'POST',
+          headers: supabaseServiceHeaders(admin.serviceRoleKey, {
+            'Content-Type': 'application/json',
+            Prefer: 'resolution=merge-duplicates,return=minimal',
+          }),
+          body: JSON.stringify({
+            id: 'main',
+            branding: clean.branding,
+            footer: clean.footer,
+            hero_banners: clean.heroBanners,
+            homepage_sections: clean.homepageSections,
+            languages: clean.languages,
+            default_language: clean.defaultLanguage,
+            legal_pages: clean.legalPages,
+            updated_by_uid: admin.uid,
+            updated_at: nowIso,
+          }),
+        });
+        siteSettingsReset = true;
+      }
+
+      const totalDeleted = Object.values(deletedByCollection).reduce((sum, n) => sum + n, 0);
+      return jsonResponse(
+        { ok: true, totalDeleted, deletedByCollection, siteSettingsReset },
+        200,
+        cors
+      );
+    }
+
+    if (action === 'site_settings_save') {
+      const sanitized = sanitizeSiteSettings(payload.settings);
+      const summary =
+        typeof payload.summary === 'string' && payload.summary.trim()
+          ? payload.summary.trim().slice(0, 300)
+          : 'Updated site settings';
+      const upsertRes = await fetch(`${admin.supabaseUrl}/rest/v1/site_settings?on_conflict=id`, {
+        method: 'POST',
+        headers: supabaseServiceHeaders(admin.serviceRoleKey, {
+          'Content-Type': 'application/json',
+          Prefer: 'resolution=merge-duplicates,return=minimal',
+        }),
+        body: JSON.stringify({
+          id: 'main',
+          branding: sanitized.branding,
+          footer: sanitized.footer,
+          hero_banners: sanitized.heroBanners,
+          homepage_sections: sanitized.homepageSections,
+          languages: sanitized.languages,
+          default_language: sanitized.defaultLanguage,
+          legal_pages: sanitized.legalPages,
+          updated_by_uid: admin.uid,
+          updated_at: nowIso,
+        }),
+      });
+      if (!upsertRes.ok) {
+        return jsonResponse({ code: 'db_error', error: 'Unable to save site settings.' }, 500, cors);
+      }
+      await writeEdgeAuditLog(admin.supabaseUrl, admin.serviceRoleKey, {
+        adminId: admin.uid,
+        adminEmail: admin.email,
+        action: 'site_settings_update',
+        target: 'site_settings',
+        targetId: 'main',
+        summary,
+      });
+      return jsonResponse(
+        {
+          ok: true,
+          settings: {
+            ...sanitized,
+            updatedAt: Date.now(),
+            updatedByUid: admin.uid,
+          },
+        },
+        200,
+        cors
+      );
+    }
+
+    // All other CMS actions (stories, episodes, creators, user_update) gracefully signal
+    // route_not_supported so the client's authenticated Supabase RLS path executes directly.
+    return jsonResponse(
+      { code: 'route_not_supported', error: `CMS action "${action}" uses direct Supabase RLS.` },
+      501,
+      cors
+    );
+  } catch {
+    return jsonResponse(
+      { code: 'internal_error', error: 'Unable to complete admin CMS operation right now.' },
+      500,
+      cors
+    );
+  }
+}
+
 /**
  * Runtime-agnostic Web Fetch API router for Dhruv Tales edge & serverless hosts
  * (Cloudflare Workers, Netlify Functions v2, Deno Deploy, Bun, Fastly, etc.).
@@ -1493,17 +2567,35 @@ export async function handleUniversalEdgeApiRequest(
   if (path === '/api/coins/unlock') {
     return handleCoinsUnlockEdge(request, env, cors);
   }
+  if (path === '/api/coins/admin-adjust') {
+    return handleCoinsAdminAdjustEdge(request, env, cors);
+  }
+  if (path === '/api/coins/pricing') {
+    return handleCoinsPricingEdge(request, env, cors);
+  }
   if (path === '/api/session/register') {
     return handleSessionRegisterEdge(request, env, cors);
   }
   if (path === '/api/session/logout') {
     return handleSessionLogoutEdge(request, env, cors);
   }
+  if (path === '/api/session/admin') {
+    return handleSessionAdminEdge(request, env, cors);
+  }
+  if (path === '/api/admin/cms') {
+    return handleAdminCmsEdge(request, env, cors);
+  }
   if (path === '/api/drive/resolve-path') {
     return handleDriveResolvePath(request, env, cors);
   }
   if (path === '/api/drive/browse') {
     return handleDriveBrowse(request, url, env, cors);
+  }
+  if (path === '/api/media/authorize') {
+    return handleMediaAuthorizeEdge(request, env, cors);
+  }
+  if (path === '/api/media/stream') {
+    return handleProxyStream(request, url, env, cors);
   }
   if (path === '/api/media/proxy-token') {
     return handleProxyToken(request, env, cors);

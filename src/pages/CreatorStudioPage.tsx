@@ -487,25 +487,35 @@ export const CreatorStudioPage: React.FC = () => {
       const seq = ++seqRef.current;
 
       const rawPath = input.path?.trim() ?? '';
-      const rawFileId = input.fileId?.trim() ?? '';
+      let rawFileId = input.fileId?.trim() ?? '';
 
+      // If the creator pasted a Google Drive share URL, extract its File ID automatically
+      let effectivePath = rawPath;
       if (rawPath && /^https?:\/\//i.test(rawPath)) {
-        const msg =
-          'Do not paste a link—type the file path inside your Google Drive folder (for example: Trinetra/EP_1.wav) or click Browse Drive.';
-        setProbe({ status: 'unverified', message: msg });
-        return { ok: false, error: msg };
+        const driveMatch =
+          rawPath.match(/\/file\/d\/([a-zA-Z0-9_-]{10,120})/i) ??
+          rawPath.match(/[?&]id=([a-zA-Z0-9_-]{10,120})/i);
+        if (driveMatch?.[1]) {
+          rawFileId = driveMatch[1];
+          effectivePath = '';
+        } else {
+          const msg =
+            'Paste a Google Drive file link (drive.google.com/file/d/...), type a path inside your Drive folder (e.g. Trinetra/EP_1.mp3), or click Browse Drive.';
+          setProbe({ status: 'unverified', message: msg });
+          return { ok: false, error: msg };
+        }
       }
 
       setProbe({
         status: 'probing',
-        message: rawPath
-          ? `Locating "${rawPath}" via Service Account & detecting real duration…`
+        message: effectivePath
+          ? `Locating "${effectivePath}" via Service Account & detecting real duration…`
           : `Reading Google Drive ${slot} metadata via Service Account…`,
       });
 
       try {
         const resolved = await resolveDrivePathWithServiceAccount({
-          ...(rawPath ? { path: rawPath } : { fileId: rawFileId }),
+          ...(effectivePath ? { path: effectivePath } : { fileId: rawFileId }),
           slot,
         });
         if (seqRef.current !== seq) {
@@ -1826,7 +1836,36 @@ export const CreatorStudioPage: React.FC = () => {
                 {!isPlaceholderMediaRef(episodeForm.audioRef) && (
                   <p className="text-[11px] text-[#A39E93] truncate">
                     Attached: {audioProbe.fileName || 'Google Drive audio file'}
+                    {audioProbe.durationSec && audioProbe.durationSec > 0 && (
+                      <span className="ml-1.5 text-emerald-400 font-mono-tabular">
+                        · {formatRealDuration(audioProbe.durationSec)}
+                      </span>
+                    )}
                   </p>
+                )}
+
+                {audioProbe.resolvedUrl && (
+                  <audio
+                    key={audioProbe.resolvedUrl}
+                    src={audioProbe.resolvedUrl}
+                    controls
+                    controlsList="nodownload"
+                    preload="metadata"
+                    onLoadedMetadata={(e) => {
+                      const a = e.currentTarget;
+                      if (Number.isFinite(a.duration) && a.duration > 0) {
+                        const realDur = Math.max(1, Math.min(86400, Math.round(a.duration)));
+                        setDurationDetected(true);
+                        setAudioProbe((prev) => ({
+                          ...prev,
+                          durationSec: realDur,
+                        }));
+                        setEpisodeForm((prev) => (prev ? { ...prev, durationSec: realDur } : prev));
+                      }
+                    }}
+                    className="w-full h-9 rounded-lg"
+                    aria-label="Audio file preview"
+                  />
                 )}
               </div>
 
@@ -2016,6 +2055,10 @@ export const CreatorStudioPage: React.FC = () => {
                           if (Number.isFinite(v.duration) && v.duration > 0) {
                             const realDur = Math.max(1, Math.min(86400, Math.round(v.duration)));
                             setDurationDetected(true);
+                            setVideoProbe((prev) => ({
+                              ...prev,
+                              durationSec: realDur,
+                            }));
                             setEpisodeForm((prev) => (prev ? { ...prev, durationSec: realDur } : prev));
                           }
                         }}

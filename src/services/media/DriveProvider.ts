@@ -91,6 +91,7 @@ export class DriveProvider implements MediaProvider {
     const res = await fetchApiJson<{
       ok?: boolean;
       streamUrl?: string;
+      url?: string;
       mimeType?: string;
       expiresAt?: number;
       error?: string;
@@ -113,7 +114,8 @@ export class DriveProvider implements MediaProvider {
       );
     }
 
-    if (!res.ok || !res.data?.streamUrl) {
+    const rawStreamUrl = res.data?.streamUrl || res.data?.url;
+    if (!res.ok || !rawStreamUrl) {
       throw new DriveMediaError(
         res.error || 'Could not authorize playback for this private Google Drive episode.',
         res.code,
@@ -121,17 +123,17 @@ export class DriveProvider implements MediaProvider {
       );
     }
 
-    const resolvedStreamUrl = res.data.streamUrl.startsWith('/')
-      ? resolveApiUrl(res.data.streamUrl)
-      : res.data.streamUrl;
+    const resolvedStreamUrl = rawStreamUrl.startsWith('/')
+      ? resolveApiUrl(rawStreamUrl)
+      : rawStreamUrl;
 
     return {
       url: resolvedStreamUrl,
-      mimeType: res.data.mimeType ?? (format === 'video' ? 'video/mp4' : 'audio/mpeg'),
+      mimeType: res.data?.mimeType ?? (format === 'video' ? 'video/mp4' : 'audio/mpeg'),
       provider: 'drive',
       isSimulatedMedia: false,
       isProductionProtected: true,
-      expiresAt: res.data.expiresAt,
+      expiresAt: res.data?.expiresAt,
       label: 'Authorized Private Drive Stream',
     };
   }

@@ -350,7 +350,7 @@ export async function saveCreatorEpisodeToFirestore(
   const titleHi = (form.titleHi.trim() || title).slice(0, 160);
   const description = (form.description ?? '').trim().slice(0, 600);
   const descriptionHi = ((form.descriptionHi ?? '').trim() || description).slice(0, 600);
-  const durationSec = Math.max(10, Math.min(86400, Math.round(form.durationSec || 180)));
+  const durationSec = Math.max(1, Math.min(86400, Math.round(form.durationSec || 180)));
   const priceStars = Math.max(0, Math.min(100_000, Math.floor(form.priceCoins || 0)));
   const mediaRef: MediaRef = form.audioRef ?? form.videoMediaRef ?? {
     provider: 'demo',

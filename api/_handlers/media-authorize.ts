@@ -182,8 +182,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
       signingSecret
     );
 
+    const streamUrl = `/api/media/stream?token=${encodeURIComponent(token)}`;
     res.status(200).json({
-      url: `/api/media/stream?token=${encodeURIComponent(token)}`,
+      ok: true,
+      url: streamUrl,
+      streamUrl,
       expiresAt,
       format: resolvedFormat,
       mimeType: getDefaultMimeTypeForFormat(resolvedFormat),

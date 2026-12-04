@@ -394,3 +394,199 @@ test('edge /api/verify-payment credits Stars via Supabase credit_stars RPC and b
     globalThis.fetch = origFetch;
   }
 });
+
+test('edge /api/media/authorize mints signed /api/media/stream URLs for authorized Drive episodes and blocks unpaid guests', async () => {
+  const origFetch = globalThis.fetch;
+  const driveId = '1AbCdEfGhIjKlMnOpQrStUvWxYz012345';
+  const env = {
+    SUPABASE_URL: 'https://demo.supabase.co',
+    SUPABASE_SERVICE_ROLE_KEY: 'service-role-secret',
+    MEDIA_SIGNING_SECRET: 'unit-test-signing-secret-0123456789abcdef',
+  };
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes('/rest/v1/episodes?id=eq.ep-free-1')) {
+      return new Response(
+        JSON.stringify([
+          {
+            id: 'ep-free-1',
+            story_id: 'story-1',
+            episode_number: 1,
+            title: 'Episode 1',
+            title_hi: 'एपिसोड 1',
+            duration_sec: 125,
+            price_stars: 0,
+            media_ref: { provider: 'drive', id: driveId, type: 'audio' },
+            audio_ref: { provider: 'drive', id: driveId, type: 'audio' },
+            video_media_ref: { provider: 'drive', id: driveId, type: 'video' },
+            is_deleted: false,
+          },
+        ]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/rest/v1/episodes?id=eq.ep-paid-2')) {
+      return new Response(
+        JSON.stringify([
+          {
+            id: 'ep-paid-2',
+            story_id: 'story-1',
+            episode_number: 2,
+            title: 'Episode 2',
+            title_hi: 'एपिसोड 2',
+            duration_sec: 240,
+            price_stars: 20,
+            media_ref: { provider: 'drive', id: driveId, type: 'audio' },
+            audio_ref: { provider: 'drive', id: driveId, type: 'audio' },
+            is_deleted: false,
+          },
+        ]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/rest/v1/stories?id=eq.story-1')) {
+      return new Response(
+        JSON.stringify([
+          {
+            id: 'story-1',
+            slug: 'story-1',
+            title: 'Real Story',
+            title_hi: 'Real Story',
+            visibility: 'published',
+            format: 'hybrid',
+            is_deleted: false,
+          },
+        ]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/rest/v1/economy_settings')) {
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response('Not Found', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    // 1. Free episode authorizes cleanly and never leaks raw Drive file ID
+    const freeRes = await handleUniversalEdgeApiRequest(
+      new Request('https://tales.example.com/api/media/authorize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ episodeId: 'ep-free-1', format: 'video' }),
+      }),
+      env
+    );
+    assert.ok(freeRes);
+    assert.equal(freeRes.status, 200);
+    const freeData = (await freeRes.json()) as Record<string, unknown>;
+    assert.equal(freeData.ok, true);
+    assert.ok(String(freeData.streamUrl ?? '').startsWith('/api/media/stream?token='));
+    assert.equal(freeData.url, freeData.streamUrl);
+    assert.equal(String(freeData.streamUrl).includes(driveId), false);
+
+    // 2. Paid episode rejects unauthenticated guest with 401
+    const paidRes = await handleUniversalEdgeApiRequest(
+      new Request('https://tales.example.com/api/media/authorize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ episodeId: 'ep-paid-2', format: 'audio' }),
+      }),
+      env
+    );
+    assert.ok(paidRes);
+    assert.equal(paidRes.status, 401);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('edge admin routes enforce administrator role and execute pricing/wallet actions', async () => {
+  const origFetch = globalThis.fetch;
+  const adminUid = '11111111-1111-1111-1111-111111111111';
+  const listenerUid = '22222222-2222-2222-2222-222222222222';
+  const env = {
+    SUPABASE_URL: 'https://demo.supabase.co',
+    SUPABASE_SERVICE_ROLE_KEY: 'service-role-secret',
+  };
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const authHeader =
+      init?.headers && typeof init.headers === 'object'
+        ? (init.headers as Record<string, string>).Authorization ||
+          (init.headers as Record<string, string>).authorization ||
+          ''
+        : '';
+
+    if (url === 'https://demo.supabase.co/auth/v1/user') {
+      if (authHeader.includes('admin-jwt')) {
+        return new Response(JSON.stringify({ id: adminUid, email: 'admin@example.com' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ id: listenerUid, email: 'user@example.com' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.includes(`/rest/v1/profiles?id=eq.${adminUid}`)) {
+      return new Response(
+        JSON.stringify([{ id: adminUid, email: 'admin@example.com', role: 'admin', banned: false, is_disabled: false }]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes(`/rest/v1/profiles?id=eq.${listenerUid}`)) {
+      return new Response(
+        JSON.stringify([{ id: listenerUid, email: 'user@example.com', role: 'listener', banned: false, is_disabled: false }]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/rest/v1/episodes?id=eq.ep-1') && init?.method === 'PATCH') {
+      return new Response(JSON.stringify([{ id: 'ep-1', title: 'Ep 1', price_stars: 15 }]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.includes('/rest/v1/audit_logs')) {
+      return new Response('', { status: 201 });
+    }
+    return new Response('Not Found', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    // Listener gets 403 on admin-only routes
+    const deniedRes = await handleUniversalEdgeApiRequest(
+      new Request('https://tales.example.com/api/coins/pricing', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer listener-jwt' },
+        body: JSON.stringify({ target: 'episode_price', episodeId: 'ep-1', priceCoins: 15 }),
+      }),
+      env
+    );
+    assert.ok(deniedRes);
+    assert.equal(deniedRes.status, 403);
+
+    // Admin succeeds cleanly
+    const okRes = await handleUniversalEdgeApiRequest(
+      new Request('https://tales.example.com/api/coins/pricing', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer admin-jwt' },
+        body: JSON.stringify({ target: 'episode_price', episodeId: 'ep-1', priceCoins: 15 }),
+      }),
+      env
+    );
+    assert.ok(okRes);
+    assert.equal(okRes.status, 200);
+    const data = (await okRes.json()) as Record<string, unknown>;
+    assert.equal(data.updated, true);
+    assert.equal(data.priceCoins, 15);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
