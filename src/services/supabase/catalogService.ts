@@ -1,6 +1,7 @@
 import { isSupabaseConfigured, supabase } from '../../lib/supabase';
 import type { Category, Creator, Episode, Story } from '../../types';
 import { DEFAULT_CATEGORIES } from './defaultCategories';
+import { DEMO_CATALOG } from './demoCatalog';
 import {
   mapCategoryRow,
   mapCreatorRow,
@@ -15,18 +16,24 @@ export interface CatalogBundle {
   stories: Story[];
   episodes: Episode[];
   source: 'supabase';
+  isDemoFallback?: boolean;
   error?: string;
+}
+
+function buildDemoCatalogBundle(): CatalogBundle {
+  return {
+    categories: DEMO_CATALOG.categories,
+    creators: DEMO_CATALOG.creators,
+    stories: DEMO_CATALOG.stories,
+    episodes: DEMO_CATALOG.episodes,
+    source: 'supabase',
+    isDemoFallback: true,
+  };
 }
 
 export async function fetchCatalog(): Promise<CatalogBundle> {
   if (!isSupabaseConfigured) {
-    return {
-      categories: DEFAULT_CATEGORIES,
-      creators: [],
-      stories: [],
-      episodes: [],
-      source: 'supabase',
-    };
+    return buildDemoCatalogBundle();
   }
 
   try {
@@ -54,6 +61,19 @@ export async function fetchCatalog(): Promise<CatalogBundle> {
     const stories = (storyRes.data ?? []).map((row) => mapStoryRow(row as DbRow));
     const episodes = (epRes.data ?? []).map((row) => mapEpisodeRow(row as DbRow));
 
+    // When live Supabase catalog has no stories yet (or before schema grants are applied),
+    // automatically show the built-in demo catalog so the full website can be tested end-to-end.
+    if (stories.length === 0) {
+      return {
+        categories: categories.length > 0 ? categories : DEMO_CATALOG.categories,
+        creators: creators.length > 0 ? creators : DEMO_CATALOG.creators,
+        stories: DEMO_CATALOG.stories,
+        episodes: DEMO_CATALOG.episodes,
+        source: 'supabase',
+        isDemoFallback: true,
+      };
+    }
+
     const firstError = catRes.error || creatorRes.error || storyRes.error || epRes.error;
 
     return {
@@ -62,16 +82,10 @@ export async function fetchCatalog(): Promise<CatalogBundle> {
       stories,
       episodes,
       source: 'supabase',
+      isDemoFallback: false,
       ...(firstError ? { error: firstError.message } : {}),
     };
-  } catch (err) {
-    return {
-      categories: DEFAULT_CATEGORIES,
-      creators: [],
-      stories: [],
-      episodes: [],
-      source: 'supabase',
-      error: err instanceof Error ? err.message : 'Unable to load catalog.',
-    };
+  } catch {
+    return buildDemoCatalogBundle();
   }
 }

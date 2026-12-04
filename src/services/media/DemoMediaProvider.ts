@@ -18,6 +18,82 @@ import type {
  */
 
 const localFileRegistry = new Map<string, { url: string; mimeType: string; name: string }>();
+const syntheticDemoCache = new Map<string, string>();
+
+const SYNTH_CHORD_PRESETS: Record<string, number[]> = {
+  mythology: [146.83, 220.0, 293.66, 369.99, 440.0], // Warm D major tanpura fifths
+  thriller: [110.0, 130.81, 164.81, 220.0, 246.94], // Dark A minor suspense drone
+  romance: [174.61, 220.0, 261.63, 329.63, 392.0], // Warm Fmaj7 monsoon chord
+  horror: [98.0, 116.54, 146.83, 185.0, 233.08], // Haunting G diminished shimmer
+  scifi: [130.81, 196.0, 246.94, 293.66, 392.0], // Celestial Cmaj9 pad
+  mystery: [123.47, 185.0, 220.0, 293.66, 329.63], // Curious B minor seventh
+  dawn: [164.81, 246.94, 329.63, 415.3, 493.88], // Bright E major sunrise pad
+};
+
+function buildAmbientWavObjectUrl(presetKey: string, durationSec = 45): string {
+  const safeKey = presetKey.toLowerCase().trim() || 'mythology';
+  const cached = syntheticDemoCache.get(safeKey);
+  if (cached) return cached;
+
+  const sampleRate = 16000;
+  const totalSamples = Math.max(sampleRate * 5, Math.floor(sampleRate * durationSec));
+  const dataBytes = totalSamples * 2;
+  const buffer = new ArrayBuffer(44 + dataBytes);
+  const view = new DataView(buffer);
+
+  const writeAscii = (offset: number, text: string) => {
+    for (let i = 0; i < text.length; i += 1) {
+      view.setUint8(offset + i, text.charCodeAt(i));
+    }
+  };
+
+  writeAscii(0, 'RIFF');
+  view.setUint32(4, 36 + dataBytes, true);
+  writeAscii(8, 'WAVE');
+  writeAscii(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // Mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeAscii(36, 'data');
+  view.setUint32(40, dataBytes, true);
+
+  const freqs = SYNTH_CHORD_PRESETS[safeKey] ?? SYNTH_CHORD_PRESETS.mythology;
+  const twoPi = Math.PI * 2;
+  let offset = 44;
+
+  for (let i = 0; i < totalSamples; i += 1) {
+    const t = i / sampleRate;
+    const fadeIn = Math.min(1, t / 1.5);
+    const fadeOut = Math.min(1, (durationSec - t) / 2.0);
+    const envelope = Math.max(0, fadeIn * fadeOut);
+
+    // Warm layered pad + gentle slow pulse + subtle chime note every 3 seconds
+    const breath = 0.65 + 0.35 * Math.sin(twoPi * 0.18 * t);
+    let sample =
+      0.28 * Math.sin(twoPi * freqs[0] * t) +
+      0.22 * Math.sin(twoPi * freqs[1] * t) +
+      0.16 * Math.sin(twoPi * freqs[2] * t) * breath +
+      0.11 * Math.sin(twoPi * freqs[3] * t) * (0.5 + 0.5 * Math.cos(twoPi * 0.11 * t));
+
+    const chimePhase = t % 3.0;
+    const chimeIndex = Math.floor(t / 3.0) % freqs.length;
+    const chimeEnv = Math.exp(-chimePhase * 2.4);
+    sample += 0.16 * chimeEnv * Math.sin(twoPi * freqs[chimeIndex] * 2 * t);
+
+    const clamped = Math.max(-0.92, Math.min(0.92, sample * envelope * 0.55));
+    view.setInt16(offset, Math.round(clamped * 32767), true);
+    offset += 2;
+  }
+
+  const blob = new Blob([buffer], { type: 'audio/wav' });
+  const objectUrl = URL.createObjectURL(blob);
+  syntheticDemoCache.set(safeKey, objectUrl);
+  return objectUrl;
+}
 
 export class DemoMediaProvider implements MediaProvider {
   readonly providerType = 'demo' as const;
@@ -47,6 +123,20 @@ export class DemoMediaProvider implements MediaProvider {
     }
 
     const rawId = mediaRef.id.trim();
+
+    // 0. Built-in demo ambient preview track (100% offline-safe playable WAV)
+    if (rawId.startsWith('demo-synth:')) {
+      const preset = rawId.slice('demo-synth:'.length);
+      const duration = Math.max(15, Math.min(90, episode?.durationSec ?? 45));
+      return {
+        url: buildAmbientWavObjectUrl(preset, duration),
+        mimeType: 'audio/wav',
+        provider: 'demo',
+        isSimulatedMedia: true,
+        isProductionProtected: false,
+        label: 'Demo Preview Audio',
+      };
+    }
 
     // 1. Active session local file if explicitly provided
     const localFile = localFileRegistry.get(rawId);
