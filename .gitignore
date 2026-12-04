@@ -21,4 +21,7 @@ secrets/*.json
 .vercel
 .wrangler
 dev-dist/
+bun.lock
+bun.lockb
+
 
