@@ -59,8 +59,9 @@ export function toIsoString(value: unknown, fallback?: string): string {
 }
 
 export function normalizeRole(raw: unknown): UserRole {
-  if (raw === 'admin') return 'admin';
-  if (raw === 'creator') return 'creator';
+  const cleaned = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (cleaned === 'admin') return 'admin';
+  if (cleaned === 'creator') return 'creator';
   return 'listener';
 }
 

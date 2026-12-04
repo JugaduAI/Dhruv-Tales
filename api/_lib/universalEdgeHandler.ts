@@ -7,11 +7,28 @@ import {
   resolveDriveFileByPath,
   resolveDriveServiceAccountCredsAsync,
   type DriveServiceAccountEnv,
+  type SecretBindingValue,
 } from './driveServiceAccount.js';
+import {
+  isValidId,
+  mapCoinPackageRow,
+  mapEconomySettingsRow,
+  mapProfileRow,
+  mapTransactionRow,
+  mapUnlockRow,
+  mapWalletRow,
+  sanitizeDeviceInfo,
+  type DbRow,
+} from './dbMappers.js';
+import {
+  DEFAULT_COIN_PACKAGES,
+  type CoinCheckoutReceipt,
+} from './defaultCoinPackages.js';
 import {
   createRazorpayOrder,
   isRazorpayConfigured,
   RazorpayApiError,
+  verifyRazorpayOrderMatchesPackage,
   verifyRazorpayPaymentSignature,
   type RazorpayEnv,
 } from './razorpayCore.js';
@@ -28,11 +45,13 @@ import {
 } from './mediaProxySecurity.js';
 
 export interface UniversalEdgeEnv extends DriveServiceAccountEnv, RazorpayEnv {
-  MEDIA_SIGNING_SECRET?: string;
+  MEDIA_SIGNING_SECRET?: SecretBindingValue;
   ALLOWED_ORIGINS?: string;
-  SUPABASE_URL?: string;
-  SUPABASE_ANON_KEY?: string;
-  SUPABASE_SERVICE_ROLE_KEY?: string;
+  SUPABASE_URL?: SecretBindingValue;
+  VITE_SUPABASE_URL?: SecretBindingValue;
+  SUPABASE_ANON_KEY?: SecretBindingValue;
+  VITE_SUPABASE_ANON_KEY?: SecretBindingValue;
+  SUPABASE_SERVICE_ROLE_KEY?: SecretBindingValue;
 }
 
 interface EdgeProxyPayload {
@@ -84,50 +103,170 @@ function fromBase64Url(input: string): Uint8Array | null {
   }
 }
 
+async function resolveEdgeSecret(val: SecretBindingValue): Promise<string> {
+  if (typeof val === 'string') return val.trim();
+  if (val && typeof val === 'object' && 'get' in val && typeof val.get === 'function') {
+    try {
+      const resolved = await val.get();
+      return typeof resolved === 'string' ? resolved.trim() : '';
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
+async function resolveEdgeSupabaseConfig(env: UniversalEdgeEnv): Promise<{
+  url: string;
+  serviceRoleKey: string;
+  anonKey: string;
+}> {
+  const [urlPrimary, urlFallback, serviceRoleKey, anonPrimary, anonFallback] = await Promise.all([
+    resolveEdgeSecret(env.SUPABASE_URL),
+    resolveEdgeSecret(env.VITE_SUPABASE_URL),
+    resolveEdgeSecret(env.SUPABASE_SERVICE_ROLE_KEY),
+    resolveEdgeSecret(env.SUPABASE_ANON_KEY),
+    resolveEdgeSecret(env.VITE_SUPABASE_ANON_KEY),
+  ]);
+  return {
+    url: (urlPrimary || urlFallback).replace(/\/+$/, ''),
+    serviceRoleKey,
+    anonKey: anonPrimary || anonFallback,
+  };
+}
+
+function supabaseServiceHeaders(serviceRoleKey: string, extra?: Record<string, string>): Record<string, string> {
+  return {
+    apikey: serviceRoleKey,
+    Authorization: `Bearer ${serviceRoleKey}`,
+    Accept: 'application/json',
+    ...extra,
+  };
+}
+
 async function verifySupabaseJwtEdge(
   authorizationHeader: string | null | undefined,
-  env: UniversalEdgeEnv
-): Promise<{ ok: true; uid: string } | { ok: false; status: number; message: string }> {
+  env: UniversalEdgeEnv,
+  options: { requireServiceRole?: boolean } = {}
+): Promise<
+  | {
+      ok: true;
+      uid: string;
+      email: string;
+      profile: ReturnType<typeof mapProfileRow> | null;
+      supabaseUrl: string;
+      serviceRoleKey: string;
+    }
+  | { ok: false; status: number; code: string; message: string; banReason?: string | null }
+> {
   const raw = authorizationHeader?.trim() ?? '';
   const match = raw.match(/^Bearer\s+(.+)$/i);
   const token = match?.[1]?.trim();
   if (!token) {
-    return { ok: false, status: 401, message: 'Sign in required.' };
+    return { ok: false, status: 401, code: 'missing_auth', message: 'Sign in required.' };
   }
 
-  const supabaseUrl = env.SUPABASE_URL?.trim().replace(/\/+$/, '');
-  const apiKey = env.SUPABASE_SERVICE_ROLE_KEY?.trim() || env.SUPABASE_ANON_KEY?.trim();
-  if (!supabaseUrl || !apiKey) {
+  const cfg = await resolveEdgeSupabaseConfig(env);
+  const authApiKey = cfg.serviceRoleKey || cfg.anonKey;
+  if (!cfg.url || !authApiKey) {
     return {
       ok: false,
       status: 503,
+      code: 'server_not_configured',
       message: 'Supabase authentication is not configured on this edge worker.',
     };
   }
+  if (options.requireServiceRole && !cfg.serviceRoleKey) {
+    return {
+      ok: false,
+      status: 503,
+      code: 'server_not_configured',
+      message:
+        'SUPABASE_SERVICE_ROLE_KEY is not configured on this server. Add SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in your Worker Settings -> Variables and Secrets and redeploy.',
+    };
+  }
 
+  let user: { id?: string; email?: string | null };
   try {
-    const resp = await fetch(`${supabaseUrl}/auth/v1/user`, {
+    const resp = await fetch(`${cfg.url}/auth/v1/user`, {
       method: 'GET',
       headers: {
         Authorization: `Bearer ${token}`,
-        apikey: apiKey,
+        apikey: authApiKey,
       },
     });
     if (!resp.ok) {
-      return { ok: false, status: 401, message: 'Invalid or expired session token.' };
+      return {
+        ok: false,
+        status: 401,
+        code: 'invalid_auth_token',
+        message: 'Invalid or expired session token. Please sign in again.',
+      };
     }
-    const user = (await resp.json()) as { id?: string };
+    user = (await resp.json()) as { id?: string; email?: string | null };
     if (!user?.id) {
-      return { ok: false, status: 401, message: 'Invalid session user.' };
+      return {
+        ok: false,
+        status: 401,
+        code: 'invalid_auth_token',
+        message: 'Invalid session user.',
+      };
     }
-    return { ok: true, uid: user.id };
   } catch {
-    return { ok: false, status: 401, message: 'Unable to verify session token.' };
+    return {
+      ok: false,
+      status: 401,
+      code: 'invalid_auth_token',
+      message: 'Unable to verify session token.',
+    };
   }
+
+  let profile: ReturnType<typeof mapProfileRow> | null = null;
+  if (cfg.serviceRoleKey) {
+    try {
+      const [profileResp, sessionResp] = await Promise.all([
+        fetch(
+          `${cfg.url}/rest/v1/profiles?id=eq.${encodeURIComponent(user.id)}&select=*&limit=1`,
+          { method: 'GET', headers: supabaseServiceHeaders(cfg.serviceRoleKey) }
+        ),
+        fetch(
+          `${cfg.url}/rest/v1/sessions?user_id=eq.${encodeURIComponent(user.id)}&select=*&limit=1`,
+          { method: 'GET', headers: supabaseServiceHeaders(cfg.serviceRoleKey) }
+        ),
+      ]);
+      const profileRows = profileResp.ok ? ((await profileResp.json()) as DbRow[]) : [];
+      const sessionRows = sessionResp.ok ? ((await sessionResp.json()) as DbRow[]) : [];
+      if (Array.isArray(profileRows) && profileRows[0]) {
+        profile = mapProfileRow(profileRows[0], sessionRows[0] ?? null);
+        if (profile.banned || profile.isDisabled) {
+          return {
+            ok: false,
+            status: 403,
+            code: 'account_banned',
+            message:
+              profile.banReason ||
+              'Your account has been suspended. Please contact support.',
+            banReason: profile.banReason ?? null,
+          };
+        }
+      }
+    } catch {
+      // Proceed if profile lookup transiently failed; RPCs still enforce DB constraints
+    }
+  }
+
+  return {
+    ok: true,
+    uid: user.id,
+    email: typeof user.email === 'string' ? user.email : '',
+    profile,
+    supabaseUrl: cfg.url,
+    serviceRoleKey: cfg.serviceRoleKey,
+  };
 }
 
 async function importAesGcmKey(env: UniversalEdgeEnv): Promise<CryptoKey> {
-  const secretRaw = env.MEDIA_SIGNING_SECRET?.trim();
+  const secretRaw = await resolveEdgeSecret(env.MEDIA_SIGNING_SECRET);
   let keyMaterial: ArrayBuffer | Uint8Array;
 
   if (secretRaw && secretRaw.length >= 16) {
@@ -675,6 +814,32 @@ async function handleProxyStream(
   }
 }
 
+async function lookupEdgeCoinPackage(
+  packageId: string,
+  env: UniversalEdgeEnv
+) {
+  let pkg = DEFAULT_COIN_PACKAGES.find((p) => p.id === packageId && p.active) ?? null;
+  const cfg = await resolveEdgeSupabaseConfig(env);
+  if (cfg.url && cfg.serviceRoleKey) {
+    try {
+      const resp = await fetch(
+        `${cfg.url}/rest/v1/coin_packages?id=eq.${encodeURIComponent(packageId)}&select=*&limit=1`,
+        { method: 'GET', headers: supabaseServiceHeaders(cfg.serviceRoleKey) }
+      );
+      if (resp.ok) {
+        const rows = (await resp.json()) as DbRow[];
+        if (Array.isArray(rows) && rows[0]) {
+          const dbPkg = mapCoinPackageRow(rows[0]);
+          pkg = dbPkg.active ? dbPkg : null;
+        }
+      }
+    } catch {
+      // Fall back to default package catalog if database lookup fails
+    }
+  }
+  return pkg;
+}
+
 async function handleCreateOrder(
   request: Request,
   env: UniversalEdgeEnv,
@@ -702,16 +867,23 @@ async function handleCreateOrder(
     const notes: Record<string, string> = {};
 
     if (packageId) {
-      const { DEFAULT_COIN_PACKAGES } = await import('./defaultCoinPackages.js');
-      const pkg = DEFAULT_COIN_PACKAGES.find((p) => p.id === packageId && p.active);
-      if (pkg) {
-        amountPaise = Math.round(pkg.priceInr * 100);
-        if (!receipt) {
-          receipt = `star_${pkg.id}_${String(Date.now()).slice(-6)}`;
-        }
-        notes.packageId = pkg.id;
-        notes.packageName = pkg.name;
+      if (!isValidId(packageId)) {
+        return jsonResponse({ code: 'invalid_package', error: 'Invalid Star package ID.' }, 400, cors);
       }
+      const pkg = await lookupEdgeCoinPackage(packageId, env);
+      if (!pkg) {
+        return jsonResponse(
+          { code: 'package_unavailable', error: 'This Star package is no longer available.' },
+          404,
+          cors
+        );
+      }
+      amountPaise = Math.round(pkg.priceInr * 100);
+      if (!receipt) {
+        receipt = `star_${pkg.id}_${String(Date.now()).slice(-6)}`;
+      }
+      notes.packageId = pkg.id;
+      notes.packageName = pkg.name;
     }
 
     const order = await createRazorpayOrder(
@@ -754,14 +926,17 @@ async function handleVerifyPayment(
     body = (await request.json()) as Record<string, unknown>;
   } catch {
     return jsonResponse(
-      { verified: false, code: 'invalid_body', error: 'Invalid JSON request body.' },
+      { verified: false, credited: false, code: 'invalid_body', error: 'Invalid JSON request body.' },
       400,
       cors
     );
   }
 
+  let verifiedPaymentId = '';
+  let verifiedOrderId = '';
+
   try {
-    const result = await verifyRazorpayPaymentSignature(
+    const verification = await verifyRazorpayPaymentSignature(
       {
         razorpay_order_id: body.razorpay_order_id,
         razorpay_payment_id: body.razorpay_payment_id,
@@ -769,24 +944,514 @@ async function handleVerifyPayment(
       },
       env
     );
-    return jsonResponse({ ...result, provider: 'razorpay' }, 200, cors);
+    verifiedPaymentId = verification.payment_id;
+    verifiedOrderId = verification.order_id;
+
+    const packageId = typeof body.packageId === 'string' ? body.packageId.trim() : '';
+
+    if (packageId) {
+      if (!isValidId(packageId)) {
+        return jsonResponse(
+          {
+            verified: true,
+            credited: false,
+            order_id: verification.order_id,
+            payment_id: verification.payment_id,
+            code: 'invalid_package',
+            error: `Payment ${verification.payment_id} was verified, but the Star package ID is invalid. Contact support with your payment ID.`,
+          },
+          400,
+          cors
+        );
+      }
+
+      const authCheck = await verifySupabaseJwtEdge(
+        request.headers.get('authorization'),
+        env,
+        { requireServiceRole: true }
+      );
+      if (!authCheck.ok) {
+        return jsonResponse(
+          {
+            verified: true,
+            credited: false,
+            order_id: verification.order_id,
+            payment_id: verification.payment_id,
+            code: authCheck.code,
+            error:
+              authCheck.code === 'server_not_configured'
+                ? `Payment ${verification.payment_id} was verified, but SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are not set on the server to credit Stars.`
+                : `Payment ${verification.payment_id} was verified, but your session could not be authenticated (${authCheck.message}). Contact support with payment ID ${verification.payment_id}.`,
+          },
+          authCheck.status,
+          cors
+        );
+      }
+
+      const coinPackage = await lookupEdgeCoinPackage(packageId, env);
+      if (!coinPackage) {
+        return jsonResponse(
+          {
+            verified: true,
+            credited: false,
+            order_id: verification.order_id,
+            payment_id: verification.payment_id,
+            code: 'package_unavailable',
+            error: `Payment ${verification.payment_id} succeeded, but Star pack "${packageId}" is no longer active. Contact support with your payment ID.`,
+          },
+          404,
+          cors
+        );
+      }
+
+      await verifyRazorpayOrderMatchesPackage(
+        {
+          orderId: verification.order_id,
+          expectedAmountPaise: Math.round(coinPackage.priceInr * 100),
+          expectedPackageId: coinPackage.id,
+        },
+        env
+      );
+
+      const totalStars = coinPackage.coins + coinPackage.bonusCoins;
+      const rpcResp = await fetch(`${authCheck.supabaseUrl}/rest/v1/rpc/credit_stars`, {
+        method: 'POST',
+        headers: supabaseServiceHeaders(authCheck.serviceRoleKey, {
+          'Content-Type': 'application/json',
+        }),
+        body: JSON.stringify({
+          p_user: authCheck.uid,
+          p_stars: totalStars,
+          p_amount_inr: coinPackage.priceInr,
+          p_order_id: verification.order_id,
+          p_payment_id: verification.payment_id,
+          p_note: `Razorpay payment ${verification.payment_id}: ${coinPackage.name}`,
+        }),
+      });
+
+      let rpcPayload: Record<string, unknown> | null = null;
+      try {
+        rpcPayload = (await rpcResp.json()) as Record<string, unknown>;
+      } catch {
+        rpcPayload = null;
+      }
+
+      if (!rpcResp.ok || !rpcPayload || typeof rpcPayload !== 'object' || !rpcPayload.wallet) {
+        const rawErr =
+          (rpcPayload && typeof rpcPayload.message === 'string' && rpcPayload.message) ||
+          (rpcPayload && typeof rpcPayload.error === 'string' && rpcPayload.error) ||
+          `HTTP ${rpcResp.status}`;
+        const missingFn =
+          rawErr.toLowerCase().includes('could not find the function') ||
+          rawErr.toLowerCase().includes('does not exist');
+        return jsonResponse(
+          {
+            verified: true,
+            credited: false,
+            order_id: verification.order_id,
+            payment_id: verification.payment_id,
+            code: 'credit_failed',
+            error: missingFn
+              ? `Payment ${verification.payment_id} was verified, but Supabase function public.credit_stars is missing. Run supabase/schema.sql in Supabase SQL Editor and contact support with payment ID ${verification.payment_id}.`
+              : `Payment ${verification.payment_id} was verified, but crediting Stars failed (${rawErr}). Contact support with payment ID ${verification.payment_id}.`,
+          },
+          500,
+          cors
+        );
+      }
+
+      const alreadyProcessed = rpcPayload.status === 'already_processed';
+      const nowMs = Date.now();
+      const receipt: CoinCheckoutReceipt = {
+        provider: 'razorpay',
+        receiptId: verification.payment_id,
+        packageId: coinPackage.id,
+        packageName: coinPackage.name,
+        baseCoins: coinPackage.coins,
+        bonusCoins: coinPackage.bonusCoins,
+        coinsCredited: totalStars,
+        totalCoins: totalStars,
+        priceInr: coinPackage.priceInr,
+        isSimulated: false,
+        completedAt: nowMs,
+        message: alreadyProcessed
+          ? `Payment ${verification.payment_id} was already credited to your wallet.`
+          : `Payment verified via Razorpay — added ${totalStars} Stars.`,
+      };
+
+      const tx = rpcPayload.transaction ?? null;
+      return jsonResponse(
+        {
+          verified: true,
+          credited: true,
+          alreadyProcessed,
+          order_id: verification.order_id,
+          payment_id: verification.payment_id,
+          wallet: rpcPayload.wallet,
+          transaction: tx,
+          transactions: tx ? [tx] : [],
+          receipt,
+          provider: 'razorpay',
+          mode: 'server',
+        },
+        200,
+        cors
+      );
+    }
+
+    return jsonResponse({ ...verification, provider: 'razorpay' }, 200, cors);
   } catch (err) {
     if (err instanceof RazorpayApiError) {
       return jsonResponse(
-        { verified: false, code: err.code, error: err.message },
+        {
+          verified: false,
+          credited: false,
+          ...(verifiedOrderId ? { order_id: verifiedOrderId } : {}),
+          ...(verifiedPaymentId ? { payment_id: verifiedPaymentId } : {}),
+          code: err.code,
+          error: err.message,
+        },
         err.status,
         cors
       );
     }
     return jsonResponse(
       {
-        verified: false,
+        verified: Boolean(verifiedPaymentId),
+        credited: false,
+        ...(verifiedOrderId ? { order_id: verifiedOrderId } : {}),
+        ...(verifiedPaymentId ? { payment_id: verifiedPaymentId } : {}),
         code: 'verification_error',
-        error: 'Unable to verify payment signature right now.',
+        error: verifiedPaymentId
+          ? `Payment ${verifiedPaymentId} was verified, but crediting Stars failed unexpectedly. Contact support with payment ID ${verifiedPaymentId}.`
+          : 'Unable to verify payment signature right now.',
       },
       500,
       cors
     );
+  }
+}
+
+async function handleCoinsWalletEdge(
+  request: Request,
+  env: UniversalEdgeEnv,
+  cors: Record<string, string>
+): Promise<Response> {
+  if (request.method !== 'GET') {
+    return jsonResponse({ code: 'method_not_allowed', error: 'Use GET /api/coins/wallet.' }, 405, cors);
+  }
+
+  const authCheck = await verifySupabaseJwtEdge(request.headers.get('authorization'), env, {
+    requireServiceRole: true,
+  });
+  if (!authCheck.ok) {
+    return jsonResponse(
+      {
+        code: authCheck.code,
+        error: authCheck.message,
+        ...(authCheck.banReason ? { banReason: authCheck.banReason } : {}),
+      },
+      authCheck.status,
+      cors
+    );
+  }
+
+  const { supabaseUrl, serviceRoleKey, uid } = authCheck;
+  const headers = supabaseServiceHeaders(serviceRoleKey);
+  const encUid = encodeURIComponent(uid);
+
+  try {
+    const [walletResp, txResp, unlocksResp, pkgResp, ecoResp] = await Promise.all([
+      fetch(`${supabaseUrl}/rest/v1/wallets?user_id=eq.${encUid}&select=*&limit=1`, { headers }),
+      fetch(
+        `${supabaseUrl}/rest/v1/transactions?user_id=eq.${encUid}&select=*&order=created_at.desc&limit=200`,
+        { headers }
+      ),
+      fetch(
+        `${supabaseUrl}/rest/v1/unlocks?user_id=eq.${encUid}&select=*&order=unlocked_at.desc&limit=500`,
+        { headers }
+      ),
+      fetch(
+        `${supabaseUrl}/rest/v1/coin_packages?active=eq.true&select=*&order=sort_order.asc`,
+        { headers }
+      ),
+      fetch(`${supabaseUrl}/rest/v1/economy_settings?id=eq.economy&select=*&limit=1`, { headers }),
+    ]);
+
+    const walletRows = walletResp.ok ? ((await walletResp.json()) as DbRow[]) : [];
+    const txRows = txResp.ok ? ((await txResp.json()) as DbRow[]) : [];
+    const unlockRows = unlocksResp.ok ? ((await unlocksResp.json()) as DbRow[]) : [];
+    const pkgRows = pkgResp.ok ? ((await pkgResp.json()) as DbRow[]) : [];
+    const ecoRows = ecoResp.ok ? ((await ecoResp.json()) as DbRow[]) : [];
+
+    const wallet = mapWalletRow(uid, walletRows[0] ?? null);
+    const transactions = (Array.isArray(txRows) ? txRows : []).map(mapTransactionRow);
+    const unlocks = (Array.isArray(unlockRows) ? unlockRows : []).map(mapUnlockRow);
+    const dbPackages = (Array.isArray(pkgRows) ? pkgRows : []).map(mapCoinPackageRow);
+    const packages = dbPackages.length > 0 ? dbPackages : DEFAULT_COIN_PACKAGES;
+    const economySettings = mapEconomySettingsRow(ecoRows[0] ?? null);
+
+    return jsonResponse(
+      { wallet, transactions, unlocks, packages, economySettings },
+      200,
+      cors
+    );
+  } catch {
+    return jsonResponse(
+      { code: 'internal_error', error: 'Unable to load Star wallet right now.' },
+      500,
+      cors
+    );
+  }
+}
+
+async function handleCoinsUnlockEdge(
+  request: Request,
+  env: UniversalEdgeEnv,
+  cors: Record<string, string>
+): Promise<Response> {
+  if (request.method !== 'POST') {
+    return jsonResponse({ code: 'method_not_allowed', error: 'Use POST /api/coins/unlock.' }, 405, cors);
+  }
+
+  const authCheck = await verifySupabaseJwtEdge(request.headers.get('authorization'), env, {
+    requireServiceRole: true,
+  });
+  if (!authCheck.ok) {
+    return jsonResponse(
+      {
+        code: authCheck.code,
+        error: authCheck.message,
+        ...(authCheck.banReason ? { banReason: authCheck.banReason } : {}),
+      },
+      authCheck.status,
+      cors
+    );
+  }
+
+  let body: Record<string, unknown>;
+  try {
+    body = (await request.json()) as Record<string, unknown>;
+  } catch {
+    return jsonResponse({ code: 'invalid_body', error: 'Invalid JSON request body.' }, 400, cors);
+  }
+
+  const episodeId = typeof body.episodeId === 'string' ? body.episodeId.trim() : '';
+  if (!isValidId(episodeId)) {
+    return jsonResponse({ code: 'invalid_episode', error: 'Provide a valid episodeId.' }, 400, cors);
+  }
+
+  try {
+    const rpcResp = await fetch(`${authCheck.supabaseUrl}/rest/v1/rpc/unlock_episode`, {
+      method: 'POST',
+      headers: supabaseServiceHeaders(authCheck.serviceRoleKey, {
+        'Content-Type': 'application/json',
+      }),
+      body: JSON.stringify({
+        p_user: authCheck.uid,
+        p_episode: episodeId,
+      }),
+    });
+
+    const result = (await rpcResp.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!rpcResp.ok || !result || typeof result !== 'object') {
+      return jsonResponse(
+        { code: 'internal_error', error: 'Unable to unlock this episode right now.' },
+        500,
+        cors
+      );
+    }
+
+    const status = String(result.status ?? '');
+    if (status === 'episode_not_found') {
+      return jsonResponse({ code: 'episode_not_found', error: 'Episode not found.' }, 404, cors);
+    }
+    if (status === 'invalid_request') {
+      return jsonResponse(
+        { code: 'invalid_episode', error: String(result.error ?? 'Provide a valid episodeId.') },
+        400,
+        cors
+      );
+    }
+    if (status === 'free_episode') {
+      return jsonResponse(
+        {
+          unlocked: true,
+          alreadyUnlocked: false,
+          freeEpisode: true,
+          effectivePrice: 0,
+          wallet: result.wallet,
+        },
+        200,
+        cors
+      );
+    }
+    if (status === 'already_unlocked') {
+      return jsonResponse(
+        {
+          unlocked: true,
+          alreadyUnlocked: true,
+          effectivePrice: result.effectivePrice,
+          wallet: result.wallet,
+          unlock: result.unlock,
+        },
+        200,
+        cors
+      );
+    }
+    if (status === 'insufficient_balance') {
+      return jsonResponse(
+        {
+          code: 'insufficient_balance',
+          error: String(result.error ?? 'Insufficient Star balance to unlock this episode.'),
+          effectivePrice: result.effectivePrice,
+          requiredCoins: result.effectivePrice,
+          currentBalance: result.currentBalance,
+          shortfall: result.shortfall,
+        },
+        402,
+        cors
+      );
+    }
+
+    return jsonResponse(
+      {
+        unlocked: true,
+        alreadyUnlocked: false,
+        effectivePrice: result.effectivePrice,
+        wallet: result.wallet,
+        transaction: result.transaction,
+        unlock: result.unlock,
+      },
+      200,
+      cors
+    );
+  } catch {
+    return jsonResponse(
+      { code: 'internal_error', error: 'Unable to unlock this episode right now.' },
+      500,
+      cors
+    );
+  }
+}
+
+async function handleSessionRegisterEdge(
+  request: Request,
+  env: UniversalEdgeEnv,
+  cors: Record<string, string>
+): Promise<Response> {
+  if (request.method !== 'POST') {
+    return jsonResponse(
+      { code: 'method_not_allowed', error: 'Use POST /api/session/register.' },
+      405,
+      cors
+    );
+  }
+
+  const authCheck = await verifySupabaseJwtEdge(request.headers.get('authorization'), env, {
+    requireServiceRole: true,
+  });
+  if (!authCheck.ok) {
+    return jsonResponse(
+      {
+        code: authCheck.code,
+        error: authCheck.message,
+        ...(authCheck.banReason ? { banReason: authCheck.banReason } : {}),
+      },
+      authCheck.status,
+      cors
+    );
+  }
+
+  let body: Record<string, unknown> = {};
+  try {
+    body = (await request.json()) as Record<string, unknown>;
+  } catch {
+    body = {};
+  }
+
+  const rawSessionId =
+    (typeof body.sessionId === 'string' && body.sessionId.trim()) ||
+    (typeof body.deviceId === 'string' && body.deviceId.trim()) ||
+    '';
+  const sessionId = rawSessionId.replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 128);
+  if (sessionId.length < 8) {
+    return jsonResponse(
+      { code: 'invalid_session', error: 'Valid sessionId (min 8 chars) is required.' },
+      400,
+      cors
+    );
+  }
+
+  const deviceInfo = sanitizeDeviceInfo(body.deviceInfo);
+  const nowIso = new Date().toISOString();
+
+  try {
+    await fetch(`${authCheck.supabaseUrl}/rest/v1/sessions?on_conflict=user_id`, {
+      method: 'POST',
+      headers: supabaseServiceHeaders(authCheck.serviceRoleKey, {
+        'Content-Type': 'application/json',
+        Prefer: 'resolution=merge-duplicates,return=minimal',
+      }),
+      body: JSON.stringify({
+        user_id: authCheck.uid,
+        session_id: sessionId,
+        device_info: deviceInfo,
+        updated_at: nowIso,
+      }),
+    });
+
+    return jsonResponse(
+      {
+        ok: true,
+        status: 'registered',
+        sessionId,
+        replacedPrevious: false,
+        profile: authCheck.profile,
+      },
+      200,
+      cors
+    );
+  } catch {
+    return jsonResponse(
+      { code: 'internal_error', error: 'Unable to register device session right now.' },
+      500,
+      cors
+    );
+  }
+}
+
+async function handleSessionLogoutEdge(
+  request: Request,
+  env: UniversalEdgeEnv,
+  cors: Record<string, string>
+): Promise<Response> {
+  if (request.method !== 'POST') {
+    return jsonResponse(
+      { code: 'method_not_allowed', error: 'Use POST /api/session/logout.' },
+      405,
+      cors
+    );
+  }
+
+  const authCheck = await verifySupabaseJwtEdge(request.headers.get('authorization'), env, {
+    requireServiceRole: true,
+  });
+  if (!authCheck.ok) {
+    return jsonResponse({ code: authCheck.code, error: authCheck.message }, authCheck.status, cors);
+  }
+
+  try {
+    await fetch(
+      `${authCheck.supabaseUrl}/rest/v1/sessions?user_id=eq.${encodeURIComponent(authCheck.uid)}`,
+      {
+        method: 'DELETE',
+        headers: supabaseServiceHeaders(authCheck.serviceRoleKey),
+      }
+    );
+    return jsonResponse({ ok: true, status: 'logged_out' }, 200, cors);
+  } catch {
+    return jsonResponse({ ok: true, status: 'logged_out' }, 200, cors);
   }
 }
 
@@ -822,6 +1487,18 @@ export async function handleUniversalEdgeApiRequest(
   if (path === '/api/verify-payment') {
     return handleVerifyPayment(request, env, cors);
   }
+  if (path === '/api/coins/wallet') {
+    return handleCoinsWalletEdge(request, env, cors);
+  }
+  if (path === '/api/coins/unlock') {
+    return handleCoinsUnlockEdge(request, env, cors);
+  }
+  if (path === '/api/session/register') {
+    return handleSessionRegisterEdge(request, env, cors);
+  }
+  if (path === '/api/session/logout') {
+    return handleSessionLogoutEdge(request, env, cors);
+  }
   if (path === '/api/drive/resolve-path') {
     return handleDriveResolvePath(request, env, cors);
   }
@@ -835,19 +1512,18 @@ export async function handleUniversalEdgeApiRequest(
     return handleProxyStream(request, url, env, cors);
   }
   if (path === '/api/health') {
-    const [{ diagnostic }, razorpayConfigured] = await Promise.all([
+    const [{ diagnostic }, razorpayConfigured, supaCfg] = await Promise.all([
       resolveDriveServiceAccountCredsAsync(env),
       isRazorpayConfigured(env),
+      resolveEdgeSupabaseConfig(env),
     ]);
     return jsonResponse(
       {
         ok: true,
         service: serviceName,
         proxy: true,
-        supabaseConfigured: Boolean(
-          env.SUPABASE_URL?.trim() &&
-            (env.SUPABASE_SERVICE_ROLE_KEY?.trim() || env.SUPABASE_ANON_KEY?.trim())
-        ),
+        supabaseConfigured: Boolean(supaCfg.url && (supaCfg.serviceRoleKey || supaCfg.anonKey)),
+        supabaseAdminConfigured: Boolean(supaCfg.url && supaCfg.serviceRoleKey),
         driveConfigured: diagnostic.configured,
         driveServiceAccountConfigured: diagnostic.configured,
         driveStatus: diagnostic.status,

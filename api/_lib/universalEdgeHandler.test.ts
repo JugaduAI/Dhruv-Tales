@@ -227,3 +227,170 @@ MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj
   });
   assert.equal(invalidRes.diagnostic.status, 'invalid_json');
 });
+
+test('edge /api/verify-payment credits Stars via Supabase credit_stars RPC and blocks package-swap tampering', async () => {
+  const { computeRazorpaySignature } = await import('./razorpayCore.js');
+  const origFetch = globalThis.fetch;
+
+  const orderId = 'order_TestOrder12345';
+  const paymentId = 'pay_TestPayment98765';
+  const secret = 'rzp_test_secret_1234567890';
+  const signature = await computeRazorpaySignature(orderId, paymentId, secret);
+
+  const env: UniversalEdgeEnv = {
+    RAZORPAY_KEY_ID: 'rzp_test_key123',
+    RAZORPAY_KEY_SECRET: secret,
+    SUPABASE_URL: 'https://demo.supabase.co',
+    SUPABASE_SERVICE_ROLE_KEY: 'service-role-secret-test',
+  };
+
+  let rpcCalled = false;
+  const rpcCalls: Record<string, unknown>[] = [];
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+
+    if (url === 'https://demo.supabase.co/auth/v1/user') {
+      return new Response(JSON.stringify({ id: '11111111-1111-1111-1111-111111111111', email: 'user@example.com' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.startsWith('https://demo.supabase.co/rest/v1/profiles')) {
+      return new Response(
+        JSON.stringify([{ id: '11111111-1111-1111-1111-111111111111', role: 'listener', banned: false }]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.startsWith('https://demo.supabase.co/rest/v1/sessions')) {
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.startsWith('https://demo.supabase.co/rest/v1/coin_packages')) {
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.startsWith('https://api.razorpay.com/v1/orders/')) {
+      return new Response(
+        JSON.stringify({
+          id: orderId,
+          amount: 4900,
+          currency: 'INR',
+          notes: { packageId: 'pkg-starter-50' },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url === 'https://demo.supabase.co/rest/v1/rpc/credit_stars') {
+      rpcCalled = true;
+      rpcCalls.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+      return new Response(
+        JSON.stringify({
+          status: 'credited',
+          wallet: {
+            uid: '11111111-1111-1111-1111-111111111111',
+            balance: 50,
+            lifetimePurchased: 50,
+            lifetimeSpent: 0,
+            updatedAt: Date.now(),
+          },
+          transaction: {
+            id: `rzp_${paymentId}`,
+            uid: '11111111-1111-1111-1111-111111111111',
+            type: 'purchase',
+            amount: 50,
+            balanceAfter: 50,
+            createdAt: Date.now(),
+            note: `Razorpay payment ${paymentId}: Starter Pack`,
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response('Not Found', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    // 1. Valid purchase credits Stars and returns wallet + receipt
+    const okRes = await handleUniversalEdgeApiRequest(
+      new Request('https://tales.example.com/api/verify-payment', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer valid-supabase-jwt',
+        },
+        body: JSON.stringify({
+          razorpay_order_id: orderId,
+          razorpay_payment_id: paymentId,
+          razorpay_signature: signature,
+          packageId: 'pkg-starter-50',
+        }),
+      }),
+      env
+    );
+    assert.ok(okRes);
+    assert.equal(okRes.status, 200);
+    const okData = (await okRes.json()) as Record<string, unknown>;
+    assert.equal(okData.verified, true);
+    assert.equal(okData.credited, true);
+    assert.equal(rpcCalled, true);
+    assert.equal((okData.wallet as { balance?: number })?.balance, 50);
+    assert.equal(rpcCalls[0]?.p_stars, 50);
+    assert.equal(rpcCalls[0]?.p_payment_id, paymentId);
+
+    // 2. Tampered packageId swap (paid ₹49 order, claiming ₹699 Patron Vault) must be rejected
+    rpcCalled = false;
+    const swapRes = await handleUniversalEdgeApiRequest(
+      new Request('https://tales.example.com/api/verify-payment', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer valid-supabase-jwt',
+        },
+        body: JSON.stringify({
+          razorpay_order_id: orderId,
+          razorpay_payment_id: paymentId,
+          razorpay_signature: signature,
+          packageId: 'pkg-patron-1000',
+        }),
+      }),
+      env
+    );
+    assert.ok(swapRes);
+    assert.equal(swapRes.status, 400);
+    assert.equal(rpcCalled, false);
+
+    // 3. Missing SUPABASE_SERVICE_ROLE_KEY returns explicit 503 with credited:false (not silent 200)
+    const misconfiguredRes = await handleUniversalEdgeApiRequest(
+      new Request('https://tales.example.com/api/verify-payment', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer valid-supabase-jwt',
+        },
+        body: JSON.stringify({
+          razorpay_order_id: orderId,
+          razorpay_payment_id: paymentId,
+          razorpay_signature: signature,
+          packageId: 'pkg-starter-50',
+        }),
+      }),
+      {
+        RAZORPAY_KEY_ID: 'rzp_test_key123',
+        RAZORPAY_KEY_SECRET: secret,
+        SUPABASE_URL: 'https://demo.supabase.co',
+      }
+    );
+    assert.ok(misconfiguredRes);
+    assert.equal(misconfiguredRes.status, 503);
+    const misData = (await misconfiguredRes.json()) as Record<string, unknown>;
+    assert.equal(misData.credited, false);
+    assert.ok(String(misData.error ?? '').includes('SUPABASE_SERVICE_ROLE_KEY'));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

@@ -323,7 +323,8 @@ export async function runRazorpayCheckout(
     !verifyRes.ok ||
     !verifyRes.data ||
     verifyRes.data.verified !== true ||
-    verifyRes.data.credited === false
+    verifyRes.data.credited !== true ||
+    !verifyRes.data.wallet
   ) {
     return {
       ok: false,
@@ -331,7 +332,9 @@ export async function runRazorpayCheckout(
       paymentId: paymentPayload.razorpay_payment_id,
       error:
         verifyRes.error ||
-        `Payment verification could not credit Stars. Please contact support with payment ID ${paymentPayload.razorpay_payment_id}.`,
+        (verifyRes.data?.verified === true
+          ? `Payment ${paymentPayload.razorpay_payment_id} was verified by Razorpay, but the server did not credit Stars to your wallet. Check that SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are configured on your host and contact support with payment ID ${paymentPayload.razorpay_payment_id}.`
+          : `Payment verification failed. If money was deducted, contact support with payment ID ${paymentPayload.razorpay_payment_id}.`),
     };
   }
 

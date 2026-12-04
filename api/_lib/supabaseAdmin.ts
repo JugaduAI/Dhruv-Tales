@@ -18,7 +18,7 @@ let cachedEnvSignature = '';
 function readSupabaseServerEnv(
   env: NodeJS.ProcessEnv | Record<string, string | undefined> = process.env
 ): { url: string; serviceRoleKey: string } {
-  const url = (env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
+  const url = (env.SUPABASE_URL || env.VITE_SUPABASE_URL || '').trim().replace(/\/+$/, '');
   const serviceRoleKey = (env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
   return { url, serviceRoleKey };
 }

@@ -6,7 +6,11 @@ import {
   DEFAULT_COIN_PACKAGES,
   type CoinCheckoutReceipt,
 } from './_lib/defaultCoinPackages.js';
-import { RazorpayApiError, verifyRazorpayPaymentSignature } from './_lib/razorpayCore.js';
+import {
+  RazorpayApiError,
+  verifyRazorpayOrderMatchesPackage,
+  verifyRazorpayPaymentSignature,
+} from './_lib/razorpayCore.js';
 import { isSupabaseAdminConfigured, ServerConfigError } from './_lib/supabaseAdmin.js';
 
 function parseBody(req: VercelRequest): Record<string, unknown> {
@@ -76,7 +80,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
         return;
       }
 
-      const auth = await requireAuth(req);
+      // Verify authentic Supabase JWT & reject banned accounts; skip single-device session mismatch
+      // so a paid customer never loses credited Stars due to a stale browser tab session ID.
+      const auth = await requireAuth(req, { skipSessionCheck: true });
       const { supabase, uid } = auth;
 
       let coinPackage = DEFAULT_COIN_PACKAGES.find((p) => p.id === packageId && p.active) ?? null;
@@ -103,6 +109,15 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
         return;
       }
 
+      await verifyRazorpayOrderMatchesPackage(
+        {
+          orderId: verification.order_id,
+          expectedAmountPaise: Math.round(coinPackage.priceInr * 100),
+          expectedPackageId: coinPackage.id,
+        },
+        process.env
+      );
+
       const totalStars = coinPackage.coins + coinPackage.bonusCoins;
       const { data: rpcResult, error: rpcError } = await supabase.rpc('credit_stars', {
         p_user: uid,
@@ -114,7 +129,15 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
       });
 
       if (rpcError || !rpcResult || typeof rpcResult !== 'object') {
-        throw new Error(rpcError?.message || 'credit_stars RPC returned an unexpected result.');
+        const rawErr = rpcError?.message || 'credit_stars RPC returned an unexpected result.';
+        const missingFn =
+          rawErr.toLowerCase().includes('could not find the function') ||
+          rawErr.toLowerCase().includes('does not exist');
+        throw new Error(
+          missingFn
+            ? `Supabase function public.credit_stars is missing. Run supabase/schema.sql in Supabase SQL Editor.`
+            : rawErr
+        );
       }
 
       const resultObj = rpcResult as {
@@ -149,6 +172,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
         order_id: verification.order_id,
         payment_id: verification.payment_id,
         wallet: resultObj.wallet ?? null,
+        transaction: resultObj.transaction ?? null,
         transactions: resultObj.transaction ? [resultObj.transaction] : [],
         receipt,
         provider: 'razorpay',

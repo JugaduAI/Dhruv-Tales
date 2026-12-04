@@ -302,3 +302,72 @@ export async function verifyRazorpayPaymentSignature(
     payment_id: paymentId,
   };
 }
+
+/**
+ * Cross-checks the Razorpay Order record against the selected Star package price/ID
+ * to prevent client-side packageId swapping after checkout.
+ * Only rejects when Razorpay explicitly returns a mismatched packageId or lower amount.
+ */
+export async function verifyRazorpayOrderMatchesPackage(
+  params: {
+    orderId: string;
+    expectedAmountPaise: number;
+    expectedPackageId: string;
+  },
+  env: RazorpayEnv,
+  fetchImpl: typeof fetch = fetch
+): Promise<void> {
+  const orderId = params.orderId.trim();
+  if (!/^[a-zA-Z0-9_-]{6,80}$/.test(orderId)) {
+    throw new RazorpayApiError('invalid_signature', 400, 'Invalid Razorpay order ID format.');
+  }
+
+  const creds = await resolveRazorpayCredentials(env);
+  if (!creds) return;
+
+  let response: Response;
+  try {
+    const basicAuth = btoa(`${creds.keyId}:${creds.keySecret}`);
+    response = await fetchImpl(`${RAZORPAY_ORDERS_ENDPOINT}/${encodeURIComponent(orderId)}`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Basic ${basicAuth}`,
+        Accept: 'application/json',
+      },
+    });
+  } catch {
+    return;
+  }
+
+  if (!response.ok) return;
+
+  let data: Record<string, unknown> = {};
+  try {
+    data = (await response.json()) as Record<string, unknown>;
+  } catch {
+    return;
+  }
+
+  const notes =
+    data.notes && typeof data.notes === 'object' ? (data.notes as Record<string, unknown>) : null;
+  const orderPackageId =
+    notes && typeof notes.packageId === 'string' ? notes.packageId.trim() : '';
+
+  if (orderPackageId && orderPackageId !== params.expectedPackageId) {
+    throw new RazorpayApiError(
+      'invalid_signature',
+      400,
+      'Payment order does not match the requested Star package.'
+    );
+  }
+
+  if (typeof data.amount === 'number' && Number.isFinite(data.amount)) {
+    if (data.amount < params.expectedAmountPaise) {
+      throw new RazorpayApiError(
+        'invalid_amount',
+        400,
+        'Paid order amount is lower than the selected Star package price.'
+      );
+    }
+  }
+}
