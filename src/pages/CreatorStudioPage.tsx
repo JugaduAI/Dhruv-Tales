@@ -36,8 +36,7 @@ import { formatPlayCount } from '../services/access/episodeAccess';
 import {
   deleteCreatorEpisodeFromFirestore,
   deleteCreatorStoryFromFirestore,
-  fetchCreatorAnalyticsHistory,
-  fetchCreatorOwnStories,
+  fetchStudioWorkspaceData,
   persistReorderedEpisodesToFirestore,
   saveCreatorEpisodeToFirestore,
   saveCreatorStoryToFirestore,
@@ -60,7 +59,6 @@ import {
   type VideoAspectFormat,
 } from '../services/media/portraitVideo';
 import {
-  canManageStory,
   computeCreatorStats,
   computeStoryAnalytics,
   reorderEpisodeList,
@@ -140,14 +138,13 @@ export const CreatorStudioPage: React.FC = () => {
     profile,
     categories,
     creators,
-    stories: catalogStories,
-    episodes: catalogEpisodes,
     history: localHistory,
     refreshCatalog,
   } = useAppData();
 
   const [activeTab, setActiveTab] = useState<StudioTab>('stories');
   const [ownStories, setOwnStories] = useState<Story[]>([]);
+  const [studioEpisodes, setStudioEpisodes] = useState<Episode[]>([]);
   const [analyticsHistory, setAnalyticsHistory] = useState<ListeningHistoryEntry[]>([]);
   const [loadingStudio, setLoadingStudio] = useState(true);
   const [selectedStoryId, setSelectedStoryId] = useState<string>('');
@@ -225,7 +222,7 @@ export const CreatorStudioPage: React.FC = () => {
     const provider = getMediaProvider(videoRef.provider);
     const previewEpisodeContext =
       episodeForm?.id && selectedStoryId
-        ? catalogEpisodes.find((ep) => ep.id === episodeForm.id)
+        ? studioEpisodes.find((ep) => ep.id === episodeForm.id)
         : undefined;
     void provider
       .getPlaybackUrl(videoRef, profile, previewEpisodeContext)
@@ -254,7 +251,7 @@ export const CreatorStudioPage: React.FC = () => {
     episodeForm?.id,
     videoProbe.resolvedUrl,
     selectedStoryId,
-    catalogEpisodes,
+    studioEpisodes,
     profile,
   ]);
 
@@ -262,32 +259,26 @@ export const CreatorStudioPage: React.FC = () => {
     if (!profile) return;
     setLoadingStudio(true);
     try {
-      const [fetchedStories, fetchedHistory] = await Promise.all([
-        fetchCreatorOwnStories(profile.uid),
-        fetchCreatorAnalyticsHistory(profile.uid),
-      ]);
-      // Merge Firestore owned stories with any matching catalog stories (admin can also manage all stories)
-      const byId = new Map<string, Story>();
-      for (const s of fetchedStories) {
-        byId.set(s.id, s);
-      }
-      if (profile.role === 'admin') {
-        for (const s of catalogStories) {
-          if (!byId.has(s.id)) byId.set(s.id, s);
-        }
-      } else {
-        for (const s of catalogStories) {
-          if (canManageStory(profile, s) && !byId.has(s.id)) {
-            byId.set(s.id, s);
-          }
-        }
-      }
-      const list = Array.from(byId.values()).sort(
-        (a, b) => Date.parse(b.updatedAt || b.publishedAt) - Date.parse(a.updatedAt || a.publishedAt)
+      const workspace = await fetchStudioWorkspaceData(
+        profile.uid,
+        profile.role === 'admin'
       );
-      setOwnStories(list);
-      setAnalyticsHistory(fetchedHistory);
-      setSelectedStoryId((prev) => (prev && byId.has(prev) ? prev : list[0]?.id ?? ''));
+      const realStories = workspace.stories
+        .filter((s) => !s.id.startsWith('demo-'))
+        .sort(
+          (a, b) =>
+            Date.parse(b.updatedAt || b.publishedAt) - Date.parse(a.updatedAt || a.publishedAt)
+        );
+      const realStoryIds = new Set(realStories.map((s) => s.id));
+      const realEpisodes = workspace.episodes.filter(
+        (ep) => !ep.id.startsWith('demo-') && realStoryIds.has(ep.storyId)
+      );
+      setOwnStories(realStories);
+      setStudioEpisodes(realEpisodes);
+      setAnalyticsHistory(workspace.history);
+      setSelectedStoryId((prev) =>
+        prev && realStoryIds.has(prev) ? prev : realStories[0]?.id ?? ''
+      );
     } catch (err) {
       setBanner({
         type: 'error',
@@ -296,7 +287,7 @@ export const CreatorStudioPage: React.FC = () => {
     } finally {
       setLoadingStudio(false);
     }
-  }, [profile, catalogStories]);
+  }, [profile]);
 
   useEffect(() => {
     void loadStudioData();
@@ -346,10 +337,10 @@ export const CreatorStudioPage: React.FC = () => {
 
   const ownEpisodes = useMemo(
     () =>
-      catalogEpisodes
+      studioEpisodes
         .filter((e) => ownStoryIds.has(e.storyId))
         .sort((a, b) => a.episodeNumber - b.episodeNumber),
-    [catalogEpisodes, ownStoryIds]
+    [studioEpisodes, ownStoryIds]
   );
 
   const stats = useMemo(
@@ -365,11 +356,11 @@ export const CreatorStudioPage: React.FC = () => {
   const selectedStoryEpisodes = useMemo(
     () =>
       selectedStory
-        ? catalogEpisodes
+        ? studioEpisodes
             .filter((e) => e.storyId === selectedStory.id)
             .sort((a, b) => a.episodeNumber - b.episodeNumber)
         : [],
-    [catalogEpisodes, selectedStory]
+    [studioEpisodes, selectedStory]
   );
 
   // Merge Firestore creator analytics with local session history (deduped by id) so newly played episodes reflect immediately
@@ -464,7 +455,7 @@ export const CreatorStudioPage: React.FC = () => {
     setBusy(true);
     setBanner(null);
     try {
-      const epIds = catalogEpisodes
+      const epIds = studioEpisodes
         .filter((e) => e.storyId === deleteStoryTarget.id)
         .map((e) => e.id);
       await deleteCreatorStoryFromFirestore(deleteStoryTarget.id, epIds);
@@ -1043,7 +1034,7 @@ export const CreatorStudioPage: React.FC = () => {
           ) : (
             <div className="space-y-3">
               {ownStories.map((story) => {
-                const epsCount = catalogEpisodes.filter((e) => e.storyId === story.id).length;
+                const epsCount = studioEpisodes.filter((e) => e.storyId === story.id).length;
                 const genre = categories.find((c) => c.id === story.genreId);
                 return (
                   <div

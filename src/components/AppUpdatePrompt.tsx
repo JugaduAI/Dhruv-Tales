@@ -13,15 +13,45 @@ const CURRENT_BUILD_ID =
 
 const POLL_INTERVAL_MS = 60_000;
 const VISIBILITY_THROTTLE_MS = 15_000;
+const UPDATE_ATTEMPT_STORAGE_KEY = 'dhruv_tales_last_update_attempt';
+const UPDATE_LOOP_COOLDOWN_MS = 90_000;
+
+function wasRecentlyAttemptedForBuild(remoteBuildId: string): boolean {
+  try {
+    const raw = sessionStorage.getItem(UPDATE_ATTEMPT_STORAGE_KEY);
+    if (!raw) return false;
+    const parsed = JSON.parse(raw) as { targetBuildId?: string; at?: number };
+    return (
+      parsed.targetBuildId === remoteBuildId &&
+      typeof parsed.at === 'number' &&
+      Date.now() - parsed.at < UPDATE_LOOP_COOLDOWN_MS
+    );
+  } catch {
+    return false;
+  }
+}
+
+function recordUpdateAttempt(remoteBuildId: string | null): void {
+  try {
+    sessionStorage.setItem(
+      UPDATE_ATTEMPT_STORAGE_KEY,
+      JSON.stringify({ targetBuildId: remoteBuildId ?? 'sw', at: Date.now() })
+    );
+  } catch {
+    // Ignore restricted storage frames
+  }
+}
 
 export const AppUpdatePrompt: React.FC = () => {
   const { lang } = useLanguage();
   const [remoteUpdateDetected, setRemoteUpdateDetected] = useState(false);
+  const [remoteBuildId, setRemoteBuildId] = useState<string | null>(null);
   const [dismissedForSession, setDismissedForSession] = useState(false);
   const [restarting, setRestarting] = useState(false);
 
   const swRegistrationRef = useRef<ServiceWorkerRegistration | null>(null);
   const lastCheckAtRef = useRef<number>(0);
+  const reloadedRef = useRef(false);
 
   const {
     needRefresh: [needRefresh],
@@ -70,6 +100,11 @@ export const AppUpdatePrompt: React.FC = () => {
       const data: unknown = await res.json();
       const manifest = parseVersionManifest(data);
       if (manifest && hasNewerBuildVersion(CURRENT_BUILD_ID, manifest.buildId)) {
+        // Avoid prompting in an infinite loop if we just restarted for this exact build ID
+        if (wasRecentlyAttemptedForBuild(manifest.buildId)) {
+          return;
+        }
+        setRemoteBuildId(manifest.buildId);
         setDismissedForSession(false);
         setRemoteUpdateDetected(true);
       }
@@ -131,25 +166,75 @@ export const AppUpdatePrompt: React.FC = () => {
 
   const updateAvailable = needRefresh || remoteUpdateDetected;
 
+  const triggerSingleReload = useCallback(() => {
+    if (reloadedRef.current) return;
+    reloadedRef.current = true;
+    window.location.reload();
+  }, []);
+
   const handleRestartNow = async () => {
+    if (restarting) return;
     setRestarting(true);
+    recordUpdateAttempt(remoteBuildId);
+
     try {
-      // Clear stale Cache Storage entries so fresh HTML/JS assets load immediately
+      const hasSW = typeof navigator !== 'undefined' && 'serviceWorker' in navigator;
+
+      // Case 1: A new Workbox Service Worker is already waiting to activate.
+      // NEVER delete Workbox caches while the SW is controlling the page (doing so causes ERR_FAILED!).
+      // Instead, let the new SW take control cleanly via skipWaiting + controllerchange.
+      if (hasSW && (needRefresh || swRegistrationRef.current?.waiting)) {
+        const onControllerChange = () => {
+          navigator.serviceWorker.removeEventListener('controllerchange', onControllerChange);
+          triggerSingleReload();
+        };
+        navigator.serviceWorker.addEventListener('controllerchange', onControllerChange);
+
+        try {
+          if (needRefresh) {
+            await updateServiceWorker(false);
+          } else {
+            swRegistrationRef.current?.waiting?.postMessage({ type: 'SKIP_WAITING' });
+          }
+        } catch {
+          // Fall through to fallback reload timer below
+        }
+
+        window.setTimeout(() => {
+          navigator.serviceWorker.removeEventListener('controllerchange', onControllerChange);
+          triggerSingleReload();
+        }, 2500);
+        return;
+      }
+
+      // Case 2: Update detected via /version.json before a new SW finished installing.
+      // Unregister existing Service Workers FIRST so no active SW intercepts the next navigation
+      // against deleted caches (which otherwise crashes Chrome with ERR_FAILED), THEN clear caches.
+      if (hasSW) {
+        try {
+          const regs = await navigator.serviceWorker.getRegistrations();
+          await Promise.all(regs.map((r) => r.unregister()));
+        } catch {
+          // Ignore unregister errors
+        }
+      }
+
       if ('caches' in window) {
-        const cacheNames = await window.caches.keys();
-        await Promise.all(
-          cacheNames
-            .filter((name) => !name.includes('google-fonts') && !name.includes('gstatic-fonts'))
-            .map((name) => window.caches.delete(name))
-        );
+        try {
+          const cacheNames = await window.caches.keys();
+          await Promise.all(
+            cacheNames
+              .filter((name) => !name.includes('google-fonts') && !name.includes('gstatic-fonts'))
+              .map((name) => window.caches.delete(name))
+          );
+        } catch {
+          // Ignore cache clear errors
+        }
       }
-      if (needRefresh) {
-        await updateServiceWorker(true);
-      }
+
+      triggerSingleReload();
     } catch {
-      // Proceed to reload even if SW skipWaiting rejects
-    } finally {
-      window.location.reload();
+      triggerSingleReload();
     }
   };
 

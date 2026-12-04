@@ -32,6 +32,23 @@ import {
   type DbRow,
 } from './mappers';
 
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function toSafeUuid(value: string | null | undefined): string | null {
+  const trimmed = (value ?? '').trim();
+  return UUID_REGEX.test(trimmed) ? trimmed : null;
+}
+
+function slugifyAdminTitle(value: string): string {
+  return (
+    value
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 60) || 'item'
+  );
+}
+
 export interface AdminAnalyticsQueryParams {
   preset: AnalyticsDateRangePreset;
   granularity: AnalyticsTimeGranularity;
@@ -318,7 +335,7 @@ export interface AdminStoryCmsInput {
 
 export async function adminSaveStoryCms(
   _adminUser: User | null,
-  _actor: UserProfile,
+  actor: UserProfile,
   payload: AdminStoryCmsInput,
   isEdit: boolean
 ): Promise<{ id: string }> {
@@ -329,9 +346,118 @@ export async function adminSaveStoryCms(
   if (apiRes.ok && apiRes.data?.id) {
     return { id: apiRes.data.id };
   }
-  throw new Error(
-    apiRes.error || 'Unable to save story via /api/admin/cms. Check server configuration.'
-  );
+  if (!apiRes.unreachable) {
+    throw new Error(apiRes.error || 'Unable to save story.');
+  }
+  if (!isSupabaseConfigured) {
+    throw new Error('Supabase is not configured yet.');
+  }
+
+  const nowIso = new Date().toISOString();
+  const title = payload.title.trim().slice(0, 140);
+  const titleHi = (payload.titleHi.trim() || title).slice(0, 140);
+  const synopsis = payload.synopsis.trim().slice(0, 1200);
+  const synopsisHi = (payload.synopsisHi.trim() || synopsis).slice(0, 1200);
+  const id = payload.id?.trim() || `story-${slugifyAdminTitle(title)}-${Date.now().toString(36)}`;
+
+  if (id.startsWith('demo-')) {
+    throw new Error(
+      'Built-in demo stories are read-only previews. Create a new story to save it in Supabase.'
+    );
+  }
+
+  const safeOwnerUid = toSafeUuid(payload.creatorOwnerUid) ?? toSafeUuid(actor.uid);
+  const priceOverride =
+    payload.priceOverrideCoins === null || payload.priceOverrideCoins === undefined
+      ? null
+      : Math.max(0, Math.min(100_000, Math.floor(payload.priceOverrideCoins)));
+
+  if (isEdit) {
+    const { data, error } = await supabase
+      .from('stories')
+      .update({
+        title,
+        title_hi: titleHi,
+        synopsis,
+        synopsis_hi: synopsisHi,
+        genre_id: payload.genreId,
+        language: payload.language,
+        creator_id: payload.creatorId || 'creator-admin',
+        creator_owner_uid: safeOwnerUid,
+        creator_name: payload.creatorName || 'Dhruv Tales Studio',
+        cover_url: payload.coverUrl?.trim() || null,
+        cover_theme: payload.coverTheme,
+        visibility: payload.visibility,
+        format: payload.format,
+        is_interactive: Boolean(payload.isInteractive),
+        is_trending: Boolean(payload.isTrending),
+        is_editors_pick: Boolean(payload.isEditorsPick),
+        is_popular: Boolean(payload.isPopular),
+        is_featured: Boolean(payload.isFeatured),
+        price_override_coins: priceOverride,
+        updated_at: nowIso,
+      })
+      .eq('id', id)
+      .select('id')
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    if (!data) {
+      throw new Error('Could not update this story — verify it exists and your account has Admin role.');
+    }
+  } else {
+    const { data, error } = await supabase
+      .from('stories')
+      .insert({
+        id,
+        slug: slugifyAdminTitle(title),
+        title,
+        title_hi: titleHi,
+        synopsis,
+        synopsis_hi: synopsisHi,
+        genre_id: payload.genreId,
+        language: payload.language,
+        creator_id: payload.creatorId || 'creator-admin',
+        creator_owner_uid: safeOwnerUid,
+        creator_name: payload.creatorName || 'Dhruv Tales Studio',
+        cover_url: payload.coverUrl?.trim() || null,
+        cover_theme: payload.coverTheme,
+        rating: 4.8,
+        total_plays: 0,
+        episode_count: 0,
+        visibility: payload.visibility,
+        format: payload.format,
+        is_interactive: Boolean(payload.isInteractive),
+        is_trending: Boolean(payload.isTrending),
+        is_editors_pick: Boolean(payload.isEditorsPick),
+        is_popular: Boolean(payload.isPopular),
+        is_featured: Boolean(payload.isFeatured),
+        price_override_coins: priceOverride,
+        is_deleted: false,
+        published_at: nowIso,
+        created_at: nowIso,
+        updated_at: nowIso,
+      })
+      .select('id')
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    if (!data) {
+      throw new Error('Could not create story — verify your account has Admin role in Supabase.');
+    }
+  }
+
+  await supabase.from('audit_logs').insert({
+    id: `audit_${Date.now().toString(36)}`,
+    admin_id: toSafeUuid(actor.uid),
+    admin_email: actor.email || '',
+    action: isEdit ? 'story_update' : 'story_create',
+    target: 'stories',
+    target_id: id,
+    summary: `${isEdit ? 'Updated' : 'Created'} story "${title}"`,
+    details: { visibility: payload.visibility, format: payload.format },
+    created_at: nowIso,
+  });
+
+  return { id };
 }
 
 export async function adminSoftDeleteStory(
@@ -431,7 +557,7 @@ export interface AdminEpisodeCmsInput {
 
 export async function adminSaveEpisodeCms(
   _adminUser: User | null,
-  _actor: UserProfile,
+  actor: UserProfile,
   payload: AdminEpisodeCmsInput,
   isEdit: boolean
 ): Promise<{ id: string }> {
@@ -442,9 +568,140 @@ export async function adminSaveEpisodeCms(
   if (apiRes.ok && apiRes.data?.id) {
     return { id: apiRes.data.id };
   }
-  throw new Error(
-    apiRes.error || 'Unable to save episode via /api/admin/cms. Check server configuration.'
-  );
+  if (!apiRes.unreachable) {
+    throw new Error(apiRes.error || 'Unable to save episode.');
+  }
+  if (!isSupabaseConfigured) {
+    throw new Error('Supabase is not configured yet.');
+  }
+
+  const storyId = payload.storyId.trim();
+  if (!storyId || storyId.startsWith('demo-')) {
+    throw new Error(
+      'Built-in demo stories are read-only previews. Create a real story first, then add episodes to it.'
+    );
+  }
+
+  const nowIso = new Date().toISOString();
+  const id = payload.id?.trim() || `ep-${storyId.slice(0, 24)}-${Date.now().toString(36)}`;
+  if (id.startsWith('demo-')) {
+    throw new Error('Built-in demo episodes cannot be edited.');
+  }
+
+  const title = payload.title.trim().slice(0, 160);
+  const titleHi = (payload.titleHi.trim() || title).slice(0, 160);
+  const description = (payload.description ?? '').trim().slice(0, 600);
+  const descriptionHi = ((payload.descriptionHi ?? '').trim() || description).slice(0, 600);
+  const durationSec = Math.max(10, Math.min(86400, Math.round(payload.durationSec || 180)));
+  const priceStars = Math.max(0, Math.min(100_000, Math.floor(payload.priceCoins || 0)));
+  const episodeNumber = Math.max(1, Math.min(1000, Math.floor(payload.episodeNumber || 1)));
+  const mediaRef = {
+    provider: payload.provider,
+    id: payload.mediaId.trim(),
+    type: payload.mediaType,
+  };
+  const audioRef = payload.mediaType === 'audio' ? mediaRef : null;
+  const videoDriveId = payload.videoDriveId?.trim();
+  const videoMediaRef = videoDriveId
+    ? { provider: 'drive' as const, id: videoDriveId, type: 'video' as const }
+    : payload.mediaType === 'video'
+      ? mediaRef
+      : null;
+
+  if (isEdit) {
+    const { data, error } = await supabase
+      .from('episodes')
+      .update({
+        episode_number: episodeNumber,
+        title,
+        title_hi: titleHi,
+        description,
+        description_hi: descriptionHi,
+        duration_sec: durationSec,
+        price_stars: priceStars,
+        media_ref: mediaRef,
+        audio_ref: audioRef,
+        video_media_ref: videoMediaRef,
+        updated_at: nowIso,
+      })
+      .eq('id', id)
+      .select('id')
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    if (!data) {
+      throw new Error('Could not update this episode — verify it exists and your account has Admin role.');
+    }
+  } else {
+    const { data: parentStory, error: parentErr } = await supabase
+      .from('stories')
+      .select('id')
+      .eq('id', storyId)
+      .eq('is_deleted', false)
+      .maybeSingle();
+    if (parentErr) throw new Error(parentErr.message);
+    if (!parentStory) {
+      throw new Error(
+        'The selected story does not exist in Supabase yet. Please create and save the story first.'
+      );
+    }
+
+    const safeOwnerUid = toSafeUuid(payload.creatorOwnerUid) ?? toSafeUuid(actor.uid);
+    const { data, error } = await supabase
+      .from('episodes')
+      .insert({
+        id,
+        story_id: storyId,
+        creator_owner_uid: safeOwnerUid,
+        episode_number: episodeNumber,
+        title,
+        title_hi: titleHi,
+        description,
+        description_hi: descriptionHi,
+        duration_sec: durationSec,
+        price_stars: priceStars,
+        media_ref: mediaRef,
+        audio_ref: audioRef,
+        video_media_ref: videoMediaRef,
+        is_ending: false,
+        is_deleted: false,
+        published_at: nowIso,
+        created_at: nowIso,
+        updated_at: nowIso,
+      })
+      .select('id')
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    if (!data) {
+      throw new Error('Could not save episode — verify your account has Admin role in Supabase.');
+    }
+  }
+
+  // Keep parent story episode_count synced
+  const { count } = await supabase
+    .from('episodes')
+    .select('id', { count: 'exact', head: true })
+    .eq('story_id', storyId)
+    .eq('is_deleted', false);
+  if (typeof count === 'number') {
+    await supabase
+      .from('stories')
+      .update({ episode_count: count, updated_at: nowIso })
+      .eq('id', storyId);
+  }
+
+  await supabase.from('audit_logs').insert({
+    id: `audit_${Date.now().toString(36)}`,
+    admin_id: toSafeUuid(actor.uid),
+    admin_email: actor.email || '',
+    action: isEdit ? 'episode_update' : 'episode_create',
+    target: 'episodes',
+    target_id: id,
+    summary: `${isEdit ? 'Updated' : 'Created'} episode "${title}"`,
+    details: { storyId, episodeNumber, priceStars },
+    created_at: nowIso,
+  });
+
+  return { id };
 }
 
 export async function adminSoftDeleteEpisode(
@@ -511,7 +768,7 @@ export interface AdminCreatorCmsInput {
 
 export async function adminSaveCreatorCms(
   _adminUser: User | null,
-  _actor: UserProfile,
+  actor: UserProfile,
   payload: AdminCreatorCmsInput,
   isEdit: boolean
 ): Promise<{ id: string }> {
@@ -522,9 +779,68 @@ export async function adminSaveCreatorCms(
   if (apiRes.ok && apiRes.data?.id) {
     return { id: apiRes.data.id };
   }
-  throw new Error(
-    apiRes.error || 'Unable to save creator via /api/admin/cms. Check server configuration.'
-  );
+  if (!apiRes.unreachable) {
+    throw new Error(apiRes.error || 'Unable to save creator.');
+  }
+  if (!isSupabaseConfigured) {
+    throw new Error('Supabase is not configured yet.');
+  }
+
+  const nowIso = new Date().toISOString();
+  const name = payload.name.trim().slice(0, 100);
+  const rawHandle = payload.handle.trim();
+  const handle = (rawHandle.startsWith('@') ? rawHandle : `@${rawHandle || slugifyAdminTitle(name)}`).slice(0, 60);
+  const id = payload.id?.trim() || `creator-${slugifyAdminTitle(name)}-${Date.now().toString(36)}`;
+  const safeOwnerUid = toSafeUuid(payload.ownerUid) ?? toSafeUuid(actor.uid);
+
+  if (isEdit) {
+    const { data, error } = await supabase
+      .from('creators')
+      .update({
+        owner_uid: safeOwnerUid,
+        name,
+        handle,
+        bio_en: (payload.bioEn ?? '').trim().slice(0, 600),
+        bio_hi: (payload.bioHi ?? payload.bioEn ?? '').trim().slice(0, 600),
+        language: payload.language,
+        verified: Boolean(payload.verified),
+        accent_palette: payload.accentPalette || '#E5A93C',
+        updated_at: nowIso,
+      })
+      .eq('id', id)
+      .select('id')
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    if (!data) {
+      throw new Error('Could not update creator — verify it exists and your account has Admin role.');
+    }
+  } else {
+    const { data, error } = await supabase
+      .from('creators')
+      .insert({
+        id,
+        owner_uid: safeOwnerUid,
+        name,
+        handle,
+        bio_en: (payload.bioEn ?? '').trim().slice(0, 600),
+        bio_hi: (payload.bioHi ?? payload.bioEn ?? '').trim().slice(0, 600),
+        language: payload.language,
+        verified: Boolean(payload.verified),
+        accent_palette: payload.accentPalette || '#E5A93C',
+        followers_count: 0,
+        stories_count: 0,
+        created_at: nowIso,
+        updated_at: nowIso,
+      })
+      .select('id')
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    if (!data) {
+      throw new Error('Could not create creator — verify your account has Admin role in Supabase.');
+    }
+  }
+
+  return { id };
 }
 
 export async function adminDeleteCreatorCms(

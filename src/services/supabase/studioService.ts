@@ -83,7 +83,7 @@ export async function submitCreatorRequest(
     .from('creator_requests')
     .upsert(row, { onConflict: 'id' })
     .select('*')
-    .single();
+    .maybeSingle();
   if (error || !data) {
     throw new Error(error?.message || 'Could not submit creator application.');
   }
@@ -107,6 +107,83 @@ export async function fetchCreatorOwnStories(ownerUid: string): Promise<Story[]>
     throw new Error(error.message);
   }
   return (data ?? []).map((row) => mapStoryRow(row as DbRow));
+}
+
+export async function fetchStudioWorkspaceData(
+  ownerUid: string,
+  isAdmin: boolean
+): Promise<{
+  stories: Story[];
+  episodes: Episode[];
+  history: ListeningHistoryEntry[];
+}> {
+  if (!ownerUid || !isSupabaseConfigured) {
+    return { stories: [], episodes: [], history: [] };
+  }
+
+  const storiesQuery = isAdmin
+    ? supabase
+        .from('stories')
+        .select('*')
+        .eq('is_deleted', false)
+        .order('updated_at', { ascending: false })
+        .limit(500)
+    : supabase
+        .from('stories')
+        .select('*')
+        .eq('creator_owner_uid', ownerUid)
+        .eq('is_deleted', false)
+        .order('updated_at', { ascending: false })
+        .limit(500);
+
+  const episodesQuery = isAdmin
+    ? supabase
+        .from('episodes')
+        .select('*')
+        .eq('is_deleted', false)
+        .order('episode_number', { ascending: true })
+        .limit(2000)
+    : supabase
+        .from('episodes')
+        .select('*')
+        .eq('creator_owner_uid', ownerUid)
+        .eq('is_deleted', false)
+        .order('episode_number', { ascending: true })
+        .limit(2000);
+
+  const historyQuery = isAdmin
+    ? supabase
+        .from('listening_history')
+        .select('*')
+        .order('updated_at', { ascending: false })
+        .limit(500)
+    : supabase
+        .from('listening_history')
+        .select('*')
+        .eq('story_owner_uid', ownerUid)
+        .order('updated_at', { ascending: false })
+        .limit(500);
+
+  const [storiesRes, episodesRes, historyRes] = await Promise.all([
+    storiesQuery,
+    episodesQuery,
+    historyQuery,
+  ]);
+
+  if (storiesRes.error) {
+    throw new Error(storiesRes.error.message);
+  }
+  if (episodesRes.error) {
+    throw new Error(episodesRes.error.message);
+  }
+
+  return {
+    stories: (storiesRes.data ?? []).map((row) => mapStoryRow(row as DbRow)),
+    episodes: (episodesRes.data ?? []).map((row) => mapEpisodeRow(row as DbRow)),
+    history: historyRes.error
+      ? []
+      : (historyRes.data ?? []).map((row) => mapListeningHistoryRow(row as DbRow)),
+  };
 }
 
 export async function fetchCreatorAnalyticsHistory(
@@ -156,6 +233,11 @@ export async function saveCreatorStoryToFirestore(
   const safeOwnerUid = UUID_REGEX.test(ownerUid) ? ownerUid : null;
 
   if (isEdit) {
+    if (id.startsWith('demo-')) {
+      throw new Error(
+        'Built-in demo stories are read-only previews. Click "Create New Story" to publish your own story in Supabase.'
+      );
+    }
     const { data, error } = await supabase
       .from('stories')
       .update({
@@ -174,8 +256,13 @@ export async function saveCreatorStoryToFirestore(
       })
       .eq('id', id)
       .select('*')
-      .single();
-    if (error || !data) throw new Error(error?.message || 'Unable to update story.');
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    if (!data) {
+      throw new Error(
+        'Could not update this story — it was either removed or your account does not have permission to edit it.'
+      );
+    }
     return mapStoryRow(data as DbRow);
   }
 
@@ -211,8 +298,13 @@ export async function saveCreatorStoryToFirestore(
       updated_at: nowIso,
     })
     .select('*')
-    .single();
-  if (error || !data) throw new Error(error?.message || 'Unable to create story.');
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  if (!data) {
+    throw new Error(
+      'Story could not be created. Verify your account has Creator or Admin role in Supabase.'
+    );
+  }
   return mapStoryRow(data as DbRow);
 }
 
@@ -267,9 +359,21 @@ export async function saveCreatorEpisodeToFirestore(
   };
   const safeOwnerUid = UUID_REGEX.test(ownerUid) ? ownerUid : null;
 
+  const storyId = form.storyId.trim();
+  if (!storyId || storyId.startsWith('demo-')) {
+    throw new Error(
+      'Built-in demo stories are read-only previews. Create a new story in Creator Studio first, then add episodes to it.'
+    );
+  }
+
   let savedRow: DbRow;
 
   if (isEdit) {
+    if (id.startsWith('demo-')) {
+      throw new Error(
+        'Built-in demo episodes cannot be edited. Create your own story and episodes in Creator Studio.'
+      );
+    }
     const updatePayload: Record<string, unknown> = {
       episode_number: Math.max(1, Math.floor(form.episodeNumber || 1)),
       title,
@@ -294,15 +398,37 @@ export async function saveCreatorEpisodeToFirestore(
       .update(updatePayload)
       .eq('id', id)
       .select('*')
-      .single();
-    if (error || !data) throw new Error(error?.message || 'Unable to update episode.');
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    if (!data) {
+      throw new Error(
+        'Could not update this episode — it was either removed or your account does not have permission to edit it.'
+      );
+    }
     savedRow = data as DbRow;
   } else {
+    // Verify the parent story exists in public.stories before inserting to avoid raw FK errors
+    const { data: parentStory, error: parentErr } = await supabase
+      .from('stories')
+      .select('id')
+      .eq('id', storyId)
+      .eq('is_deleted', false)
+      .maybeSingle();
+
+    if (parentErr) {
+      throw new Error(parentErr.message);
+    }
+    if (!parentStory) {
+      throw new Error(
+        'The selected story does not exist in Supabase yet. Please create and save a new story first, then add episodes to it.'
+      );
+    }
+
     const { data, error } = await supabase
       .from('episodes')
       .insert({
         id,
-        story_id: form.storyId,
+        story_id: storyId,
         creator_owner_uid: safeOwnerUid,
         episode_number: Math.max(1, Math.floor(form.episodeNumber || 1)),
         title,
@@ -322,8 +448,13 @@ export async function saveCreatorEpisodeToFirestore(
         updated_at: nowIso,
       })
       .select('*')
-      .single();
-    if (error || !data) throw new Error(error?.message || 'Unable to save episode.');
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    if (!data) {
+      throw new Error(
+        'Episode could not be saved. Verify your account has Creator or Admin role and owns the parent story.'
+      );
+    }
     savedRow = data as DbRow;
   }
 
