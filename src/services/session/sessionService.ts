@@ -2,6 +2,7 @@ import type { User } from '@supabase/supabase-js';
 import type {
   ActiveDeviceSession,
   AdminSessionActionType,
+  UserProfile,
 } from '../../types';
 import {
   clearActiveSessionId,
@@ -25,6 +26,7 @@ export interface SessionRegistrationResult {
   status: 'registered' | 'banned' | 'skipped' | 'error';
   sessionId?: string;
   activeDevice?: ActiveDeviceSession | null;
+  profile?: UserProfile | null;
   warningCount?: number;
   banned?: boolean;
   reason?: string | null;
@@ -171,6 +173,7 @@ export async function registerDeviceSession(
     ok?: boolean;
     sessionId?: string;
     activeDevice?: ActiveDeviceSession;
+    profile?: UserProfile;
     code?: string;
     reason?: string;
     error?: string;
@@ -211,6 +214,7 @@ export async function registerDeviceSession(
     status: 'registered',
     sessionId: res.data?.sessionId ?? sessionId,
     activeDevice: res.data?.activeDevice ?? null,
+    profile: res.data?.profile ?? null,
   };
 }
 

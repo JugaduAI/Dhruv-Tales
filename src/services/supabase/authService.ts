@@ -276,12 +276,22 @@ export async function resendVerificationEmail(email: string): Promise<void> {
   }
 }
 
-export async function syncUserProfile(
+export interface ProfileSyncResult {
+  profile: UserProfile;
+  fromFallback: boolean;
+  error?: string;
+}
+
+export async function syncUserProfileDetailed(
   user: User,
   preferredLanguage: LanguageCode = 'en'
-): Promise<UserProfile> {
+): Promise<ProfileSyncResult> {
   if (!isSupabaseConfigured) {
-    return buildFallbackUserProfile(user, preferredLanguage);
+    return {
+      profile: buildFallbackUserProfile(user, preferredLanguage),
+      fromFallback: true,
+      error: 'Supabase is not configured.',
+    };
   }
 
   const [profileRes, sessionRes] = await Promise.all([
@@ -290,14 +300,37 @@ export async function syncUserProfile(
   ]);
 
   if (profileRes.data) {
-    return mapProfileRow(
-      profileRes.data as DbRow,
-      (sessionRes.data as DbRow | null) ?? null
-    );
+    return {
+      profile: mapProfileRow(
+        profileRes.data as DbRow,
+        (sessionRes.data as DbRow | null) ?? null
+      ),
+      fromFallback: false,
+    };
+  }
+
+  if (profileRes.error) {
+    return {
+      profile: buildFallbackUserProfile(user, preferredLanguage),
+      fromFallback: true,
+      error: profileRes.error.message || 'Could not read profile from Supabase.',
+    };
   }
 
   // Fallback when handle_new_user trigger hasn't populated yet
-  return buildFallbackUserProfile(user, preferredLanguage);
+  return {
+    profile: buildFallbackUserProfile(user, preferredLanguage),
+    fromFallback: true,
+    error: 'No matching row found in public.profiles for this account yet.',
+  };
+}
+
+export async function syncUserProfile(
+  user: User,
+  preferredLanguage: LanguageCode = 'en'
+): Promise<UserProfile> {
+  const result = await syncUserProfileDetailed(user, preferredLanguage);
+  return result.profile;
 }
 
 export async function updateUserProfileRecord(

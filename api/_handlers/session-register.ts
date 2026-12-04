@@ -92,6 +92,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
       banned: false,
       sessionId,
       warningCount: auth.profile.warningCount ?? 0,
+      profile: auth.profile,
       activeDevice: {
         deviceId: sessionId,
         sessionId,

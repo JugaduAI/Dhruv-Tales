@@ -62,10 +62,11 @@ import {
   signInWithGoogleAccount,
   signOutAccount,
   signUpWithEmail,
-  syncUserProfile,
+  syncUserProfileDetailed,
   updateUserPreferredFormat,
   updateUserProfileRecord,
 } from '../services/supabase/authService';
+import { normalizeRole } from '../services/supabase/mappers';
 import { fetchCatalog } from '../services/supabase/catalogService';
 import { DEFAULT_CATEGORIES } from '../services/supabase/defaultCategories';
 import {
@@ -130,6 +131,7 @@ interface AppDataContextValue {
   /** Backwards-compatible alias referencing the same Supabase User object. */
   firebaseUser: User | null;
   profile: UserProfile | null;
+  profileSyncError: string | null;
   authReady: boolean;
   isVerifiedUser: boolean;
   creatorRequest: CreatorRequest | null;
@@ -244,6 +246,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const [authUser, setAuthUser] = useState<User | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [profileSyncError, setProfileSyncError] = useState<string | null>(null);
   const [creatorRequest, setCreatorRequest] = useState<CreatorRequest | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [deviceWarning, setDeviceWarning] = useState<DeviceWarningState | null>(null);
@@ -312,6 +315,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
     setAuthUser(null);
     setProfile(null);
+    setProfileSyncError(null);
     setCreatorRequest(null);
     setActivity(loadGuestActivity());
     setWallet(createEmptyWallet('guest'));
@@ -451,9 +455,13 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
     async (user: User, isFreshLogin: boolean) => {
       setAuthUser(user);
 
+      let serverProfile: UserProfile | null = null;
+      let calledSessionRegister = false;
+
       // Register single-device session on login (or if no local session ID exists yet)
       if (isFreshLogin || sessionRegisteredForUidRef.current !== user.id || !getActiveSessionId()) {
         sessionRegisteredForUidRef.current = user.id;
+        calledSessionRegister = true;
         const regResult = await registerDeviceSession(user, {
           forceNewSessionId: isFreshLogin,
         });
@@ -462,27 +470,54 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
           setAuthReady(true);
           return;
         }
+        serverProfile = regResult.profile ?? null;
       }
 
       try {
-        const [syncedProfile, req, remoteActivity] = await Promise.all([
-          syncUserProfile(user, langRef.current).catch(() =>
-            buildFallbackUserProfile(user, langRef.current)
-          ),
+        const [syncResult, req, remoteActivity] = await Promise.all([
+          syncUserProfileDetailed(user, langRef.current).catch((err) => ({
+            profile: buildFallbackUserProfile(user, langRef.current),
+            fromFallback: true,
+            error: err instanceof Error ? err.message : 'Unable to sync profile.',
+          })),
           fetchMyCreatorRequest(user.id).catch(() => null),
           fetchUserActivity(user.id).catch(() => null),
         ]);
 
-        if (syncedProfile.banned || syncedProfile.isDisabled) {
-          triggerBannedNotice(syncedProfile.banReason);
+        // If the browser's direct Supabase `profiles` SELECT failed (e.g. missing table GRANT),
+        // fall back to the server-authoritative profile returned by /api/session/register when available.
+        let resolvedProfile = syncResult.profile;
+        let nextSyncError: string | null = syncResult.fromFallback ? (syncResult.error ?? null) : null;
+
+        if (syncResult.fromFallback) {
+          if (!serverProfile && !calledSessionRegister) {
+            const regResult = await registerDeviceSession(user, { forceNewSessionId: false }).catch(
+              () => null
+            );
+            if (regResult?.status === 'banned') {
+              triggerBannedNotice(regResult.reason);
+              setAuthReady(true);
+              return;
+            }
+            serverProfile = regResult?.profile ?? null;
+          }
+          if (serverProfile) {
+            resolvedProfile = serverProfile;
+            nextSyncError = null;
+          }
+        }
+
+        if (resolvedProfile.banned || resolvedProfile.isDisabled) {
+          triggerBannedNotice(resolvedProfile.banReason);
           setAuthReady(true);
           return;
         }
 
-        setProfile(syncedProfile);
+        setProfile(resolvedProfile);
+        setProfileSyncError(nextSyncError);
         setCreatorRequest(req);
-        if (syncedProfile.preferredLanguage && syncedProfile.preferredLanguage !== langRef.current) {
-          setLang(syncedProfile.preferredLanguage);
+        if (resolvedProfile.preferredLanguage && resolvedProfile.preferredLanguage !== langRef.current) {
+          setLang(resolvedProfile.preferredLanguage);
         }
 
         const localCache = loadLocalActivityForUser(user.id);
@@ -504,14 +539,14 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
               remoteActivity.userChoices.length > 0 || !remoteActivity.failedCollections.includes('userChoices')
                 ? remoteActivity.userChoices
                 : localCache.userChoices,
-            preferredFormat: syncedProfile.preferredFormat ?? localCache.preferredFormat ?? 'audio',
+            preferredFormat: resolvedProfile.preferredFormat ?? localCache.preferredFormat ?? 'audio',
           };
           setActivity(merged);
           saveLocalActivityForUser(user.id, merged);
         } else {
           setActivity({
             ...localCache,
-            preferredFormat: syncedProfile.preferredFormat ?? localCache.preferredFormat ?? 'audio',
+            preferredFormat: resolvedProfile.preferredFormat ?? localCache.preferredFormat ?? 'audio',
           });
         }
 
@@ -542,6 +577,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
         } else {
           setAuthUser(null);
           setProfile(null);
+          setProfileSyncError(null);
           setCreatorRequest(null);
           setActivity(loadGuestActivity());
           setWallet(createEmptyWallet('guest'));
@@ -563,6 +599,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (!nextUser) {
         setAuthUser(null);
         setProfile(null);
+        setProfileSyncError(null);
         setCreatorRequest(null);
         setActivity(loadGuestActivity());
         setWallet(createEmptyWallet('guest'));
@@ -604,16 +641,17 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
           if (next.banned === true || next.is_disabled === true) {
             triggerBannedNotice(typeof next.ban_reason === 'string' ? next.ban_reason : null);
           } else {
+            const hasRoleUpdate = typeof next.role === 'string' && next.role.trim().length > 0;
+            const nextRole = hasRoleUpdate ? normalizeRole(next.role) : null;
+            setProfileSyncError(null);
             setProfile((prev) =>
               prev
                 ? {
                     ...prev,
                     displayName:
                       typeof next.display_name === 'string' ? next.display_name : prev.displayName,
-                    role:
-                      next.role === 'admin' || next.role === 'creator' || next.role === 'listener'
-                        ? next.role
-                        : prev.role,
+                    role: nextRole ?? prev.role,
+                    admin: nextRole ? nextRole === 'admin' : prev.admin,
                     warningCount:
                       typeof next.warning_count === 'number'
                         ? next.warning_count
@@ -679,6 +717,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
     await signOutAccount();
     setAuthUser(null);
     setProfile(null);
+    setProfileSyncError(null);
     setCreatorRequest(null);
     setActivity(loadGuestActivity());
     setWallet(createEmptyWallet('guest'));
@@ -763,6 +802,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
     sessionRegisteredForUidRef.current = null;
     setAuthUser(null);
     setProfile(null);
+    setProfileSyncError(null);
     setCreatorRequest(null);
     setActivity(loadGuestActivity());
     setWallet(createEmptyWallet('guest'));
@@ -1071,14 +1111,64 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
   );
 
   const refreshProfileAndRequest = useCallback(async () => {
-    if (!authUser) return;
-    const [synced, req] = await Promise.all([
-      syncUserProfile(authUser, langRef.current),
-      fetchMyCreatorRequest(authUser.id),
+    const current = authUserRef.current;
+    if (!current) return;
+    const [syncResult, req] = await Promise.all([
+      syncUserProfileDetailed(current, langRef.current).catch((err) => ({
+        profile: buildFallbackUserProfile(current, langRef.current),
+        fromFallback: true,
+        error: err instanceof Error ? err.message : 'Unable to refresh profile.',
+      })),
+      fetchMyCreatorRequest(current.id).catch(() => null),
     ]);
-    setProfile(synced);
+
+    let resolvedProfile = syncResult.profile;
+    let nextSyncError: string | null = syncResult.fromFallback ? (syncResult.error ?? null) : null;
+
+    if (syncResult.fromFallback) {
+      const regResult = await registerDeviceSession(current, { forceNewSessionId: false }).catch(
+        () => null
+      );
+      if (regResult?.status === 'banned') {
+        triggerBannedNotice(regResult.reason);
+        return;
+      }
+      if (regResult?.profile) {
+        resolvedProfile = regResult.profile;
+        nextSyncError = null;
+      }
+    }
+
+    if (resolvedProfile.banned || resolvedProfile.isDisabled) {
+      triggerBannedNotice(resolvedProfile.banReason);
+      return;
+    }
+
+    setProfile(resolvedProfile);
+    setProfileSyncError(nextSyncError);
     setCreatorRequest(req);
-  }, [authUser]);
+  }, [triggerBannedNotice]);
+
+  // Auto-refresh profile when the user returns to this tab (e.g. after updating role in Supabase Dashboard)
+  const lastFocusRefreshRef = useRef<number>(0);
+  useEffect(() => {
+    if (!authUser || !isSupabaseConfigured || typeof window === 'undefined') return;
+
+    const handleReturnToTab = () => {
+      if (document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (now - lastFocusRefreshRef.current < 15_000) return;
+      lastFocusRefreshRef.current = now;
+      void refreshProfileAndRequest();
+    };
+
+    window.addEventListener('focus', handleReturnToTab);
+    document.addEventListener('visibilitychange', handleReturnToTab);
+    return () => {
+      window.removeEventListener('focus', handleReturnToTab);
+      document.removeEventListener('visibilitychange', handleReturnToTab);
+    };
+  }, [authUser, refreshProfileAndRequest]);
 
   const dailyUnlocksRemaining = getRemainingDailyUnlocks(activity.dailyUnlocks, economySettings);
 
@@ -1088,6 +1178,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
         authUser,
         firebaseUser: authUser,
         profile,
+        profileSyncError,
         authReady,
         isVerifiedUser,
         creatorRequest,

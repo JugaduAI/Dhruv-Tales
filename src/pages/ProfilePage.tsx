@@ -1,12 +1,14 @@
 import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
+  AlertTriangle,
   ArrowRight,
   CheckCircle2,
   LogOut,
   MailCheck,
   Mic,
   MonitorSmartphone,
+  RefreshCw,
   Shield,
   ShieldAlert,
   Sparkles,
@@ -25,6 +27,7 @@ export const ProfilePage: React.FC = () => {
   const {
     firebaseUser,
     profile,
+    profileSyncError,
     authReady,
     isVerifiedUser,
     preferredFormat,
@@ -60,8 +63,9 @@ export const ProfilePage: React.FC = () => {
   const [profileStatus, setProfileStatus] = useState<string | null>(null);
   const [profileBusy, setProfileBusy] = useState(false);
 
-  // Verification status
+  // Verification & account sync status
   const [verifyMessage, setVerifyMessage] = useState<string | null>(null);
+  const [refreshingProfile, setRefreshingProfile] = useState(false);
 
   // Become a Creator form state
   const [studioName, setStudioName] = useState('');
@@ -244,14 +248,35 @@ export const ProfilePage: React.FC = () => {
           {t('profile.title')}
         </h1>
         {firebaseUser && (
-          <button
-            type="button"
-            onClick={() => void logout()}
-            className="min-h-[44px] px-4 rounded-xl bg-[#141418] border border-white/15 text-xs font-medium text-[#F5F3EE] hover:border-white/30 inline-flex items-center gap-2 transition-colors"
-          >
-            <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
-            {t('profile.signOut')}
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={refreshingProfile}
+              onClick={async () => {
+                setRefreshingProfile(true);
+                try {
+                  await refreshProfileAndRequest();
+                } finally {
+                  setRefreshingProfile(false);
+                }
+              }}
+              className="min-h-[44px] px-3.5 rounded-xl bg-[#141418] border border-white/15 text-xs font-medium text-[#E5A93C] hover:border-[#E5A93C]/50 disabled:opacity-60 inline-flex items-center gap-2 transition-colors"
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${refreshingProfile ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              {t('common.refresh')}
+            </button>
+            <button
+              type="button"
+              onClick={() => void logout()}
+              className="min-h-[44px] px-4 rounded-xl bg-[#141418] border border-white/15 text-xs font-medium text-[#F5F3EE] hover:border-white/30 inline-flex items-center gap-2 transition-colors"
+            >
+              <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
+              {t('profile.signOut')}
+            </button>
+          </div>
         )}
       </div>
 
@@ -428,6 +453,32 @@ export const ProfilePage: React.FC = () => {
                 >
                   {t('profile.refreshVerify')}
                 </button>
+              </div>
+            </div>
+          )}
+
+          {/* Profile sync error banner (e.g. missing Supabase table GRANTs) */}
+          {profileSyncError && (
+            <div
+              role="alert"
+              className="rounded-2xl bg-amber-950/35 border border-amber-500/35 p-5 space-y-2.5"
+            >
+              <div className="flex items-start gap-3">
+                <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" aria-hidden="true" />
+                <div className="space-y-1 text-xs leading-relaxed">
+                  <p className="text-sm font-semibold text-amber-200">
+                    Could not read your latest role from Supabase
+                  </p>
+                  <p className="text-amber-100/85">
+                    Supabase returned: <code className="text-amber-300">{profileSyncError}</code>
+                  </p>
+                  <p className="text-[#D6D2C9]">
+                    If you changed your role to <strong className="text-[#F5F3EE]">admin</strong> in
+                    Supabase, make sure you have run the table <code className="text-amber-300">GRANT</code>{' '}
+                    statements from <code className="text-amber-300">supabase/schema.sql</code> in the
+                    Supabase SQL Editor, then click <strong className="text-[#F5F3EE]">Refresh</strong> above.
+                  </p>
+                </div>
               </div>
             </div>
           )}

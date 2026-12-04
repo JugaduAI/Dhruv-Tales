@@ -1394,3 +1394,23 @@ values
   ('folklore', 'folklore', 'Folklore', 'लोककथाएं', 'Regional legends and village fables.', 'क्षेत्रीय दंतकथाएं और लोकगाथाएं।', '#C2634A', 7, true),
   ('scifi', 'scifi', 'Sci-Fi', 'साइंस फिक्शन', 'Futuristic worlds and cosmic journeys.', 'भविष्य की दुनिया और अंतरिक्ष यात्राएं।', '#6B7FD4', 8, true)
 on conflict (id) do nothing;
+
+-- -----------------------------------------------------------------------------
+-- 13. REALTIME PUBLICATION (LIVE ROLE UPDATES & SINGLE-DEVICE SESSION GUARD)
+-- -----------------------------------------------------------------------------
+do $$
+begin
+  if exists (select 1 from pg_publication where pubname = 'supabase_realtime') then
+    begin
+      alter publication supabase_realtime add table public.profiles;
+    exception when duplicate_object then
+      null;
+    end;
+    begin
+      alter publication supabase_realtime add table public.sessions;
+    exception when duplicate_object then
+      null;
+    end;
+  end if;
+end $$;
+
