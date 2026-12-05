@@ -451,8 +451,13 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
     []
   );
 
+  const authSeqRef = useRef(0);
+  const hasObservedAuthEventRef = useRef(false);
+
   const hydrateAuthenticatedUser = useCallback(
     async (user: User, isFreshLogin: boolean) => {
+      const seq = ++authSeqRef.current;
+      authUserRef.current = user;
       setAuthUser(user);
 
       let serverProfile: UserProfile | null = null;
@@ -465,6 +470,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
         const regResult = await registerDeviceSession(user, {
           forceNewSessionId: isFreshLogin,
         });
+        if (authSeqRef.current !== seq) return;
         if (regResult.status === 'banned') {
           triggerBannedNotice(regResult.reason);
           setAuthReady(true);
@@ -507,12 +513,17 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
           }
         }
 
+        if (authSeqRef.current !== seq) return;
+
         if (resolvedProfile.banned || resolvedProfile.isDisabled) {
           triggerBannedNotice(resolvedProfile.banReason);
           setAuthReady(true);
           return;
         }
 
+        // Keep authUser and profile strictly synchronized in the same render batch
+        authUserRef.current = user;
+        setAuthUser(user);
         setProfile(resolvedProfile);
         setProfileSyncError(nextSyncError);
         setCreatorRequest(req);
@@ -566,6 +577,47 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
 
     let active = true;
+    const clearSignedOutState = () => {
+      authSeqRef.current += 1;
+      authUserRef.current = null;
+      sessionRegisteredForUidRef.current = null;
+      setAuthUser(null);
+      setProfile(null);
+      setProfileSyncError(null);
+      setCreatorRequest(null);
+      setActivity(loadGuestActivity());
+      setWallet(createEmptyWallet('guest'));
+      setCoinTransactions([]);
+      setEpisodeUnlocks([]);
+      setAuthReady(true);
+    };
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((event, session) => {
+      if (!active) return;
+      hasObservedAuthEventRef.current = true;
+      const nextUser = session?.user ?? null;
+
+      if (!nextUser) {
+        if (event === 'SIGNED_OUT' || !authUserRef.current) {
+          clearSignedOutState();
+        }
+        return;
+      }
+
+      if (event === 'SIGNED_IN') {
+        void hydrateAuthenticatedUser(nextUser, true);
+      } else if (event === 'INITIAL_SESSION') {
+        void hydrateAuthenticatedUser(nextUser, false);
+      } else if (event === 'USER_UPDATED' || event === 'TOKEN_REFRESHED') {
+        authUserRef.current = nextUser;
+        setAuthUser(nextUser);
+        if (sessionRegisteredForUidRef.current !== nextUser.id) {
+          void hydrateAuthenticatedUser(nextUser, false);
+        }
+      }
+    });
 
     void supabase.auth
       .getSession()
@@ -573,48 +625,20 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
         if (!active) return;
         const sessionUser = data.session?.user ?? null;
         if (sessionUser) {
-          void hydrateAuthenticatedUser(sessionUser, false);
-        } else {
-          setAuthUser(null);
-          setProfile(null);
-          setProfileSyncError(null);
-          setCreatorRequest(null);
-          setActivity(loadGuestActivity());
-          setWallet(createEmptyWallet('guest'));
-          setCoinTransactions([]);
-          setEpisodeUnlocks([]);
+          if (authUserRef.current?.id !== sessionUser.id) {
+            void hydrateAuthenticatedUser(sessionUser, false);
+          } else {
+            setAuthReady(true);
+          }
+        } else if (!hasObservedAuthEventRef.current && !authUserRef.current) {
+          clearSignedOutState();
+        } else if (!authUserRef.current) {
           setAuthReady(true);
         }
       })
       .catch(() => {
         if (active) setAuthReady(true);
       });
-
-    const {
-      data: { subscription },
-    } = supabase.auth.onAuthStateChange((event, session) => {
-      if (!active) return;
-      const nextUser = session?.user ?? null;
-
-      if (!nextUser) {
-        setAuthUser(null);
-        setProfile(null);
-        setProfileSyncError(null);
-        setCreatorRequest(null);
-        setActivity(loadGuestActivity());
-        setWallet(createEmptyWallet('guest'));
-        setCoinTransactions([]);
-        setEpisodeUnlocks([]);
-        setAuthReady(true);
-        return;
-      }
-
-      if (event === 'SIGNED_IN') {
-        void hydrateAuthenticatedUser(nextUser, true);
-      } else if (event === 'USER_UPDATED' || event === 'TOKEN_REFRESHED') {
-        setAuthUser(nextUser);
-      }
-    });
 
     return () => {
       active = false;

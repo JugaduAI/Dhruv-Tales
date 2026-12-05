@@ -105,6 +105,47 @@ const RouteLoadingFallback: React.FC = () => (
   </div>
 );
 
+const OAuthCallbackRoute: React.FC = () => {
+  React.useEffect(() => {
+    const hash = window.location.hash || '';
+    const search = window.location.search || '';
+    const payload = {
+      type: 'DHRUV_SUPABASE_OAUTH_CALLBACK',
+      hash,
+      search,
+    };
+
+    let delivered = false;
+    if (window.opener && !window.opener.closed) {
+      try {
+        window.opener.postMessage(payload, window.location.origin);
+        delivered = true;
+      } catch {
+        // Cross-origin fallback handled below
+      }
+    }
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        const bc = new BroadcastChannel('dhruv_supabase_oauth');
+        bc.postMessage(payload);
+        bc.close();
+      }
+    } catch {
+      // Ignore storage partitioning errors
+    }
+
+    if (delivered) {
+      window.close();
+      return;
+    }
+
+    // Preserve OAuth search/hash when opened directly in a top-level tab
+    window.location.replace(`/profile${search}${hash}`);
+  }, []);
+
+  return <RouteLoadingFallback />;
+};
+
 export default function App() {
   return (
     <ErrorBoundary>
@@ -123,6 +164,7 @@ export default function App() {
                     <Route path="/library" element={<LibraryPage />} />
                     <Route path="/wallet" element={<WalletPage />} />
                     <Route path="/profile" element={<ProfilePage />} />
+                    <Route path="/auth/callback" element={<OAuthCallbackRoute />} />
                     <Route
                       path="/studio"
                       element={

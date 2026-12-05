@@ -247,7 +247,7 @@ export const ProfilePage: React.FC = () => {
         <h1 className="font-display text-3xl sm:text-4xl font-semibold text-[#F5F3EE]">
           {t('profile.title')}
         </h1>
-        {firebaseUser && (
+        {identity.isSignedIn && (
           <div className="flex items-center gap-2">
             <button
               type="button"
@@ -281,7 +281,7 @@ export const ProfilePage: React.FC = () => {
       </div>
 
       {/* Signed-Out Auth View */}
-      {!firebaseUser ? (
+      {!identity.isSignedIn ? (
         <section className="rounded-2xl bg-[#141418] border border-white/[0.08] p-6 sm:p-8 space-y-6 max-w-xl">
           <div className="space-y-1.5">
             <h2 className="font-display text-2xl font-semibold text-[#F5F3EE]">
