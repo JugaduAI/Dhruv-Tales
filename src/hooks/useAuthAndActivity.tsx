@@ -35,6 +35,8 @@ import {
 } from '../services/payments/PaymentProvider';
 import { RazorpayCheckoutCancelledError } from '../services/payments/razorpayClient';
 import {
+  isOwnRecentSessionId,
+  isSessionRegistrationInFlight,
   loadPendingBannedNotice,
   loadPendingSessionReplacedNotice,
   logoutDeviceSession,
@@ -57,12 +59,14 @@ import {
 } from '../services/supabase/activityPersistence';
 import {
   deleteAccountAndData,
+  hasOAuthCallbackParamsInLocation,
   resendVerificationEmail,
   signInWithEmail,
   signInWithGoogleAccount,
   signOutAccount,
   signUpWithEmail,
   syncUserProfileDetailed,
+  tryCompleteOAuthFromCurrentUrl,
   updateUserPreferredFormat,
   updateUserProfileRecord,
 } from '../services/supabase/authService';
@@ -297,6 +301,9 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
   authUserRef.current = authUser;
 
   const sessionRegisteredForUidRef = useRef<string | null>(null);
+  const hydratingForUidRef = useRef<string | null>(null);
+  const authSeqRef = useRef(0);
+  const hasObservedAuthEventRef = useRef(false);
 
   const isVerifiedUser = isAccountVerified(authUser);
 
@@ -306,8 +313,11 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
       : 'audio';
 
   const forceLocalSignOut = useCallback(async () => {
-    clearActiveSessionId();
+    authSeqRef.current += 1;
+    authUserRef.current = null;
+    hydratingForUidRef.current = null;
     sessionRegisteredForUidRef.current = null;
+    clearActiveSessionId();
     try {
       await signOutAccount();
     } catch {
@@ -354,6 +364,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
   // Register global 401 SESSION_REPLACED & 403 account_banned interceptors from apiClient
   useEffect(() => {
     registerSessionReplacedHandler((message) => {
+      if (isSessionRegistrationInFlight()) return;
       triggerSessionReplaced(message);
     });
     registerAccountBannedHandler((reason) => {
@@ -451,24 +462,26 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
     []
   );
 
-  const authSeqRef = useRef(0);
-  const hasObservedAuthEventRef = useRef(false);
-
   const hydrateAuthenticatedUser = useCallback(
-    async (user: User, isFreshLogin: boolean) => {
+    async (user: User, isFreshLogin: boolean, accessToken?: string | null) => {
       const seq = ++authSeqRef.current;
+      hydratingForUidRef.current = user.id;
       authUserRef.current = user;
       setAuthUser(user);
 
       let serverProfile: UserProfile | null = null;
       let calledSessionRegister = false;
 
-      // Register single-device session on login (or if no local session ID exists yet)
-      if (isFreshLogin || sessionRegisteredForUidRef.current !== user.id || !getActiveSessionId()) {
+      // Register single-device session once per user login (never mint a competing second session ID for the same UID)
+      const needsRegistration =
+        sessionRegisteredForUidRef.current !== user.id || !getActiveSessionId();
+      if (needsRegistration) {
+        const shouldForceNew = isFreshLogin && sessionRegisteredForUidRef.current !== user.id;
         sessionRegisteredForUidRef.current = user.id;
         calledSessionRegister = true;
         const regResult = await registerDeviceSession(user, {
-          forceNewSessionId: isFreshLogin,
+          forceNewSessionId: shouldForceNew,
+          accessToken,
         });
         if (authSeqRef.current !== seq) return;
         if (regResult.status === 'banned') {
@@ -490,6 +503,8 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
           fetchUserActivity(user.id).catch(() => null),
         ]);
 
+        if (authSeqRef.current !== seq) return;
+
         // If the browser's direct Supabase `profiles` SELECT failed (e.g. missing table GRANT),
         // fall back to the server-authoritative profile returned by /api/session/register when available.
         let resolvedProfile = syncResult.profile;
@@ -497,9 +512,11 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
         if (syncResult.fromFallback) {
           if (!serverProfile && !calledSessionRegister) {
-            const regResult = await registerDeviceSession(user, { forceNewSessionId: false }).catch(
-              () => null
-            );
+            const regResult = await registerDeviceSession(user, {
+              forceNewSessionId: false,
+              accessToken,
+            }).catch(() => null);
+            if (authSeqRef.current !== seq) return;
             if (regResult?.status === 'banned') {
               triggerBannedNotice(regResult.reason);
               setAuthReady(true);
@@ -527,6 +544,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setProfile(resolvedProfile);
         setProfileSyncError(nextSyncError);
         setCreatorRequest(req);
+        setAuthReady(true);
         if (resolvedProfile.preferredLanguage && resolvedProfile.preferredLanguage !== langRef.current) {
           setLang(resolvedProfile.preferredLanguage);
         }
@@ -577,9 +595,12 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
 
     let active = true;
+    const pendingTimers: number[] = [];
+
     const clearSignedOutState = () => {
       authSeqRef.current += 1;
       authUserRef.current = null;
+      hydratingForUidRef.current = null;
       sessionRegisteredForUidRef.current = null;
       setAuthUser(null);
       setProfile(null);
@@ -592,6 +613,29 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setAuthReady(true);
     };
 
+    // Defer async Supabase work out of onAuthStateChange via setTimeout(0) so the callback
+    // returns synchronously and releases Supabase v2's internal navigator.locks auth lock.
+    const scheduleHydrate = (
+      nextUser: User,
+      isFresh: boolean,
+      accessToken?: string | null
+    ) => {
+      authUserRef.current = nextUser;
+      setAuthUser(nextUser);
+
+      if (hydratingForUidRef.current === nextUser.id) {
+        setAuthReady(true);
+        return;
+      }
+
+      hydratingForUidRef.current = nextUser.id;
+      const timerId = window.setTimeout(() => {
+        if (!active) return;
+        void hydrateAuthenticatedUser(nextUser, isFresh, accessToken);
+      }, 0);
+      pendingTimers.push(timerId);
+    };
+
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((event, session) => {
@@ -600,48 +644,60 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const nextUser = session?.user ?? null;
 
       if (!nextUser) {
-        if (event === 'SIGNED_OUT' || !authUserRef.current) {
+        if (event === 'SIGNED_OUT') {
+          clearSignedOutState();
+        } else if (!authUserRef.current && !hasOAuthCallbackParamsInLocation()) {
           clearSignedOutState();
         }
         return;
       }
 
       if (event === 'SIGNED_IN') {
-        void hydrateAuthenticatedUser(nextUser, true);
+        scheduleHydrate(nextUser, true, session?.access_token ?? null);
       } else if (event === 'INITIAL_SESSION') {
-        void hydrateAuthenticatedUser(nextUser, false);
+        scheduleHydrate(nextUser, false, session?.access_token ?? null);
       } else if (event === 'USER_UPDATED' || event === 'TOKEN_REFRESHED') {
         authUserRef.current = nextUser;
         setAuthUser(nextUser);
-        if (sessionRegisteredForUidRef.current !== nextUser.id) {
-          void hydrateAuthenticatedUser(nextUser, false);
+        if (hydratingForUidRef.current !== nextUser.id) {
+          scheduleHydrate(nextUser, false, session?.access_token ?? null);
         }
       }
     });
 
-    void supabase.auth
-      .getSession()
-      .then(({ data }) => {
+    void (async () => {
+      try {
+        // Explicitly complete any ?code=... or #access_token=... OAuth redirect params and clean the URL bar
+        const oauthResult = await tryCompleteOAuthFromCurrentUrl();
+        if (!active) return;
+        if (oauthResult.user) {
+          scheduleHydrate(oauthResult.user, true, oauthResult.accessToken);
+          return;
+        }
+        if (oauthResult.error) {
+          console.warn('OAuth callback completion failed:', oauthResult.error);
+        }
+
+        const { data } = await supabase.auth.getSession();
         if (!active) return;
         const sessionUser = data.session?.user ?? null;
         if (sessionUser) {
-          if (authUserRef.current?.id !== sessionUser.id) {
-            void hydrateAuthenticatedUser(sessionUser, false);
-          } else {
-            setAuthReady(true);
-          }
-        } else if (!hasObservedAuthEventRef.current && !authUserRef.current) {
-          clearSignedOutState();
+          scheduleHydrate(sessionUser, false, data.session?.access_token ?? null);
         } else if (!authUserRef.current) {
+          clearSignedOutState();
+        } else {
           setAuthReady(true);
         }
-      })
-      .catch(() => {
+      } catch {
         if (active) setAuthReady(true);
-      });
+      }
+    })();
 
     return () => {
       active = false;
+      for (const timerId of pendingTimers) {
+        window.clearTimeout(timerId);
+      }
       subscription.unsubscribe();
     };
   }, [hydrateAuthenticatedUser]);
@@ -698,17 +754,24 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
           const next = (payload.new ?? {}) as Record<string, unknown>;
           const remoteSessionId = typeof next.session_id === 'string' ? next.session_id.trim() : '';
           const localSessionId = getActiveSessionId();
-          if (
-            remoteSessionId &&
-            localSessionId &&
-            (remoteSessionId.startsWith('revoked_') || remoteSessionId !== localSessionId)
-          ) {
+          if (!remoteSessionId || !localSessionId) return;
+          if (remoteSessionId.startsWith('revoked_')) {
             triggerSessionReplaced(
-              remoteSessionId.startsWith('revoked_')
-                ? 'Your session was signed out by an administrator. Please sign in again.'
-                : 'You were signed out because your account was logged in on another device.'
+              'Your session was signed out by an administrator. Please sign in again.'
             );
+            return;
           }
+          // Ignore echoes of our own recent session IDs or events arriving mid-registration
+          if (
+            isSessionRegistrationInFlight() ||
+            remoteSessionId === localSessionId ||
+            isOwnRecentSessionId(remoteSessionId)
+          ) {
+            return;
+          }
+          triggerSessionReplaced(
+            'You were signed out because your account was logged in on another device.'
+          );
         }
       )
       .subscribe();
@@ -736,8 +799,11 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const logout = useCallback(async () => {
     const current = authUserRef.current;
-    await logoutDeviceSession(current);
+    authSeqRef.current += 1;
+    authUserRef.current = null;
+    hydratingForUidRef.current = null;
     sessionRegisteredForUidRef.current = null;
+    await logoutDeviceSession(current);
     await signOutAccount();
     setAuthUser(null);
     setProfile(null);
@@ -820,10 +886,13 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const deleteAccount = useCallback(async () => {
     const current = authUserRef.current;
     if (!current) return;
+    authSeqRef.current += 1;
+    authUserRef.current = null;
+    hydratingForUidRef.current = null;
+    sessionRegisteredForUidRef.current = null;
     await logoutDeviceSession(current);
     await deleteCreatorRequestForAccount(current.id).catch(() => undefined);
     await deleteAccountAndData(current);
-    sessionRegisteredForUidRef.current = null;
     setAuthUser(null);
     setProfile(null);
     setProfileSyncError(null);

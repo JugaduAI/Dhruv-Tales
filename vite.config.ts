@@ -68,7 +68,7 @@ export default defineConfig(({command}) => {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           globIgnores: ['**/version.json'],
           navigateFallback: '/index.html',
-          navigateFallbackDenylist: [/^\/api/, /^\/version\.json$/],
+          navigateFallbackDenylist: [/^\/api/, /^\/auth\/callback/, /^\/version\.json$/],
           runtimeCaching: [
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,

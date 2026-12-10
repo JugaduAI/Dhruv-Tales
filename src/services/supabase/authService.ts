@@ -62,6 +62,12 @@ export function extractOAuthErrorFromLocation(): string | null {
   return parsed.error;
 }
 
+export function hasOAuthCallbackParamsInLocation(): boolean {
+  if (typeof window === 'undefined') return false;
+  const parsed = parseOAuthCallbackParams(window.location.search, window.location.hash);
+  return Boolean(parsed.code || (parsed.accessToken && parsed.refreshToken));
+}
+
 async function completeSupabaseOAuthCallback(search: string, hash: string): Promise<void> {
   const { accessToken, refreshToken, code, error } = parseOAuthCallbackParams(search, hash);
   if (error) {
@@ -90,6 +96,91 @@ async function completeSupabaseOAuthCallback(search: string, hash: string): Prom
   throw new Error(
     'Google sign-in returned without session tokens. Verify that your app callback URL is added to Supabase → Authentication → URL Configuration → Redirect URLs.'
   );
+}
+
+/**
+ * Checks if the current window URL contains Supabase OAuth return params
+ * (`?code=...` for PKCE or `#access_token=...&refresh_token=...` for implicit)
+ * and ensures a session is established and the URL bar is cleaned up.
+ */
+export async function tryCompleteOAuthFromCurrentUrl(): Promise<{
+  user: User | null;
+  accessToken: string | null;
+  error?: string;
+}> {
+  if (typeof window === 'undefined' || !isSupabaseConfigured) {
+    return { user: null, accessToken: null };
+  }
+
+  const { accessToken, refreshToken, code, error } = parseOAuthCallbackParams(
+    window.location.search,
+    window.location.hash
+  );
+
+  if (error) {
+    return { user: null, accessToken: null, error };
+  }
+
+  if (!code && !(accessToken && refreshToken)) {
+    return { user: null, accessToken: null };
+  }
+
+  const cleanUrlBar = () => {
+    try {
+      const cleanPath = window.location.pathname || '/profile';
+      window.history.replaceState({}, document.title, cleanPath);
+    } catch {
+      // Ignore history state restrictions
+    }
+  };
+
+  // First check whether Supabase's built-in detectSessionInUrl already finished establishing the session
+  const existing = await supabase.auth.getSession().catch(() => ({ data: { session: null } }));
+  if (existing.data.session?.user) {
+    cleanUrlBar();
+    return {
+      user: existing.data.session.user,
+      accessToken: existing.data.session.access_token ?? null,
+    };
+  }
+
+  if (code) {
+    const { data, error: exchangeErr } = await supabase.auth.exchangeCodeForSession(code);
+    if (!exchangeErr && data.session?.user) {
+      cleanUrlBar();
+      return {
+        user: data.session.user,
+        accessToken: data.session.access_token ?? null,
+      };
+    }
+    // Check getSession once more in case detectSessionInUrl raced and consumed the same code
+    const afterRace = await supabase.auth.getSession().catch(() => ({ data: { session: null } }));
+    if (afterRace.data.session?.user) {
+      cleanUrlBar();
+      return {
+        user: afterRace.data.session.user,
+        accessToken: afterRace.data.session.access_token ?? null,
+      };
+    }
+    return { user: null, accessToken: null, error: exchangeErr?.message };
+  }
+
+  if (accessToken && refreshToken) {
+    const { data, error: sessionErr } = await supabase.auth.setSession({
+      access_token: accessToken,
+      refresh_token: refreshToken,
+    });
+    if (!sessionErr && data.session?.user) {
+      cleanUrlBar();
+      return {
+        user: data.session.user,
+        accessToken: data.session.access_token ?? null,
+      };
+    }
+    return { user: null, accessToken: null, error: sessionErr?.message };
+  }
+
+  return { user: null, accessToken: null };
 }
 
 export async function signInWithGoogleAccount(): Promise<void> {

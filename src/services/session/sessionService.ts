@@ -151,71 +151,101 @@ export function loadPendingSessionReplacedNotice(): SessionReplacedNotice | null
   }
 }
 
+const recentLocalSessionIds = new Set<string>();
+let activeSessionRegistrationCount = 0;
+
+export function isOwnRecentSessionId(sessionId: string): boolean {
+  return Boolean(sessionId && recentLocalSessionIds.has(sessionId));
+}
+
+export function isSessionRegistrationInFlight(): boolean {
+  return activeSessionRegistrationCount > 0;
+}
+
 /**
  * Registers a fresh random `session_id` on `/api/session/register` right after login.
  * Upserts the user's single row in `public.sessions`, invalidating any previous device.
  */
 export async function registerDeviceSession(
   user: User | null,
-  options?: { forceNewSessionId?: boolean }
+  options?: { forceNewSessionId?: boolean; accessToken?: string | null }
 ): Promise<SessionRegistrationResult> {
   if (!user) return { status: 'skipped' };
 
   const existing = getActiveSessionId();
+  if (existing) {
+    recentLocalSessionIds.add(existing);
+  }
   const sessionId =
     options?.forceNewSessionId || !existing ? createFreshSessionId() : existing;
+  recentLocalSessionIds.add(sessionId);
   setActiveSessionId(sessionId);
 
   const deviceId = getOrCreateDeviceId();
   const deviceInfo = getCurrentDeviceInfo();
 
-  const res = await fetchApiJson<{
-    ok?: boolean;
-    sessionId?: string;
-    activeDevice?: ActiveDeviceSession;
-    profile?: UserProfile;
-    code?: string;
-    reason?: string;
-    error?: string;
-  }>('/api/session/register', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Session-Id': sessionId,
-    },
-    body: JSON.stringify({
-      sessionId,
-      deviceId,
-      deviceInfo,
-    }),
-  });
-
-  if (res.status === 403 && res.code === 'account_banned') {
-    return {
-      status: 'banned',
-      banned: true,
-      reason: res.data?.reason ?? res.error ?? null,
-    };
-  }
-
-  if (res.unreachable) {
-    return { status: 'skipped', sessionId };
-  }
-
-  if (!res.ok) {
-    return {
-      status: 'error',
-      sessionId,
-      message: res.error || 'Could not register session.',
-    };
-  }
-
-  return {
-    status: 'registered',
-    sessionId: res.data?.sessionId ?? sessionId,
-    activeDevice: res.data?.activeDevice ?? null,
-    profile: res.data?.profile ?? null,
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'X-Session-Id': sessionId,
   };
+  if (options?.accessToken) {
+    headers.Authorization = `Bearer ${options.accessToken}`;
+  }
+
+  activeSessionRegistrationCount += 1;
+  try {
+    const res = await fetchApiJson<{
+      ok?: boolean;
+      sessionId?: string;
+      activeDevice?: ActiveDeviceSession;
+      profile?: UserProfile;
+      code?: string;
+      reason?: string;
+      error?: string;
+    }>('/api/session/register', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        sessionId,
+        deviceId,
+        deviceInfo,
+      }),
+    });
+
+    if (res.status === 403 && res.code === 'account_banned') {
+      return {
+        status: 'banned',
+        banned: true,
+        reason: res.data?.reason ?? res.error ?? null,
+      };
+    }
+
+    if (res.unreachable) {
+      return { status: 'skipped', sessionId };
+    }
+
+    if (!res.ok) {
+      return {
+        status: 'error',
+        sessionId,
+        message: res.error || 'Could not register session.',
+      };
+    }
+
+    const confirmedId = res.data?.sessionId ?? sessionId;
+    if (confirmedId) {
+      recentLocalSessionIds.add(confirmedId);
+    }
+
+    return {
+      status: 'registered',
+      sessionId: confirmedId,
+      activeDevice: res.data?.activeDevice ?? null,
+      profile: res.data?.profile ?? null,
+    };
+  } finally {
+    activeSessionRegistrationCount = Math.max(0, activeSessionRegistrationCount - 1);
+  }
 }
 
 /**
