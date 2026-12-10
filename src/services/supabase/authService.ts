@@ -55,7 +55,7 @@ export function extractOAuthErrorFromLocation(): string | null {
   const parsed = parseOAuthCallbackParams(window.location.search, window.location.hash);
   if (!parsed.error) return null;
   try {
-    window.history.replaceState({}, document.title, window.location.pathname);
+    window.history.replaceState({}, document.title, '/');
   } catch {
     // Ignore history state restrictions
   }
@@ -127,8 +127,7 @@ export async function tryCompleteOAuthFromCurrentUrl(): Promise<{
 
   const cleanUrlBar = () => {
     try {
-      const cleanPath = window.location.pathname || '/profile';
-      window.history.replaceState({}, document.title, cleanPath);
+      window.history.replaceState({}, document.title, '/');
     } catch {
       // Ignore history state restrictions
     }
@@ -189,7 +188,7 @@ export async function signInWithGoogleAccount(): Promise<void> {
 
   // In a top-level browser tab / installed PWA, use standard full-page OAuth redirect.
   if (!isEmbeddedInIframe()) {
-    const redirectTo = `${window.location.origin}/profile`;
+    const redirectTo = `${window.location.origin}/`;
     const { error } = await supabase.auth.signInWithOAuth({
       provider: 'google',
       options: { redirectTo },
@@ -319,7 +318,7 @@ export async function signUpWithEmail(
   requireSupabaseConfigured();
   const cleanName = displayName.trim().slice(0, 80) || email.split('@')[0] || 'Listener';
   const redirectTo =
-    typeof window !== 'undefined' ? `${window.location.origin}/profile` : undefined;
+    typeof window !== 'undefined' ? `${window.location.origin}/` : undefined;
 
   const { data, error } = await supabase.auth.signUp({
     email: email.trim(),

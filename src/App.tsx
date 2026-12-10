@@ -1,5 +1,5 @@
-import React, { lazy, Suspense, type ComponentType } from 'react';
-import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import React, { lazy, Suspense, useEffect, useMemo, type ComponentType } from 'react';
+import { MemoryRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { AppShell } from './components/AppShell';
 import { AppUpdatePrompt } from './components/AppUpdatePrompt';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -9,6 +9,11 @@ import { AudioPlayerProvider } from './hooks/useAudioPlayer';
 import { AppDataProvider } from './hooks/useAuthAndActivity';
 import { LanguageProvider } from './hooks/useLanguage';
 import { HomePage } from './pages/HomePage';
+import {
+  ACTIVE_ROUTE_STORAGE_KEY,
+  hasOAuthReturnParams,
+  resolveInitialInternalRoute,
+} from './utils/singleUrlRouting';
 
 const CHUNK_RELOAD_STORAGE_KEY = 'dhruv_tales_chunk_reload_at';
 
@@ -23,7 +28,7 @@ function isDynamicImportFailure(err: unknown): boolean {
 }
 
 /**
- * Resilient React.lazy wrapper for secondary routes:
+ * Resilient React.lazy wrapper for secondary views:
  * - Retries once after a short delay on transient network hiccups
  * - Performs at most one automatic reload (guarded by sessionStorage) if a stale chunk
  *   was requested right after a deployment or dev server restart.
@@ -62,7 +67,7 @@ function lazyWithRetry<T extends ComponentType<Record<string, never>>>(
   });
 }
 
-// Route-level code splitting for secondary workspaces with automatic stale-chunk recovery
+// View-level code splitting for secondary workspaces with automatic stale-chunk recovery
 const SearchPage = lazyWithRetry(() =>
   import('./pages/SearchPage').then((m) => ({ default: m.SearchPage }))
 );
@@ -106,7 +111,7 @@ const RouteLoadingFallback: React.FC = () => (
 );
 
 const OAuthCallbackRoute: React.FC = () => {
-  React.useEffect(() => {
+  useEffect(() => {
     const hash = window.location.hash || '';
     const search = window.location.search || '';
     const payload = {
@@ -139,20 +144,77 @@ const OAuthCallbackRoute: React.FC = () => {
       return;
     }
 
-    // Preserve OAuth search/hash when opened directly in a top-level tab
-    window.location.replace(`/profile${search}${hash}`);
+    // Preserve OAuth search/hash when opened directly in a top-level tab and return to root `/`
+    window.location.replace(`/${search}${hash}`);
   }, []);
 
   return <RouteLoadingFallback />;
 };
 
+/**
+ * Remembers the active internal view in sessionStorage (so reload/PWA restart restores
+ * the exact section) and scrolls back to top whenever the user switches sections.
+ */
+const InternalNavigationSync: React.FC = () => {
+  const location = useLocation();
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const nextRoute = `${location.pathname}${location.search}`;
+    if (!nextRoute.startsWith('/auth/callback')) {
+      try {
+        window.sessionStorage.setItem(ACTIVE_ROUTE_STORAGE_KEY, nextRoute);
+      } catch {
+        // Ignore storage restrictions
+      }
+    }
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }, [location.pathname, location.search]);
+
+  return null;
+};
+
 export default function App() {
+  const initialResolution = useMemo(() => {
+    if (typeof window === 'undefined') {
+      return { initialRoute: '/', shouldCleanBrowserUrl: false };
+    }
+    let storedRoute: string | null = null;
+    try {
+      storedRoute = window.sessionStorage.getItem(ACTIVE_ROUTE_STORAGE_KEY);
+    } catch {
+      storedRoute = null;
+    }
+    return resolveInitialInternalRoute({
+      pathname: window.location.pathname,
+      search: window.location.search,
+      hash: window.location.hash,
+      storedRoute,
+    });
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (
+      initialResolution.shouldCleanBrowserUrl &&
+      !hasOAuthReturnParams(window.location.search, window.location.hash) &&
+      window.location.pathname !== '/auth/callback'
+    ) {
+      try {
+        window.history.replaceState({}, document.title, '/');
+      } catch {
+        // Ignore history restrictions
+      }
+    }
+  }, [initialResolution.shouldCleanBrowserUrl]);
+
   return (
     <ErrorBoundary>
       <LanguageProvider>
         <AppDataProvider>
           <AudioPlayerProvider>
-            <BrowserRouter>
+            <MemoryRouter initialEntries={[initialResolution.initialRoute]}>
+              <InternalNavigationSync />
               <SessionEnforcementOverlays />
               <AppUpdatePrompt />
               <AppShell>
@@ -186,7 +248,7 @@ export default function App() {
                   </Routes>
                 </Suspense>
               </AppShell>
-            </BrowserRouter>
+            </MemoryRouter>
           </AudioPlayerProvider>
         </AppDataProvider>
       </LanguageProvider>

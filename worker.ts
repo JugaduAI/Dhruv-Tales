@@ -57,7 +57,7 @@ const OAUTH_CALLBACK_HTML = `<!doctype html>
         return;
       }
 
-      window.location.replace('/profile' + search + hash);
+      window.location.replace('/' + search + hash);
     })();
   </script>
 </body>
