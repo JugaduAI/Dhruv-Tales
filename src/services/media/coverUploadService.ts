@@ -9,7 +9,7 @@ const ALLOWED_LOCAL_IMAGE_TYPES = new Set([
 
 const MAX_RAW_FILE_BYTES = 12 * 1024 * 1024; // 12 MB pre-compression limit
 const TARGET_UPLOAD_BYTES = 1.4 * 1024 * 1024; // Keep encoded binary well below server's 2 MB cap
-const MAX_DIMENSION_PX = 1280;
+const MAX_DIMENSION_PX = 1600;
 
 function readFileAsDataUrl(file: Blob): Promise<string> {
   return new Promise((resolve, reject) => {

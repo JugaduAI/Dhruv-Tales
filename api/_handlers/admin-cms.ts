@@ -170,6 +170,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
         : 'audio') as StoryFormat;
       const coverTheme = String(payload.coverTheme ?? 'mythology-gold').slice(0, 40) as CoverTheme;
       const coverUrl = sanitizeSafeUrl(payload.coverUrl) ?? null;
+      const backdropUrl = sanitizeSafeUrl(payload.backdropUrl) ?? null;
       const priceOverrideCoins =
         payload.priceOverrideCoins === null ||
         payload.priceOverrideCoins === '' ||
@@ -191,6 +192,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
             creator_name: creatorName,
             cover_theme: coverTheme,
             cover_url: coverUrl,
+            backdrop_url: backdropUrl,
             visibility,
             format,
             is_interactive: Boolean(payload.isInteractive),
@@ -217,6 +219,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
           creator_owner_uid: creatorOwnerUid,
           creator_name: creatorName,
           cover_url: coverUrl,
+          backdrop_url: backdropUrl,
           cover_theme: coverTheme,
           rating: 4.8,
           total_plays: 0,

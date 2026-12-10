@@ -322,6 +322,7 @@ export interface AdminStoryCmsInput {
   creatorName: string;
   creatorOwnerUid: string;
   coverUrl?: string;
+  backdropUrl?: string;
   coverTheme: CoverTheme;
   visibility: StoryVisibility;
   format: StoryFormat;
@@ -386,6 +387,7 @@ export async function adminSaveStoryCms(
         creator_owner_uid: safeOwnerUid,
         creator_name: payload.creatorName || 'Dhruv Tales Studio',
         cover_url: payload.coverUrl?.trim() || null,
+        backdrop_url: payload.backdropUrl?.trim() || null,
         cover_theme: payload.coverTheme,
         visibility: payload.visibility,
         format: payload.format,
@@ -420,6 +422,7 @@ export async function adminSaveStoryCms(
         creator_owner_uid: safeOwnerUid,
         creator_name: payload.creatorName || 'Dhruv Tales Studio',
         cover_url: payload.coverUrl?.trim() || null,
+        backdrop_url: payload.backdropUrl?.trim() || null,
         cover_theme: payload.coverTheme,
         rating: 4.8,
         total_plays: 0,

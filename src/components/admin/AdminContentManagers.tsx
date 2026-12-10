@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import type { User } from '@supabase/supabase-js';
 import { Loader2, Save, X } from 'lucide-react';
+import { AutoResizeTextarea } from '../AutoResizeTextarea';
 import { CoverImageUploader } from '../CoverImageUploader';
 import type {
   Category,
@@ -68,6 +69,7 @@ export const AdminStoryEditorModal: React.FC<StoryModalProps> = ({
   const [visibility, setVisibility] = useState<StoryVisibility>(story?.visibility ?? 'published');
   const [coverTheme, setCoverTheme] = useState<CoverTheme>(story?.coverTheme ?? 'mythology-gold');
   const [coverUrl, setCoverUrl] = useState(story?.coverUrl ?? '');
+  const [backdropUrl, setBackdropUrl] = useState(story?.backdropUrl ?? '');
   const [priceOverride, setPriceOverride] = useState(
     story?.priceOverrideCoins !== null && story?.priceOverrideCoins !== undefined
       ? String(story.priceOverrideCoins)
@@ -109,6 +111,7 @@ export const AdminStoryEditorModal: React.FC<StoryModalProps> = ({
           creatorName: selectedCreator?.name ?? story?.creatorName ?? 'Dhruv Tales Studio',
           creatorOwnerUid: selectedCreator?.ownerUid ?? story?.creatorOwnerUid ?? actor.uid,
           coverUrl,
+          backdropUrl,
           coverTheme,
           visibility,
           format,
@@ -204,8 +207,8 @@ export const AdminStoryEditorModal: React.FC<StoryModalProps> = ({
                 </span>
               )}
             </span>
-            <textarea
-              rows={3}
+            <AutoResizeTextarea
+              minRows={3}
               value={synopsis}
               onChange={(e) => {
                 const nextVal = e.target.value;
@@ -225,8 +228,8 @@ export const AdminStoryEditorModal: React.FC<StoryModalProps> = ({
                 </span>
               )}
             </span>
-            <textarea
-              rows={3}
+            <AutoResizeTextarea
+              minRows={3}
               value={synopsisHi}
               onChange={(e) => {
                 const nextVal = e.target.value;
@@ -331,13 +334,24 @@ export const AdminStoryEditorModal: React.FC<StoryModalProps> = ({
               ))}
             </select>
           </label>
-          <CoverImageUploader
-            label="Cover Image (optional)"
-            value={coverUrl}
-            onChange={setCoverUrl}
-            disabled={saving}
-            compact
-          />
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <CoverImageUploader
+              orientation="portrait"
+              label="Portrait Cover (Story Cards)"
+              value={coverUrl}
+              onChange={setCoverUrl}
+              disabled={saving}
+              compact
+            />
+            <CoverImageUploader
+              orientation="landscape"
+              label="Landscape Poster (Hero Banner)"
+              value={backdropUrl}
+              onChange={setBackdropUrl}
+              disabled={saving}
+              compact
+            />
+          </div>
         </div>
 
         <div className="flex flex-wrap gap-4 text-xs text-[#D6D2C9] pt-1">
@@ -632,8 +646,8 @@ export const AdminEpisodeEditorModal: React.FC<EpisodeModalProps> = ({
                 </span>
               )}
             </span>
-            <textarea
-              rows={2}
+            <AutoResizeTextarea
+              minRows={2}
               value={description}
               onChange={(e) => {
                 const nextVal = e.target.value;
@@ -653,8 +667,8 @@ export const AdminEpisodeEditorModal: React.FC<EpisodeModalProps> = ({
                 </span>
               )}
             </span>
-            <textarea
-              rows={2}
+            <AutoResizeTextarea
+              minRows={2}
               value={descriptionHi}
               onChange={(e) => {
                 const nextVal = e.target.value;
@@ -818,8 +832,8 @@ export const AdminCreatorEditorModal: React.FC<CreatorModalProps> = ({
 
         <label className="block space-y-1 text-xs">
           <span className="text-[#A39E93]">Bio (EN)</span>
-          <textarea
-            rows={2}
+          <AutoResizeTextarea
+            minRows={2}
             value={bioEn}
             onChange={(e) => setBioEn(e.target.value)}
             className="w-full p-2.5 rounded-lg bg-[#0B0B0E] border border-white/12 text-[#F5F3EE]"
@@ -827,8 +841,8 @@ export const AdminCreatorEditorModal: React.FC<CreatorModalProps> = ({
         </label>
         <label className="block space-y-1 text-xs">
           <span className="text-[#A39E93]">Bio (HI)</span>
-          <textarea
-            rows={2}
+          <AutoResizeTextarea
+            minRows={2}
             value={bioHi}
             onChange={(e) => setBioHi(e.target.value)}
             className="w-full p-2.5 rounded-lg bg-[#0B0B0E] border border-white/12 text-[#F5F3EE]"
@@ -951,8 +965,8 @@ export const AdminUserEditModal: React.FC<UserEditModalProps> = ({
 
         <label className="block space-y-1 text-xs">
           <span className="text-[#A39E93]">Bio</span>
-          <textarea
-            rows={3}
+          <AutoResizeTextarea
+            minRows={3}
             value={bio}
             onChange={(e) => setBio(e.target.value)}
             className="w-full p-2.5 rounded-lg bg-[#0B0B0E] border border-white/12 text-[#F5F3EE]"

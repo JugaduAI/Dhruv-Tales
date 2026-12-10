@@ -15,6 +15,7 @@ import {
   Star,
   Trash2,
 } from 'lucide-react';
+import { AutoResizeTextarea } from '../components/AutoResizeTextarea';
 import { useAppData } from '../hooks/useAuthAndActivity';
 import { useLanguage } from '../hooks/useLanguage';
 import { resolveDisplayIdentity } from '../services/supabase/activityPersistence';
@@ -589,9 +590,9 @@ export const ProfilePage: React.FC = () => {
                 <label htmlFor="profile-bio" className="text-xs text-[#A39E93] block">
                   {t('profile.bioLabel')}
                 </label>
-                <textarea
+                <AutoResizeTextarea
                   id="profile-bio"
-                  rows={2}
+                  minRows={2}
                   maxLength={300}
                   value={editBio}
                   onChange={(e) => setEditBio(e.target.value)}
@@ -766,9 +767,9 @@ export const ProfilePage: React.FC = () => {
                     <label htmlFor="creator-pitch" className="text-xs text-[#A39E93] block">
                       {t('profile.pitchLabel')}
                     </label>
-                    <textarea
+                    <AutoResizeTextarea
                       id="creator-pitch"
-                      rows={3}
+                      minRows={3}
                       required
                       minLength={10}
                       maxLength={600}

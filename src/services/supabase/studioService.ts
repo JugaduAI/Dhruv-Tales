@@ -212,6 +212,7 @@ export interface StudioStoryFormInput {
   language: ContentLanguage;
   coverTheme: CoverTheme;
   coverUrl?: string;
+  backdropUrl?: string;
   visibility: StoryVisibility;
   format: StoryFormat;
   isInteractive: boolean;
@@ -249,6 +250,7 @@ export async function saveCreatorStoryToFirestore(
         language: form.language,
         cover_theme: form.coverTheme,
         cover_url: form.coverUrl?.trim() || null,
+        backdrop_url: form.backdropUrl?.trim() || null,
         visibility: form.visibility,
         format: form.format,
         is_interactive: form.isInteractive,
@@ -282,6 +284,7 @@ export async function saveCreatorStoryToFirestore(
       creator_name: creatorProfile?.name ?? 'Creator Studio',
       cover_theme: form.coverTheme,
       cover_url: form.coverUrl?.trim() || null,
+      backdrop_url: form.backdropUrl?.trim() || null,
       rating: 4.8,
       total_plays: 0,
       episode_count: 0,

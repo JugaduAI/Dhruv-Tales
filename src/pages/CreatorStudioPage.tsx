@@ -27,6 +27,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import { AutoResizeTextarea } from '../components/AutoResizeTextarea';
 import { CoverImageUploader } from '../components/CoverImageUploader';
 import { PortraitVideoFrame } from '../components/PortraitVideoFrame';
 import { DriveFolderPicker } from '../components/studio/DriveFolderPicker';
@@ -108,6 +109,7 @@ interface StoryFormState {
   language: ContentLanguage;
   coverTheme: CoverTheme;
   coverUrl: string;
+  backdropUrl: string;
   visibility: StoryVisibility;
   format: StoryFormat;
   isInteractive: boolean;
@@ -171,6 +173,7 @@ export const CreatorStudioPage: React.FC = () => {
     language: 'bilingual',
     coverTheme: 'mythology-gold',
     coverUrl: '',
+    backdropUrl: '',
     visibility: 'draft',
     format: 'audio',
     isInteractive: false,
@@ -402,6 +405,7 @@ export const CreatorStudioPage: React.FC = () => {
       language: 'bilingual',
       coverTheme: 'mythology-gold',
       coverUrl: '',
+      backdropUrl: '',
       visibility: 'draft',
       format: 'audio',
       isInteractive: false,
@@ -422,6 +426,7 @@ export const CreatorStudioPage: React.FC = () => {
       language: story.language,
       coverTheme: story.coverTheme,
       coverUrl: story.coverUrl ?? '',
+      backdropUrl: story.backdropUrl ?? '',
       visibility: story.visibility,
       format: story.format,
       isInteractive: story.isInteractive,
@@ -1498,8 +1503,8 @@ export const CreatorStudioPage: React.FC = () => {
                     </span>
                   )}
                 </div>
-                <textarea
-                  rows={3}
+                <AutoResizeTextarea
+                  minRows={3}
                   maxLength={1200}
                   value={storyForm.synopsis}
                   onChange={(e) => {
@@ -1522,8 +1527,8 @@ export const CreatorStudioPage: React.FC = () => {
                     </span>
                   )}
                 </div>
-                <textarea
-                  rows={3}
+                <AutoResizeTextarea
+                  minRows={3}
                   maxLength={1200}
                   value={storyForm.synopsisHi}
                   onChange={(e) => {
@@ -1618,12 +1623,22 @@ export const CreatorStudioPage: React.FC = () => {
               </div>
             </div>
 
-            <CoverImageUploader
-              label={t('studio.storyCoverUrl')}
-              value={storyForm.coverUrl}
-              onChange={(nextUrl) => setStoryForm((prev) => ({ ...prev, coverUrl: nextUrl }))}
-              disabled={busy}
-            />
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <CoverImageUploader
+                orientation="portrait"
+                label="Portrait Cover (Story Cards)"
+                value={storyForm.coverUrl}
+                onChange={(nextUrl) => setStoryForm((prev) => ({ ...prev, coverUrl: nextUrl }))}
+                disabled={busy}
+              />
+              <CoverImageUploader
+                orientation="landscape"
+                label="Landscape Poster (Hero Banner)"
+                value={storyForm.backdropUrl}
+                onChange={(nextUrl) => setStoryForm((prev) => ({ ...prev, backdropUrl: nextUrl }))}
+                disabled={busy}
+              />
+            </div>
 
             <label className="flex items-center gap-2.5 text-xs text-[#D6D2C9] cursor-pointer">
               <input
@@ -1829,8 +1844,8 @@ export const CreatorStudioPage: React.FC = () => {
                     </span>
                   )}
                 </div>
-                <textarea
-                  rows={2}
+                <AutoResizeTextarea
+                  minRows={2}
                   maxLength={600}
                   value={episodeForm.description}
                   onChange={(e) => {
@@ -1853,8 +1868,8 @@ export const CreatorStudioPage: React.FC = () => {
                     </span>
                   )}
                 </div>
-                <textarea
-                  rows={2}
+                <AutoResizeTextarea
+                  minRows={2}
                   maxLength={600}
                   value={episodeForm.descriptionHi}
                   onChange={(e) => {

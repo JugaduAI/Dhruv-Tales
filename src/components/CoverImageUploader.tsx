@@ -7,16 +7,22 @@ interface CoverImageUploaderProps {
   value: string;
   onChange: (nextUrl: string) => void;
   label?: string;
+  hint?: string;
+  orientation?: 'portrait' | 'landscape';
   disabled?: boolean;
   compact?: boolean;
+  testId?: string;
 }
 
 export const CoverImageUploader: React.FC<CoverImageUploaderProps> = ({
   value,
   onChange,
-  label = 'Cover Image (optional)',
+  label,
+  hint,
+  orientation = 'portrait',
   disabled = false,
   compact = false,
+  testId,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [uploading, setUploading] = useState(false);
@@ -24,6 +30,25 @@ export const CoverImageUploader: React.FC<CoverImageUploaderProps> = ({
   const [previewFailed, setPreviewFailed] = useState(false);
 
   const safePreviewUrl = sanitizeSafeUrl(value);
+  const isLandscape = orientation === 'landscape';
+
+  const resolvedLabel =
+    label ??
+    (isLandscape ? 'Landscape Poster (Hero Banner)' : 'Portrait Cover (Story Card)');
+
+  const resolvedHint =
+    hint ??
+    (isLandscape
+      ? '16:9 widescreen · Shown in Home Hero banner'
+      : '3:4 vertical · Shown in story cards & listings');
+
+  const previewSizeClass = isLandscape
+    ? compact
+      ? 'w-28 aspect-video'
+      : 'w-32 aspect-video'
+    : compact
+      ? 'w-14 aspect-[3/4]'
+      : 'w-16 aspect-[3/4]';
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -39,7 +64,7 @@ export const CoverImageUploader: React.FC<CoverImageUploaderProps> = ({
       onChange(url);
     } catch (err) {
       setUploadError(
-        err instanceof Error ? err.message : 'Unable to upload cover image from your device.'
+        err instanceof Error ? err.message : 'Unable to upload photo from your device.'
       );
     } finally {
       setUploading(false);
@@ -47,9 +72,9 @@ export const CoverImageUploader: React.FC<CoverImageUploaderProps> = ({
   };
 
   return (
-    <div className="space-y-2">
+    <div className="rounded-xl bg-[#0B0B0E] border border-white/10 p-3.5 space-y-2.5">
       <div className="flex items-center justify-between gap-2">
-        <span className="text-xs text-[#A39E93]">{label}</span>
+        <span className="text-xs font-medium text-[#D6D2C9]">{resolvedLabel}</span>
         {value.trim() && (
           <button
             type="button"
@@ -67,17 +92,19 @@ export const CoverImageUploader: React.FC<CoverImageUploaderProps> = ({
         )}
       </div>
 
-      <div className="flex items-start gap-3">
-        {/* Live Thumbnail Preview */}
-        <div
-          className={`shrink-0 rounded-xl overflow-hidden bg-[#0B0B0E] border border-white/10 flex items-center justify-center ${
-            compact ? 'w-12 h-16' : 'w-14 h-[74px]'
-          }`}
+      <div className="flex items-center gap-3.5">
+        {/* Live Thumbnail Preview (Portrait 3:4 or Landscape 16:9) */}
+        <button
+          type="button"
+          disabled={disabled || uploading}
+          onClick={() => fileInputRef.current?.click()}
+          aria-label={`Choose ${isLandscape ? 'landscape' : 'portrait'} photo from device`}
+          className={`shrink-0 rounded-xl overflow-hidden bg-[#141418] border border-white/10 hover:border-[#E5A93C]/50 flex items-center justify-center transition-colors disabled:opacity-60 ${previewSizeClass}`}
         >
           {safePreviewUrl && !previewFailed ? (
             <img
               src={safePreviewUrl}
-              alt="Story cover preview"
+              alt={`${isLandscape ? 'Landscape hero poster' : 'Portrait story cover'} preview`}
               referrerPolicy="no-referrer"
               onError={() => setPreviewFailed(true)}
               className="w-full h-full object-cover"
@@ -85,55 +112,39 @@ export const CoverImageUploader: React.FC<CoverImageUploaderProps> = ({
           ) : (
             <ImageIcon className="w-5 h-5 text-[#5E5A52]" aria-hidden="true" />
           )}
-        </div>
+        </button>
 
-        {/* Upload Button + Optional URL Input */}
-        <div className="flex-1 min-w-0 space-y-2">
-          <div className="flex flex-wrap items-center gap-2">
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="image/jpeg,image/png,image/webp,image/gif"
-              disabled={disabled || uploading}
-              onChange={(e) => void handleFileChange(e)}
-              className="hidden"
-              aria-label="Upload cover image from device"
-            />
-            <button
-              type="button"
-              data-testid="cover-upload-device-btn"
-              disabled={disabled || uploading}
-              onClick={() => fileInputRef.current?.click()}
-              className="min-h-[38px] px-3.5 rounded-xl bg-[#1C1C22] border border-[#E5A93C]/40 text-xs font-medium text-[#F3C669] hover:bg-[#E5A93C]/15 inline-flex items-center gap-2 transition-colors disabled:opacity-60"
-            >
-              {uploading ? (
-                <>
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                  Uploading…
-                </>
-              ) : (
-                <>
-                  <Upload className="w-3.5 h-3.5" aria-hidden="true" />
-                  Upload from Device
-                </>
-              )}
-            </button>
-            <span className="text-[11px] text-[#8A857B]">JPG, PNG, WebP or GIF</span>
-          </div>
-
+        {/* Device Photo Upload Only (No URL Paste Input) */}
+        <div className="flex-1 min-w-0 space-y-1.5">
           <input
-            type="url"
-            maxLength={500}
+            ref={fileInputRef}
+            type="file"
+            accept="image/jpeg,image/png,image/webp,image/gif"
             disabled={disabled || uploading}
-            placeholder="Or paste cover image URL (https://...)"
-            value={value}
-            onChange={(e) => {
-              setPreviewFailed(false);
-              setUploadError(null);
-              onChange(e.target.value);
-            }}
-            className="w-full h-10 px-3 rounded-xl bg-[#0B0B0E] border border-white/10 text-xs sm:text-sm text-[#F5F3EE] placeholder:text-[#6E6A61] disabled:opacity-60"
+            onChange={(e) => void handleFileChange(e)}
+            className="hidden"
+            aria-label={`Upload ${isLandscape ? 'landscape' : 'portrait'} image from device`}
           />
+          <button
+            type="button"
+            data-testid={testId ?? `cover-upload-${orientation}-btn`}
+            disabled={disabled || uploading}
+            onClick={() => fileInputRef.current?.click()}
+            className="min-h-[40px] px-3.5 rounded-xl bg-[#1C1C22] border border-[#E5A93C]/45 text-xs font-medium text-[#F3C669] hover:bg-[#E5A93C]/15 inline-flex items-center gap-2 transition-colors disabled:opacity-60"
+          >
+            {uploading ? (
+              <>
+                <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                Uploading…
+              </>
+            ) : (
+              <>
+                <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+                {safePreviewUrl ? 'Change Photo' : 'Upload Photo'}
+              </>
+            )}
+          </button>
+          <p className="text-[11px] text-[#8A857B] leading-snug">{resolvedHint}</p>
         </div>
       </div>
 

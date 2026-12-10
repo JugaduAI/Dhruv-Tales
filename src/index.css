@@ -2,8 +2,8 @@
 
 @layer base {
   :root {
-    --font-display: 'Fraunces', 'Noto Sans Devanagari', Georgia, serif;
-    --font-sans: 'Plus Jakarta Sans', 'Noto Sans Devanagari', system-ui, -apple-system, sans-serif;
+    --font-display: 'Kalam', 'Noto Sans Devanagari', cursive;
+    --font-sans: 'Kalam', 'Noto Sans Devanagari', cursive, system-ui, -apple-system, sans-serif;
     --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
     --bg-canvas: #0B0B0E;
     --bg-surface: #141418;
@@ -19,12 +19,31 @@
     color: #F5F3EE;
     font-family: var(--font-sans);
     scroll-behavior: smooth;
+    scrollbar-width: none;
+    -ms-overflow-style: none;
   }
 
   body {
     background-color: #0B0B0E;
     color: #F5F3EE;
+    font-family: var(--font-sans);
     overflow-x: hidden;
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+
+  /* Hide awkward browser scrollbars everywhere while keeping smooth wheel/touch/keyboard scrolling */
+  * {
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+
+  *::-webkit-scrollbar,
+  html::-webkit-scrollbar,
+  body::-webkit-scrollbar {
+    display: none;
+    width: 0;
+    height: 0;
   }
 
   /* High-contrast keyboard focus rings across all interactive elements & SVG constellation stars */
@@ -32,6 +51,24 @@
     outline: 2px solid #E5A93C;
     outline-offset: 2px;
   }
+}
+
+.kalam-light {
+  font-family: 'Kalam', cursive;
+  font-weight: 300;
+  font-style: normal;
+}
+
+.kalam-regular {
+  font-family: 'Kalam', cursive;
+  font-weight: 400;
+  font-style: normal;
+}
+
+.kalam-bold {
+  font-family: 'Kalam', cursive;
+  font-weight: 700;
+  font-style: normal;
 }
 
 .font-display {

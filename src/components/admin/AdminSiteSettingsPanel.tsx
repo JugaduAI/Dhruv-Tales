@@ -16,6 +16,7 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
+import { AutoResizeTextarea } from '../AutoResizeTextarea';
 import type {
   HeroBannerItem,
   HomepageSectionConfig,
@@ -343,8 +344,8 @@ export const AdminSiteSettingsPanel: React.FC<AdminSiteSettingsPanelProps> = ({
 
             <label className="block space-y-1 text-xs">
               <span className="text-[#A39E93]">Footer About (English)</span>
-              <textarea
-                rows={2}
+              <AutoResizeTextarea
+                minRows={2}
                 value={draft.footer.aboutEn}
                 onChange={(e) =>
                   setDraft((p) => ({ ...p, footer: { ...p.footer, aboutEn: e.target.value } }))
@@ -354,8 +355,8 @@ export const AdminSiteSettingsPanel: React.FC<AdminSiteSettingsPanelProps> = ({
             </label>
             <label className="block space-y-1 text-xs">
               <span className="text-[#A39E93]">Footer About (Hindi)</span>
-              <textarea
-                rows={2}
+              <AutoResizeTextarea
+                minRows={2}
                 value={draft.footer.aboutHi}
                 onChange={(e) =>
                   setDraft((p) => ({ ...p, footer: { ...p.footer, aboutHi: e.target.value } }))
@@ -872,8 +873,8 @@ export const AdminSiteSettingsPanel: React.FC<AdminSiteSettingsPanelProps> = ({
 
           <label className="block space-y-1 text-xs">
             <span className="text-[#A39E93]">Body Content (English)</span>
-            <textarea
-              rows={6}
+            <AutoResizeTextarea
+              minRows={6}
               value={currentLegal.bodyEn}
               onChange={(e) =>
                 setDraft((p) => ({
@@ -894,8 +895,8 @@ export const AdminSiteSettingsPanel: React.FC<AdminSiteSettingsPanelProps> = ({
 
           <label className="block space-y-1 text-xs">
             <span className="text-[#A39E93]">Body Content (Hindi)</span>
-            <textarea
-              rows={6}
+            <AutoResizeTextarea
+              minRows={6}
               value={currentLegal.bodyHi}
               onChange={(e) =>
                 setDraft((p) => ({
