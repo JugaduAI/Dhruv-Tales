@@ -42,6 +42,8 @@ interface PendingMediaHandoff {
 interface AudioPlayerContextValue {
   currentStory: Story | null;
   currentEpisode: Episode | null;
+  storyEpisodes: Episode[];
+  currentEpisodeIndex: number;
   mediaResolution: MediaPlaybackResolution | null;
   activeFormat: PlaybackFormat;
   canSwitchFormat: boolean;
@@ -67,8 +69,10 @@ interface AudioPlayerContextValue {
     customStartSec?: number,
     newlyUnlocked?: DailyUnlockEntry,
     forcedFormat?: PlaybackFormat,
-    newlyUnlockedCoin?: EpisodeUnlockRecord
+    newlyUnlockedCoin?: EpisodeUnlockRecord,
+    options?: { autoExpand?: boolean }
   ) => Promise<void>;
+  pausePlayback: () => void;
   playLocalFileForEpisode: (file: File, story: Story, episode: Episode) => Promise<void>;
   switchFormat: (nextFormat: PlaybackFormat) => Promise<void>;
   retryVideoLoad: () => Promise<void>;
@@ -148,6 +152,7 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
   const volumeRef = useRef<number>(0.9);
   const isMutedRef = useRef<boolean>(false);
   const isPlayingRef = useRef<boolean>(false);
+  const isExpandedRef = useRef<boolean>(false);
   const mediaResolutionRef = useRef<MediaPlaybackResolution | null>(null);
 
   activeFormatRef.current = activeFormat;
@@ -158,6 +163,7 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
   volumeRef.current = volume;
   isMutedRef.current = isMuted;
   isPlayingRef.current = isPlaying;
+  isExpandedRef.current = isExpanded;
   mediaResolutionRef.current = mediaResolution;
 
   // Lazy-initialize single HTMLAudioElement instance
@@ -523,7 +529,8 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
       customStartSec?: number,
       newlyUnlocked?: DailyUnlockEntry,
       forcedFormat?: PlaybackFormat,
-      newlyUnlockedCoin?: EpisodeUnlockRecord
+      newlyUnlockedCoin?: EpisodeUnlockRecord,
+      options?: { autoExpand?: boolean }
     ) => {
       setErrorMessage(null);
       setVideoError(null);
@@ -560,7 +567,9 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
         ? resolveEffectiveFormat(episode, forcedFormat)
         : resolveEffectiveFormat(episode, preferredFormat);
 
-      if (resolvedFormat === 'video') {
+      const shouldAutoExpand =
+        typeof options?.autoExpand === 'boolean' ? options.autoExpand : true;
+      if (shouldAutoExpand || resolvedFormat === 'video') {
         setIsExpanded(true);
       }
 
@@ -693,6 +702,17 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
     },
     [playEpisode]
   );
+
+  const pausePlayback = useCallback(() => {
+    const el = getActiveMediaElement();
+    if (el && !el.paused) {
+      el.pause();
+      persistProgress(el.currentTime, el.duration || durationRef.current, false);
+    }
+    audioElRef.current?.pause();
+    videoElRef.current?.pause();
+    setIsPlaying(false);
+  }, [getActiveMediaElement, persistProgress]);
 
   const togglePlayPause = useCallback(async () => {
     if (activeChoicePoint) return;
@@ -930,7 +950,9 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
       const nextEp = storyEpisodes[currentIdx + 1];
       if (nextEp) {
         const keepFormat = activeFormatRef.current === 'video' ? 'video' : undefined;
-        await playEpisode(story, nextEp, undefined, undefined, keepFormat);
+        await playEpisode(story, nextEp, undefined, undefined, keepFormat, undefined, {
+          autoExpand: isExpandedRef.current,
+        });
       }
     }
   }, [
@@ -947,7 +969,9 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
     const prevEp = storyEpisodes[currentIdx - 1];
     if (prevEp) {
       const keepFormat = activeFormatRef.current === 'video' ? 'video' : undefined;
-      await playEpisode(currentStory, prevEp, undefined, undefined, keepFormat);
+      await playEpisode(currentStory, prevEp, undefined, undefined, keepFormat, undefined, {
+        autoExpand: isExpandedRef.current,
+      });
     }
   }, [currentStory, hasPrevious, storyEpisodes, currentIdx, playEpisode]);
 
@@ -1211,6 +1235,8 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
       value={{
         currentStory,
         currentEpisode,
+        storyEpisodes,
+        currentEpisodeIndex: currentIdx,
         mediaResolution,
         activeFormat,
         canSwitchFormat: formatInfo.canSwitch,
@@ -1231,6 +1257,7 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
         hasNext,
         attachVideoElement,
         playEpisode,
+        pausePlayback,
         playLocalFileForEpisode,
         switchFormat,
         retryVideoLoad,

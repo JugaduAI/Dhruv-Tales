@@ -279,4 +279,56 @@ input[type="range"].dt-range:focus-visible {
   box-shadow: none;
 }
 
+@keyframes dtEqBar {
+  0%, 100% {
+    transform: scaleY(0.3);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.dt-eq-bar {
+  transform-origin: bottom center;
+  animation: dtEqBar 0.85s ease-in-out infinite;
+}
+
+.dt-eq-bar-delay-1 {
+  animation-delay: 0.18s;
+}
+
+.dt-eq-bar-delay-2 {
+  animation-delay: 0.36s;
+}
+
+/* Ultra-slim bottom scrubber for YouTube Shorts / Reels player */
+input[type="range"].dt-shorts-scrubber {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="range"].dt-shorts-scrubber::-webkit-slider-runnable-track {
+  height: 3px;
+  border-radius: 9999px;
+}
+
+input[type="range"].dt-shorts-scrubber::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 9999px;
+  background: #F3C669;
+  border: 2px solid #0B0B0E;
+  margin-top: -4.5px;
+  transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+input[type="range"].dt-shorts-scrubber:hover::-webkit-slider-thumb {
+  transform: scale(1.25);
+}
+
+
 
