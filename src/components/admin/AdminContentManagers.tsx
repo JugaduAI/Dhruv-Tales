@@ -730,6 +730,7 @@ export const AdminCreatorEditorModal: React.FC<CreatorModalProps> = ({
   const [verified, setVerified] = useState(Boolean(creator?.verified ?? true));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const { translatingTarget, scheduleTranslation } = useBilingualAutoTranslate();
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -831,20 +832,38 @@ export const AdminCreatorEditorModal: React.FC<CreatorModalProps> = ({
         </div>
 
         <label className="block space-y-1 text-xs">
-          <span className="text-[#A39E93]">Bio (EN)</span>
+          <div className="flex items-center justify-between">
+            <span className="text-[#A39E93]">Bio (EN)</span>
+            {translatingTarget.bio === 'en' && (
+              <span className="text-[11px] text-[#E5A93C]">Translating…</span>
+            )}
+          </div>
           <AutoResizeTextarea
             minRows={2}
             value={bioEn}
-            onChange={(e) => setBioEn(e.target.value)}
+            onChange={(e) => {
+              const val = e.target.value;
+              setBioEn(val);
+              scheduleTranslation('bio', val, 'en', (translated) => setBioHi(translated));
+            }}
             className="w-full p-2.5 rounded-lg bg-[#0B0B0E] border border-white/12 text-[#F5F3EE]"
           />
         </label>
         <label className="block space-y-1 text-xs">
-          <span className="text-[#A39E93]">Bio (HI)</span>
+          <div className="flex items-center justify-between">
+            <span className="text-[#A39E93]">Bio (HI)</span>
+            {translatingTarget.bio === 'hi' && (
+              <span className="text-[11px] text-[#E5A93C]">अनुवाद हो रहा है…</span>
+            )}
+          </div>
           <AutoResizeTextarea
             minRows={2}
             value={bioHi}
-            onChange={(e) => setBioHi(e.target.value)}
+            onChange={(e) => {
+              const val = e.target.value;
+              setBioHi(val);
+              scheduleTranslation('bio', val, 'hi', (translated) => setBioEn(translated));
+            }}
             className="w-full p-2.5 rounded-lg bg-[#0B0B0E] border border-white/12 text-[#F5F3EE]"
           />
         </label>

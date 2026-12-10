@@ -42,15 +42,23 @@ export const StoryCard: React.FC<StoryCardProps> = memo(
   return (
     <Link
       to={`/story/${story.id}`}
-      className={`group block shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E5A93C] rounded-xl transition-transform duration-200 hover:-translate-y-0.5 ${
+      className={`group block shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E5A93C] rounded-xl transition-all duration-300 ease-out will-change-transform hover:scale-[1.03] hover:-translate-y-1.5 ${
         compact ? 'w-[164px] sm:w-[190px]' : 'w-full'
       }`}
     >
-      <div className="relative rounded-xl overflow-hidden border border-white/[0.08] bg-[#141418]">
-        <StoryArtwork story={story} aspect="poster" />
+      <div className="relative rounded-xl overflow-hidden border border-white/[0.08] bg-[#141418] shadow-[0_8px_22px_-8px_rgba(0,0,0,0.68)] transition-all duration-300 ease-out group-hover:border-[#E5A93C]/50 group-hover:shadow-[0_22px_44px_-12px_rgba(0,0,0,0.92),0_0_24px_-6px_rgba(229,169,60,0.26)]">
+        <div className="transition-transform duration-500 ease-out group-hover:scale-[1.06]">
+          <StoryArtwork story={story} aspect="poster" />
+        </div>
+
+        {/* Subtle cinematic vignette lift on hover */}
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/45 via-transparent to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-300"
+        />
 
         {/* Subtle play affordance on hover */}
-        <div className="absolute right-3 bottom-3 w-10 h-10 rounded-full bg-[#0B0B0E]/85 border border-[#E5A93C]/40 text-[#E5A93C] flex items-center justify-center opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity duration-200">
+        <div className="absolute right-3 bottom-3 w-10 h-10 rounded-full bg-[#0B0B0E]/90 border border-[#E5A93C]/55 text-[#E5A93C] flex items-center justify-center opacity-0 scale-90 group-hover:opacity-100 group-hover:scale-100 group-focus-visible:opacity-100 group-focus-visible:scale-100 transition-all duration-300 ease-out shadow-lg shadow-black/70">
           <Play className="w-4 h-4 fill-current ml-0.5" aria-hidden="true" />
         </div>
 
@@ -67,7 +75,7 @@ export const StoryCard: React.FC<StoryCardProps> = memo(
 
       {/* Unboxed editorial metadata (zero static pills) */}
       <div className="mt-3 space-y-1">
-        <h3 className="font-display text-[15px] font-semibold text-[#F5F3EE] leading-snug line-clamp-1 group-hover:text-[#F3C669] transition-colors">
+        <h3 className="font-display text-[15px] font-semibold text-[#F5F3EE] leading-snug line-clamp-1 group-hover:text-[#F3C669] transition-colors duration-200">
           {title}
         </h3>
         <p className="text-xs text-[#A39E93] truncate">{story.creatorName}</p>

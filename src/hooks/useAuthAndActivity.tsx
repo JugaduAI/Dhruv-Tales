@@ -8,6 +8,10 @@ import React, {
 } from 'react';
 import type { User } from '@supabase/supabase-js';
 import { createEmptyWallet } from '../../api/_lib/coinEngine';
+import {
+  SESSION_HEARTBEAT_INTERVAL_MS,
+  USER_INACTIVE_TIMEOUT_MS,
+} from '../../api/_lib/sessionPresenceCore';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import {
   DEFAULT_ECONOMY_SETTINGS,
@@ -43,6 +47,7 @@ import {
   registerDeviceSession,
   savePendingBannedNotice,
   savePendingSessionReplacedNotice,
+  sendSessionHeartbeat,
   type SessionReplacedNotice,
 } from '../services/session/sessionService';
 import {
@@ -119,6 +124,7 @@ export interface DeviceWarningState {
   warningCount: number;
   maxWarnings: number;
   activeDeviceLabel?: string;
+  message?: string;
 }
 
 export interface AccountBannedState {
@@ -489,6 +495,19 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
           setAuthReady(true);
           return;
         }
+        if (regResult.status === 'blocked') {
+          setDeviceWarning({
+            warningCount: 0,
+            maxWarnings: 3,
+            activeDeviceLabel: regResult.activeDeviceLabel,
+            message:
+              regResult.message ||
+              'This account is already active on another device. Sign out there or wait until it becomes inactive.',
+          });
+          await forceLocalSignOut();
+          setAuthReady(true);
+          return;
+        }
         serverProfile = regResult.profile ?? null;
       }
 
@@ -519,6 +538,19 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
             if (authSeqRef.current !== seq) return;
             if (regResult?.status === 'banned') {
               triggerBannedNotice(regResult.reason);
+              setAuthReady(true);
+              return;
+            }
+            if (regResult?.status === 'blocked') {
+              setDeviceWarning({
+                warningCount: 0,
+                maxWarnings: 3,
+                activeDeviceLabel: regResult.activeDeviceLabel,
+                message:
+                  regResult.message ||
+                  'This account is already active on another device. Sign out there or wait until it becomes inactive.',
+              });
+              await forceLocalSignOut();
               setAuthReady(true);
               return;
             }
@@ -584,7 +616,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setAuthReady(true);
       }
     },
-    [setLang, loadWalletForUser, triggerBannedNotice]
+    [setLang, loadWalletForUser, triggerBannedNotice, forceLocalSignOut]
   );
 
   // Supabase Auth session bootstrap + live auth state listener
@@ -780,6 +812,130 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
       void supabase.removeChannel(channel);
     };
   }, [authUser, triggerBannedNotice, triggerSessionReplaced]);
+
+  // Live user interaction & inactivity presence tracker + single-device heartbeat validation
+  useEffect(() => {
+    if (!authUser || !isSupabaseConfigured) return;
+
+    let disposed = false;
+    let isCurrentlyActive = document.visibilityState === 'visible';
+    let lastInteractionMs = Date.now();
+    let lastMouseMoveMs = 0;
+    let idleTimer: number | null = null;
+
+    const pushPresence = (presence: 'active' | 'inactive', keepalive = false) => {
+      if (disposed || isSessionRegistrationInFlight()) return;
+      void sendSessionHeartbeat(authUser, presence, { keepalive }).then((status) => {
+        if (!disposed && status === 'replaced') {
+          triggerSessionReplaced(
+            'You were signed out because your account was logged in on another device or signed out.'
+          );
+        }
+      });
+    };
+
+    const scheduleIdleTimer = () => {
+      if (idleTimer !== null) {
+        window.clearTimeout(idleTimer);
+      }
+      idleTimer = window.setTimeout(() => {
+        if (disposed) return;
+        if (isCurrentlyActive) {
+          isCurrentlyActive = false;
+          pushPresence('inactive');
+        }
+      }, USER_INACTIVE_TIMEOUT_MS);
+    };
+
+    const markUserInteracting = () => {
+      const now = Date.now();
+      lastInteractionMs = now;
+      if (document.visibilityState !== 'visible') return;
+      scheduleIdleTimer();
+      if (!isCurrentlyActive) {
+        isCurrentlyActive = true;
+        pushPresence('active');
+      }
+    };
+
+    const onMouseMove = () => {
+      const now = Date.now();
+      if (now - lastMouseMoveMs < 2_000) return;
+      lastMouseMoveMs = now;
+      markUserInteracting();
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        if (idleTimer !== null) {
+          window.clearTimeout(idleTimer);
+          idleTimer = null;
+        }
+        if (isCurrentlyActive) {
+          isCurrentlyActive = false;
+          pushPresence('inactive', true);
+        }
+      } else {
+        lastInteractionMs = Date.now();
+        isCurrentlyActive = true;
+        scheduleIdleTimer();
+        pushPresence('active');
+      }
+    };
+
+    const onPageHide = () => {
+      isCurrentlyActive = false;
+      pushPresence('inactive', true);
+    };
+
+    if (isCurrentlyActive) {
+      scheduleIdleTimer();
+    }
+
+    const heartbeatInterval = window.setInterval(() => {
+      if (disposed || document.visibilityState !== 'visible') return;
+      const idleMs = Date.now() - lastInteractionMs;
+      if (idleMs >= USER_INACTIVE_TIMEOUT_MS) {
+        if (isCurrentlyActive) {
+          isCurrentlyActive = false;
+          pushPresence('inactive');
+        }
+        return;
+      }
+      if (isCurrentlyActive) {
+        pushPresence('active');
+      }
+    }, SESSION_HEARTBEAT_INTERVAL_MS);
+
+    const interactionEvents: Array<keyof WindowEventMap> = [
+      'pointerdown',
+      'keydown',
+      'touchstart',
+      'scroll',
+      'wheel',
+      'focus',
+    ];
+    interactionEvents.forEach((evt) =>
+      window.addEventListener(evt, markUserInteracting, { passive: true })
+    );
+    window.addEventListener('mousemove', onMouseMove, { passive: true });
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('pagehide', onPageHide);
+
+    return () => {
+      disposed = true;
+      if (idleTimer !== null) {
+        window.clearTimeout(idleTimer);
+      }
+      window.clearInterval(heartbeatInterval);
+      interactionEvents.forEach((evt) =>
+        window.removeEventListener(evt, markUserInteracting)
+      );
+      window.removeEventListener('mousemove', onMouseMove);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('pagehide', onPageHide);
+    };
+  }, [authUser, triggerSessionReplaced]);
 
   const loginWithGoogle = useCallback(async () => {
     await signInWithGoogleAccount();

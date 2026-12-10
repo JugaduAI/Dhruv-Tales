@@ -12,23 +12,28 @@ import { useLanguage } from '../hooks/useLanguage';
  *    an Admin bans/disables the account.
  */
 export const SessionEnforcementOverlays: React.FC = () => {
-  const { t } = useLanguage();
+  const { lang, t } = useLanguage();
   const navigate = useNavigate();
   const {
     deviceWarning,
     accountBanned,
+    sessionReplaced,
     dismissDeviceWarning,
     dismissAccountBanned,
+    dismissSessionReplaced,
   } = useAppData();
 
   useEffect(() => {
-    if (!deviceWarning || accountBanned) return;
+    if ((!deviceWarning && !sessionReplaced) || accountBanned) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') dismissDeviceWarning();
+      if (e.key === 'Escape') {
+        if (deviceWarning) dismissDeviceWarning();
+        if (sessionReplaced) dismissSessionReplaced();
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [deviceWarning, accountBanned, dismissDeviceWarning]);
+  }, [deviceWarning, sessionReplaced, accountBanned, dismissDeviceWarning, dismissSessionReplaced]);
 
   if (accountBanned) {
     return (
@@ -109,6 +114,7 @@ export const SessionEnforcementOverlays: React.FC = () => {
   }
 
   if (deviceWarning) {
+    const isStrictConcurrentBlock = deviceWarning.warningCount === 0;
     const remaining = Math.max(0, deviceWarning.maxWarnings - deviceWarning.warningCount);
     return (
       <div
@@ -126,16 +132,24 @@ export const SessionEnforcementOverlays: React.FC = () => {
               </div>
               <div className="space-y-1">
                 <p className="text-xs font-semibold text-[#E5A93C] tabular-nums">
-                  {t('session.warningBadge', {
-                    count: String(deviceWarning.warningCount),
-                    max: String(deviceWarning.maxWarnings),
-                  })}
+                  {isStrictConcurrentBlock
+                    ? lang === 'hi'
+                      ? 'एक-डिवाइस सुरक्षा'
+                      : 'Single-Device Policy'
+                    : t('session.warningBadge', {
+                        count: String(deviceWarning.warningCount),
+                        max: String(deviceWarning.maxWarnings),
+                      })}
                 </p>
                 <h2
                   id="device-warning-heading"
                   className="font-display text-xl font-semibold text-[#F5F3EE]"
                 >
-                  {t('session.warningTitle')}
+                  {isStrictConcurrentBlock
+                    ? lang === 'hi'
+                      ? 'यह खाता दूसरे डिवाइस पर सक्रिय है'
+                      : 'Account Already Active on Another Device'
+                    : t('session.warningTitle')}
                 </h2>
               </div>
             </div>
@@ -150,10 +164,12 @@ export const SessionEnforcementOverlays: React.FC = () => {
           </div>
 
           <p className="text-sm font-medium text-[#F3C669] bg-[#0B0B0E] border border-[#E5A93C]/25 rounded-xl px-4 py-3 leading-relaxed">
-            {t('session.warningExactMessage', {
-              count: String(deviceWarning.warningCount),
-              max: String(deviceWarning.maxWarnings),
-            })}
+            {isStrictConcurrentBlock
+              ? deviceWarning.message
+              : t('session.warningExactMessage', {
+                  count: String(deviceWarning.warningCount),
+                  max: String(deviceWarning.maxWarnings),
+                })}
           </p>
 
           <div className="space-y-2 text-xs text-[#D6D2C9] leading-relaxed">
@@ -168,10 +184,18 @@ export const SessionEnforcementOverlays: React.FC = () => {
                 </span>
               </p>
             )}
-            <p>{t('session.warningSignedOutBody')}</p>
-            <p className="text-rose-300">
-              {t('session.warningRemainingBody', { remaining: String(remaining) })}
+            <p>
+              {isStrictConcurrentBlock
+                ? lang === 'hi'
+                  ? 'एक ही खाते को एक साथ कई डिवाइस पर उपयोग नहीं किया जा सकता। कृपया दूसरे डिवाइस से साइन आउट करें या उसके निष्क्रिय होने की प्रतीक्षा करें।'
+                  : 'One account cannot be signed in on multiple active devices at the same time. Sign out on the other device or wait until it becomes inactive.'
+                : t('session.warningSignedOutBody')}
             </p>
+            {!isStrictConcurrentBlock && (
+              <p className="text-rose-300">
+                {t('session.warningRemainingBody', { remaining: String(remaining) })}
+              </p>
+            )}
           </div>
 
           <div className="flex items-center justify-end pt-1">
@@ -179,6 +203,62 @@ export const SessionEnforcementOverlays: React.FC = () => {
               type="button"
               data-testid="device-warning-dismiss-btn"
               onClick={dismissDeviceWarning}
+              className="min-h-[44px] px-5 rounded-xl bg-[#E5A93C] text-[#0B0B0E] text-xs font-semibold hover:bg-[#F3C669] transition-colors"
+            >
+              {t('session.understandBtn')}
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (sessionReplaced) {
+    return (
+      <div
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby="session-replaced-heading"
+        data-testid="session-replaced-modal"
+        className="fixed inset-0 z-[85] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+      >
+        <div className="w-full max-w-md rounded-2xl bg-[#141418] border border-[#E5A93C]/45 p-6 space-y-5 shadow-2xl">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <div className="w-11 h-11 rounded-xl bg-[#E5A93C]/15 border border-[#E5A93C]/40 text-[#F3C669] flex items-center justify-center shrink-0">
+                <MonitorSmartphone className="w-5 h-5" aria-hidden="true" />
+              </div>
+              <div className="space-y-1">
+                <p className="text-xs font-semibold text-[#E5A93C]">
+                  {lang === 'hi' ? 'सत्र समाप्त हुआ' : 'Session Ended'}
+                </p>
+                <h2
+                  id="session-replaced-heading"
+                  className="font-display text-xl font-semibold text-[#F5F3EE]"
+                >
+                  {lang === 'hi' ? 'दूसरे डिवाइस से लॉगिन हुआ' : 'Signed Out on This Device'}
+                </h2>
+              </div>
+            </div>
+            <button
+              type="button"
+              aria-label={t('common.close')}
+              onClick={dismissSessionReplaced}
+              className="min-w-[44px] min-h-[44px] -mr-2 -mt-2 rounded-lg text-[#A39E93] hover:text-[#F5F3EE] flex items-center justify-center shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <p className="text-sm text-[#D6D2C9] bg-[#0B0B0E] border border-white/10 rounded-xl px-4 py-3 leading-relaxed">
+            {sessionReplaced.message}
+          </p>
+
+          <div className="flex items-center justify-end pt-1">
+            <button
+              type="button"
+              data-testid="session-replaced-dismiss-btn"
+              onClick={dismissSessionReplaced}
               className="min-h-[44px] px-5 rounded-xl bg-[#E5A93C] text-[#0B0B0E] text-xs font-semibold hover:bg-[#F3C669] transition-colors"
             >
               {t('session.understandBtn')}

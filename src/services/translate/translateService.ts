@@ -143,7 +143,7 @@ interface PendingFieldJob {
  * whenever the user edits either the English or Hindi field. Programmatic updates applied by
  * `applyTargetValue` never trigger a reverse translation loop.
  */
-export function useBilingualAutoTranslate(debounceMs = 550) {
+export function useBilingualAutoTranslate(debounceMs = 300) {
   const jobsRef = useRef<Map<string, PendingFieldJob>>(new Map());
   const [translatingTarget, setTranslatingTarget] = useState<Record<string, BilingualLang | null>>(
     {}
@@ -223,10 +223,11 @@ export function useBilingualAutoTranslate(debounceMs = 550) {
       const trimmed = sourceText.trim();
       if (!trimmed) {
         setTranslatingTarget((prev) => (prev[fieldKey] ? { ...prev, [fieldKey]: null } : prev));
+        applyTarget('');
         return;
       }
 
-      const delay = translationCache.has(getCacheKey(from, to, trimmed)) ? 180 : debounceMs;
+      const delay = translationCache.has(getCacheKey(from, to, trimmed)) ? 100 : debounceMs;
 
       job.timerId = window.setTimeout(() => {
         if (!job || job.seq !== seq) return;

@@ -68,7 +68,7 @@ export const StoryCarousel: React.FC<StoryCarouselProps> = memo(
 
       <div
         ref={scrollRef}
-        className="carousel-scroll flex gap-4 sm:gap-5 overflow-x-auto pb-2 -mx-4 px-4 sm:mx-0 sm:px-0"
+        className="carousel-scroll flex gap-4 sm:gap-5 overflow-x-auto pt-2.5 pb-5 -mt-2.5 -mb-3 -mx-4 px-4 sm:-mx-2 sm:px-2"
       >
         {stories.map((story) => (
           <StoryCard

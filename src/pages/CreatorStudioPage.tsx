@@ -160,7 +160,7 @@ export const CreatorStudioPage: React.FC = () => {
     translatingTarget,
     scheduleTranslation,
     cancelAll: cancelAllTranslations,
-  } = useBilingualAutoTranslate(500);
+  } = useBilingualAutoTranslate(300);
 
   // Story modal state
   const [storyModalOpen, setStoryModalOpen] = useState(false);
@@ -2288,24 +2288,46 @@ export const CreatorStudioPage: React.FC = () => {
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <input
-                      type="text"
-                      placeholder={t('studio.choicePromptEn')}
-                      value={episodeForm.choicePromptEn}
-                      onChange={(e) =>
-                        setEpisodeForm({ ...episodeForm, choicePromptEn: e.target.value })
-                      }
-                      className="w-full h-10 px-3 rounded-lg bg-[#141418] border border-white/10 text-xs text-[#F5F3EE]"
-                    />
-                    <input
-                      type="text"
-                      placeholder={t('studio.choicePromptHi')}
-                      value={episodeForm.choicePromptHi}
-                      onChange={(e) =>
-                        setEpisodeForm({ ...episodeForm, choicePromptHi: e.target.value })
-                      }
-                      className="w-full h-10 px-3 rounded-lg bg-[#141418] border border-white/10 text-xs text-[#F5F3EE]"
-                    />
+                    <div className="space-y-1">
+                      <input
+                        type="text"
+                        placeholder={t('studio.choicePromptEn')}
+                        value={episodeForm.choicePromptEn}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setEpisodeForm((prev) => (prev ? { ...prev, choicePromptEn: val } : prev));
+                          scheduleTranslation('choicePrompt', val, 'en', (translated) => {
+                            setEpisodeForm((prev) =>
+                              prev ? { ...prev, choicePromptHi: translated } : prev
+                            );
+                          });
+                        }}
+                        className="w-full h-10 px-3 rounded-lg bg-[#141418] border border-white/10 text-xs text-[#F5F3EE]"
+                      />
+                      {translatingTarget.choicePrompt === 'en' && (
+                        <span className="text-[10px] text-[#E5A93C]">Translating…</span>
+                      )}
+                    </div>
+                    <div className="space-y-1">
+                      <input
+                        type="text"
+                        placeholder={t('studio.choicePromptHi')}
+                        value={episodeForm.choicePromptHi}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setEpisodeForm((prev) => (prev ? { ...prev, choicePromptHi: val } : prev));
+                          scheduleTranslation('choicePrompt', val, 'hi', (translated) => {
+                            setEpisodeForm((prev) =>
+                              prev ? { ...prev, choicePromptEn: translated } : prev
+                            );
+                          });
+                        }}
+                        className="w-full h-10 px-3 rounded-lg bg-[#141418] border border-white/10 text-xs text-[#F5F3EE]"
+                      />
+                      {translatingTarget.choicePrompt === 'hi' && (
+                        <span className="text-[10px] text-[#E5A93C]">अनुवाद हो रहा है…</span>
+                      )}
+                    </div>
                   </div>
 
                   <div className="space-y-2.5">
@@ -2347,9 +2369,30 @@ export const CreatorStudioPage: React.FC = () => {
                           placeholder={`${t('studio.optionLabelEn')} #${idx + 1}`}
                           value={opt.labelEn}
                           onChange={(e) => {
-                            const next = [...episodeForm.choiceOptions];
-                            next[idx] = { ...opt, labelEn: e.target.value };
-                            setEpisodeForm({ ...episodeForm, choiceOptions: next });
+                            const val = e.target.value;
+                            const optId = opt.id;
+                            setEpisodeForm((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    choiceOptions: prev.choiceOptions.map((item) =>
+                                      item.id === optId ? { ...item, labelEn: val } : item
+                                    ),
+                                  }
+                                : prev
+                            );
+                            scheduleTranslation(`choiceOpt-${optId}`, val, 'en', (translated) => {
+                              setEpisodeForm((prev) =>
+                                prev
+                                  ? {
+                                      ...prev,
+                                      choiceOptions: prev.choiceOptions.map((item) =>
+                                        item.id === optId ? { ...item, labelHi: translated } : item
+                                      ),
+                                    }
+                                  : prev
+                              );
+                            });
                           }}
                           className="h-9 px-2.5 rounded-lg bg-[#0B0B0E] border border-white/10 text-xs text-[#F5F3EE]"
                         />
@@ -2358,9 +2401,30 @@ export const CreatorStudioPage: React.FC = () => {
                           placeholder={`${t('studio.optionLabelHi')} #${idx + 1}`}
                           value={opt.labelHi}
                           onChange={(e) => {
-                            const next = [...episodeForm.choiceOptions];
-                            next[idx] = { ...opt, labelHi: e.target.value };
-                            setEpisodeForm({ ...episodeForm, choiceOptions: next });
+                            const val = e.target.value;
+                            const optId = opt.id;
+                            setEpisodeForm((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    choiceOptions: prev.choiceOptions.map((item) =>
+                                      item.id === optId ? { ...item, labelHi: val } : item
+                                    ),
+                                  }
+                                : prev
+                            );
+                            scheduleTranslation(`choiceOpt-${optId}`, val, 'hi', (translated) => {
+                              setEpisodeForm((prev) =>
+                                prev
+                                  ? {
+                                      ...prev,
+                                      choiceOptions: prev.choiceOptions.map((item) =>
+                                        item.id === optId ? { ...item, labelEn: translated } : item
+                                      ),
+                                    }
+                                  : prev
+                              );
+                            });
                           }}
                           className="h-9 px-2.5 rounded-lg bg-[#0B0B0E] border border-white/10 text-xs text-[#F5F3EE]"
                         />

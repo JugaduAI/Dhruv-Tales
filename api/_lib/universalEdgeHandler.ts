@@ -42,6 +42,9 @@ import {
   sanitizeSiteSettings,
 } from './siteSettingsPure.js';
 import {
+  checkSingleDeviceConflict,
+} from './sessionPresenceCore.js';
+import {
   DEFAULT_COIN_PACKAGES,
   type CoinCheckoutReceipt,
 } from './defaultCoinPackages.js';
@@ -1409,10 +1412,70 @@ async function handleSessionRegisterEdge(
     );
   }
 
-  const deviceInfo = sanitizeDeviceInfo(body.deviceInfo);
-  const nowIso = new Date().toISOString();
+  const rawDeviceId =
+    (typeof body.deviceId === 'string' && body.deviceId.trim()) || sessionId;
+  const deviceId = rawDeviceId.replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 128) || sessionId;
+  const baseDeviceInfo = sanitizeDeviceInfo(body.deviceInfo);
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
 
   try {
+    // Enforce strict single-device login: block if a DIFFERENT device is currently active
+    const existingRes = await fetch(
+      `${authCheck.supabaseUrl}/rest/v1/sessions?user_id=eq.${encodeURIComponent(authCheck.uid)}&select=session_id,device_info,updated_at&limit=1`,
+      { headers: supabaseServiceHeaders(authCheck.serviceRoleKey) }
+    );
+    const existingRows = existingRes.ok
+      ? ((await existingRes.json()) as Array<Record<string, unknown>>)
+      : [];
+    const existingSession = existingRows[0] ?? null;
+
+    const conflict = checkSingleDeviceConflict({
+      existingSession,
+      incomingDeviceId: deviceId,
+      incomingSessionId: sessionId,
+      nowMs,
+    });
+
+    if (conflict.blocked) {
+      await fetch(`${authCheck.supabaseUrl}/rest/v1/session_logs`, {
+        method: 'POST',
+        headers: supabaseServiceHeaders(authCheck.serviceRoleKey, {
+          'Content-Type': 'application/json',
+          Prefer: 'return=minimal',
+        }),
+        body: JSON.stringify({
+          user_id: authCheck.uid,
+          device_id: deviceId,
+          device_info: { ...baseDeviceInfo, deviceId },
+          event_type: 'violation_warning',
+          warning_count_after: authCheck.profile?.warningCount ?? 0,
+          banned_after: false,
+          note: `Blocked concurrent login from ${baseDeviceInfo.label} while active on ${conflict.activeDeviceLabel ?? 'another device'}.`,
+        }),
+      }).catch(() => undefined);
+
+      return jsonResponse(
+        {
+          ok: false,
+          status: 'blocked',
+          code: 'DEVICE_ALREADY_ACTIVE',
+          activeDeviceLabel: conflict.activeDeviceLabel ?? 'another device',
+          lastSeen: conflict.lastSeenMs ?? null,
+          error: `This account is already active on ${conflict.activeDeviceLabel ?? 'another device'}. Sign out on that device or wait until it becomes inactive before signing in here.`,
+        },
+        409,
+        cors
+      );
+    }
+
+    const deviceInfo = {
+      ...baseDeviceInfo,
+      deviceId,
+      presence: 'active' as const,
+      lastInteractionAt: nowMs,
+    };
+
     await fetch(`${authCheck.supabaseUrl}/rest/v1/sessions?on_conflict=user_id`, {
       method: 'POST',
       headers: supabaseServiceHeaders(authCheck.serviceRoleKey, {
@@ -1427,6 +1490,36 @@ async function handleSessionRegisterEdge(
       }),
     });
 
+    await Promise.all([
+      fetch(
+        `${authCheck.supabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(authCheck.uid)}`,
+        {
+          method: 'PATCH',
+          headers: supabaseServiceHeaders(authCheck.serviceRoleKey, {
+            'Content-Type': 'application/json',
+            Prefer: 'return=minimal',
+          }),
+          body: JSON.stringify({ last_seen: nowIso, updated_at: nowIso }),
+        }
+      ).catch(() => undefined),
+      fetch(`${authCheck.supabaseUrl}/rest/v1/session_logs`, {
+        method: 'POST',
+        headers: supabaseServiceHeaders(authCheck.serviceRoleKey, {
+          'Content-Type': 'application/json',
+          Prefer: 'return=minimal',
+        }),
+        body: JSON.stringify({
+          user_id: authCheck.uid,
+          device_id: deviceId,
+          device_info: deviceInfo,
+          event_type: 'login_registered',
+          warning_count_after: authCheck.profile?.warningCount ?? 0,
+          banned_after: false,
+          note: `Active session registered on ${deviceInfo.label}.`,
+        }),
+      }).catch(() => undefined),
+    ]);
+
     return jsonResponse(
       {
         ok: true,
@@ -1434,6 +1527,15 @@ async function handleSessionRegisterEdge(
         sessionId,
         replacedPrevious: false,
         profile: authCheck.profile,
+        activeDevice: {
+          deviceId,
+          sessionId,
+          deviceInfo,
+          presence: 'active',
+          lastInteractionAt: nowMs,
+          registeredAt: nowMs,
+          lastSeen: nowMs,
+        },
       },
       200,
       cors
@@ -1441,6 +1543,128 @@ async function handleSessionRegisterEdge(
   } catch {
     return jsonResponse(
       { code: 'internal_error', error: 'Unable to register device session right now.' },
+      500,
+      cors
+    );
+  }
+}
+
+async function handleSessionHeartbeatEdge(
+  request: Request,
+  env: UniversalEdgeEnv,
+  cors: Record<string, string>
+): Promise<Response> {
+  if (request.method !== 'POST') {
+    return jsonResponse(
+      { code: 'method_not_allowed', error: 'Use POST /api/session/heartbeat.' },
+      405,
+      cors
+    );
+  }
+
+  const authCheck = await verifySupabaseJwtEdge(request.headers.get('authorization'), env, {
+    requireServiceRole: true,
+  });
+  if (!authCheck.ok) {
+    return jsonResponse({ code: authCheck.code, error: authCheck.message }, authCheck.status, cors);
+  }
+
+  let body: Record<string, unknown> = {};
+  try {
+    body = (await request.json()) as Record<string, unknown>;
+  } catch {
+    body = {};
+  }
+
+  const sessionId =
+    typeof body.sessionId === 'string' ? body.sessionId.trim().slice(0, 128) : '';
+  const deviceId =
+    typeof body.deviceId === 'string' ? body.deviceId.trim().slice(0, 128) : '';
+  const presence: 'active' | 'inactive' =
+    body.presence === 'inactive' ? 'inactive' : 'active';
+
+  if (!sessionId) {
+    return jsonResponse({ code: 'missing_session_id', error: 'Missing sessionId.' }, 400, cors);
+  }
+
+  try {
+    const existingRes = await fetch(
+      `${authCheck.supabaseUrl}/rest/v1/sessions?user_id=eq.${encodeURIComponent(authCheck.uid)}&select=session_id,device_info,updated_at&limit=1`,
+      { headers: supabaseServiceHeaders(authCheck.serviceRoleKey) }
+    );
+    const rows = existingRes.ok
+      ? ((await existingRes.json()) as Array<Record<string, unknown>>)
+      : [];
+    const existing = rows[0] ?? null;
+    const currentSid =
+      typeof existing?.session_id === 'string' ? existing.session_id.trim() : '';
+
+    if (!currentSid || currentSid.startsWith('revoked_') || currentSid !== sessionId) {
+      return jsonResponse(
+        {
+          ok: false,
+          code: 'SESSION_REPLACED',
+          error:
+            'Your session ended because this account was signed in on another device or signed out.',
+        },
+        401,
+        cors
+      );
+    }
+
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const prevInfo = sanitizeDeviceInfo(existing?.device_info);
+    const incomingInfo = body.deviceInfo ? sanitizeDeviceInfo(body.deviceInfo) : null;
+
+    const nextDeviceInfo = {
+      ...prevInfo,
+      ...(incomingInfo
+        ? {
+            label: incomingInfo.label,
+            platform: incomingInfo.platform,
+            userAgent: incomingInfo.userAgent,
+          }
+        : {}),
+      deviceId: deviceId || prevInfo.deviceId || sessionId,
+      presence,
+      lastInteractionAt:
+        presence === 'active' ? nowMs : prevInfo.lastInteractionAt ?? nowMs,
+    };
+
+    await fetch(
+      `${authCheck.supabaseUrl}/rest/v1/sessions?user_id=eq.${encodeURIComponent(authCheck.uid)}&session_id=eq.${encodeURIComponent(sessionId)}`,
+      {
+        method: 'PATCH',
+        headers: supabaseServiceHeaders(authCheck.serviceRoleKey, {
+          'Content-Type': 'application/json',
+          Prefer: 'return=minimal',
+        }),
+        body: JSON.stringify({
+          device_info: nextDeviceInfo,
+          updated_at: nowIso,
+        }),
+      }
+    );
+
+    if (presence === 'active') {
+      await fetch(
+        `${authCheck.supabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(authCheck.uid)}`,
+        {
+          method: 'PATCH',
+          headers: supabaseServiceHeaders(authCheck.serviceRoleKey, {
+            'Content-Type': 'application/json',
+            Prefer: 'return=minimal',
+          }),
+          body: JSON.stringify({ last_seen: nowIso }),
+        }
+      ).catch(() => undefined);
+    }
+
+    return jsonResponse({ ok: true, sessionId, presence, updatedAt: nowMs }, 200, cors);
+  } catch {
+    return jsonResponse(
+      { code: 'internal_error', error: 'Unable to update session presence right now.' },
       500,
       cors
     );
@@ -2729,6 +2953,9 @@ export async function handleUniversalEdgeApiRequest(
   }
   if (path === '/api/session/register') {
     return handleSessionRegisterEdge(request, env, cors);
+  }
+  if (path === '/api/session/heartbeat') {
+    return handleSessionHeartbeatEdge(request, env, cors);
   }
   if (path === '/api/session/logout') {
     return handleSessionLogoutEdge(request, env, cors);

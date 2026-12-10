@@ -89,10 +89,23 @@ export function sanitizeDeviceInfo(raw: unknown): DeviceInfo {
     typeof r.userAgent === 'string' && r.userAgent.trim()
       ? r.userAgent.trim().slice(0, 240)
       : undefined;
+  const deviceId =
+    typeof r.deviceId === 'string' && r.deviceId.trim()
+      ? r.deviceId.trim().slice(0, 128)
+      : undefined;
+  const presence =
+    r.presence === 'inactive' ? 'inactive' : r.presence === 'active' ? 'active' : undefined;
+  const lastInteractionAt =
+    typeof r.lastInteractionAt === 'number' && Number.isFinite(r.lastInteractionAt) && r.lastInteractionAt > 0
+      ? r.lastInteractionAt
+      : undefined;
   return {
     label,
     ...(platform ? { platform } : {}),
     ...(userAgent ? { userAgent } : {}),
+    ...(deviceId ? { deviceId } : {}),
+    ...(presence ? { presence } : {}),
+    ...(lastInteractionAt ? { lastInteractionAt } : {}),
   };
 }
 
@@ -100,10 +113,13 @@ export function mapSessionRowToActiveDevice(row: DbRow | null | undefined): Acti
   if (!row || typeof row.session_id !== 'string' || !row.session_id.trim()) return null;
   if (row.session_id.startsWith('revoked_')) return null;
   const updatedMs = toMillis(row.updated_at, Date.now());
+  const deviceInfo = sanitizeDeviceInfo(row.device_info);
   return {
-    deviceId: row.session_id,
+    deviceId: deviceInfo.deviceId || row.session_id,
     sessionId: row.session_id,
-    deviceInfo: sanitizeDeviceInfo(row.device_info),
+    deviceInfo,
+    presence: deviceInfo.presence ?? 'active',
+    lastInteractionAt: deviceInfo.lastInteractionAt ?? updatedMs,
     registeredAt: updatedMs,
     lastSeen: updatedMs,
   };

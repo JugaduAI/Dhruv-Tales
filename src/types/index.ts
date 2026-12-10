@@ -27,12 +27,17 @@ export interface DeviceInfo {
   label: string;
   platform?: string;
   userAgent?: string;
+  deviceId?: string;
+  presence?: 'active' | 'inactive';
+  lastInteractionAt?: number;
 }
 
 export interface ActiveDeviceSession {
   deviceId: string;
   sessionId?: string;
   deviceInfo: DeviceInfo;
+  presence?: 'active' | 'inactive';
+  lastInteractionAt?: number;
   registeredAt: number;
   lastSeen: number;
 }

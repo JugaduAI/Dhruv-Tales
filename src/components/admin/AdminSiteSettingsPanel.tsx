@@ -28,6 +28,7 @@ import type {
 } from '../../types';
 import { adminSaveSiteSettings } from '../../services/supabase/adminCmsService';
 import { adminUpdateStoryModeration } from '../../services/supabase/adminService';
+import { useBilingualAutoTranslate } from '../../services/translate/translateService';
 
 interface AdminSiteSettingsPanelProps {
   firebaseUser: User | null;
@@ -54,6 +55,7 @@ export const AdminSiteSettingsPanel: React.FC<AdminSiteSettingsPanelProps> = ({
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [legalSlug, setLegalSlug] = useState<LegalPageSlug>('terms');
+  const { translatingTarget, scheduleTranslation } = useBilingualAutoTranslate();
 
   useEffect(() => {
     setDraft(siteSettings);
@@ -236,48 +238,84 @@ export const AdminSiteSettingsPanel: React.FC<AdminSiteSettingsPanelProps> = ({
             <h3 className="text-base font-semibold text-[#F5F3EE]">Site Identity &amp; Text</h3>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <label className="space-y-1 text-xs">
-                <span className="text-[#A39E93]">App Name (English)</span>
+                <span className="flex items-center justify-between text-[#A39E93]">
+                  <span>App Name (English)</span>
+                  {translatingTarget.appName === 'en' && (
+                    <span className="text-[10px] text-[#E5A93C]">Translating…</span>
+                  )}
+                </span>
                 <input
                   type="text"
                   value={draft.branding.appNameEn}
-                  onChange={(e) =>
-                    setDraft((p) => ({ ...p, branding: { ...p.branding, appNameEn: e.target.value } }))
-                  }
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setDraft((p) => ({ ...p, branding: { ...p.branding, appNameEn: val } }));
+                    scheduleTranslation('appName', val, 'en', (translated) => {
+                      setDraft((p) => ({ ...p, branding: { ...p.branding, appNameHi: translated } }));
+                    });
+                  }}
                   className="w-full min-h-[40px] px-3 rounded-lg bg-[#0B0B0E] border border-white/12 text-[#F5F3EE]"
                 />
               </label>
               <label className="space-y-1 text-xs">
-                <span className="text-[#A39E93]">App Name (Hindi)</span>
+                <span className="flex items-center justify-between text-[#A39E93]">
+                  <span>App Name (Hindi)</span>
+                  {translatingTarget.appName === 'hi' && (
+                    <span className="text-[10px] text-[#E5A93C]">अनुवाद हो रहा है…</span>
+                  )}
+                </span>
                 <input
                   type="text"
                   value={draft.branding.appNameHi}
-                  onChange={(e) =>
-                    setDraft((p) => ({ ...p, branding: { ...p.branding, appNameHi: e.target.value } }))
-                  }
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setDraft((p) => ({ ...p, branding: { ...p.branding, appNameHi: val } }));
+                    scheduleTranslation('appName', val, 'hi', (translated) => {
+                      setDraft((p) => ({ ...p, branding: { ...p.branding, appNameEn: translated } }));
+                    });
+                  }}
                   className="w-full min-h-[40px] px-3 rounded-lg bg-[#0B0B0E] border border-white/12 text-[#F5F3EE]"
                 />
               </label>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <label className="space-y-1 text-xs">
-                <span className="text-[#A39E93]">Tagline (English)</span>
+                <span className="flex items-center justify-between text-[#A39E93]">
+                  <span>Tagline (English)</span>
+                  {translatingTarget.tagline === 'en' && (
+                    <span className="text-[10px] text-[#E5A93C]">Translating…</span>
+                  )}
+                </span>
                 <input
                   type="text"
                   value={draft.branding.taglineEn}
-                  onChange={(e) =>
-                    setDraft((p) => ({ ...p, branding: { ...p.branding, taglineEn: e.target.value } }))
-                  }
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setDraft((p) => ({ ...p, branding: { ...p.branding, taglineEn: val } }));
+                    scheduleTranslation('tagline', val, 'en', (translated) => {
+                      setDraft((p) => ({ ...p, branding: { ...p.branding, taglineHi: translated } }));
+                    });
+                  }}
                   className="w-full min-h-[40px] px-3 rounded-lg bg-[#0B0B0E] border border-white/12 text-[#F5F3EE]"
                 />
               </label>
               <label className="space-y-1 text-xs">
-                <span className="text-[#A39E93]">Tagline (Hindi)</span>
+                <span className="flex items-center justify-between text-[#A39E93]">
+                  <span>Tagline (Hindi)</span>
+                  {translatingTarget.tagline === 'hi' && (
+                    <span className="text-[10px] text-[#E5A93C]">अनुवाद हो रहा है…</span>
+                  )}
+                </span>
                 <input
                   type="text"
                   value={draft.branding.taglineHi}
-                  onChange={(e) =>
-                    setDraft((p) => ({ ...p, branding: { ...p.branding, taglineHi: e.target.value } }))
-                  }
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setDraft((p) => ({ ...p, branding: { ...p.branding, taglineHi: val } }));
+                    scheduleTranslation('tagline', val, 'hi', (translated) => {
+                      setDraft((p) => ({ ...p, branding: { ...p.branding, taglineEn: translated } }));
+                    });
+                  }}
                   className="w-full min-h-[40px] px-3 rounded-lg bg-[#0B0B0E] border border-white/12 text-[#F5F3EE]"
                 />
               </label>
@@ -343,47 +381,83 @@ export const AdminSiteSettingsPanel: React.FC<AdminSiteSettingsPanelProps> = ({
             </div>
 
             <label className="block space-y-1 text-xs">
-              <span className="text-[#A39E93]">Footer About (English)</span>
+              <span className="flex items-center justify-between text-[#A39E93]">
+                <span>Footer About (English)</span>
+                {translatingTarget.footerAbout === 'en' && (
+                  <span className="text-[10px] text-[#E5A93C]">Translating…</span>
+                )}
+              </span>
               <AutoResizeTextarea
                 minRows={2}
                 value={draft.footer.aboutEn}
-                onChange={(e) =>
-                  setDraft((p) => ({ ...p, footer: { ...p.footer, aboutEn: e.target.value } }))
-                }
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setDraft((p) => ({ ...p, footer: { ...p.footer, aboutEn: val } }));
+                  scheduleTranslation('footerAbout', val, 'en', (translated) => {
+                    setDraft((p) => ({ ...p, footer: { ...p.footer, aboutHi: translated } }));
+                  });
+                }}
                 className="w-full p-2.5 rounded-lg bg-[#0B0B0E] border border-white/12 text-[#F5F3EE]"
               />
             </label>
             <label className="block space-y-1 text-xs">
-              <span className="text-[#A39E93]">Footer About (Hindi)</span>
+              <span className="flex items-center justify-between text-[#A39E93]">
+                <span>Footer About (Hindi)</span>
+                {translatingTarget.footerAbout === 'hi' && (
+                  <span className="text-[10px] text-[#E5A93C]">अनुवाद हो रहा है…</span>
+                )}
+              </span>
               <AutoResizeTextarea
                 minRows={2}
                 value={draft.footer.aboutHi}
-                onChange={(e) =>
-                  setDraft((p) => ({ ...p, footer: { ...p.footer, aboutHi: e.target.value } }))
-                }
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setDraft((p) => ({ ...p, footer: { ...p.footer, aboutHi: val } }));
+                  scheduleTranslation('footerAbout', val, 'hi', (translated) => {
+                    setDraft((p) => ({ ...p, footer: { ...p.footer, aboutEn: translated } }));
+                  });
+                }}
                 className="w-full p-2.5 rounded-lg bg-[#0B0B0E] border border-white/12 text-[#F5F3EE]"
               />
             </label>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <label className="space-y-1 text-xs">
-                <span className="text-[#A39E93]">Copyright (EN)</span>
+                <span className="flex items-center justify-between text-[#A39E93]">
+                  <span>Copyright (EN)</span>
+                  {translatingTarget.copyright === 'en' && (
+                    <span className="text-[10px] text-[#E5A93C]">Translating…</span>
+                  )}
+                </span>
                 <input
                   type="text"
                   value={draft.footer.copyrightEn}
-                  onChange={(e) =>
-                    setDraft((p) => ({ ...p, footer: { ...p.footer, copyrightEn: e.target.value } }))
-                  }
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setDraft((p) => ({ ...p, footer: { ...p.footer, copyrightEn: val } }));
+                    scheduleTranslation('copyright', val, 'en', (translated) => {
+                      setDraft((p) => ({ ...p, footer: { ...p.footer, copyrightHi: translated } }));
+                    });
+                  }}
                   className="w-full min-h-[40px] px-3 rounded-lg bg-[#0B0B0E] border border-white/12 text-[#F5F3EE]"
                 />
               </label>
               <label className="space-y-1 text-xs">
-                <span className="text-[#A39E93]">Copyright (HI)</span>
+                <span className="flex items-center justify-between text-[#A39E93]">
+                  <span>Copyright (HI)</span>
+                  {translatingTarget.copyright === 'hi' && (
+                    <span className="text-[10px] text-[#E5A93C]">अनुवाद हो रहा है…</span>
+                  )}
+                </span>
                 <input
                   type="text"
                   value={draft.footer.copyrightHi}
-                  onChange={(e) =>
-                    setDraft((p) => ({ ...p, footer: { ...p.footer, copyrightHi: e.target.value } }))
-                  }
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setDraft((p) => ({ ...p, footer: { ...p.footer, copyrightHi: val } }));
+                    scheduleTranslation('copyright', val, 'hi', (translated) => {
+                      setDraft((p) => ({ ...p, footer: { ...p.footer, copyrightEn: translated } }));
+                    });
+                  }}
                   className="w-full min-h-[40px] px-3 rounded-lg bg-[#0B0B0E] border border-white/12 text-[#F5F3EE]"
                 />
               </label>
@@ -467,52 +541,96 @@ export const AdminSiteSettingsPanel: React.FC<AdminSiteSettingsPanelProps> = ({
                   type="text"
                   placeholder="Title (EN)"
                   value={b.titleEn}
-                  onChange={(e) =>
-                    setDraft((p) => {
-                      const copy = [...p.heroBanners];
-                      copy[idx] = { ...copy[idx], titleEn: e.target.value };
-                      return { ...p, heroBanners: copy };
-                    })
-                  }
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    const bannerId = b.id;
+                    setDraft((p) => ({
+                      ...p,
+                      heroBanners: p.heroBanners.map((item) =>
+                        item.id === bannerId ? { ...item, titleEn: val } : item
+                      ),
+                    }));
+                    scheduleTranslation(`bannerTitle-${bannerId}`, val, 'en', (translated) => {
+                      setDraft((p) => ({
+                        ...p,
+                        heroBanners: p.heroBanners.map((item) =>
+                          item.id === bannerId ? { ...item, titleHi: translated } : item
+                        ),
+                      }));
+                    });
+                  }}
                   className="min-h-[38px] px-3 rounded-lg bg-[#0B0B0E] border border-white/12 text-[#F5F3EE]"
                 />
                 <input
                   type="text"
                   placeholder="Title (HI)"
                   value={b.titleHi}
-                  onChange={(e) =>
-                    setDraft((p) => {
-                      const copy = [...p.heroBanners];
-                      copy[idx] = { ...copy[idx], titleHi: e.target.value };
-                      return { ...p, heroBanners: copy };
-                    })
-                  }
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    const bannerId = b.id;
+                    setDraft((p) => ({
+                      ...p,
+                      heroBanners: p.heroBanners.map((item) =>
+                        item.id === bannerId ? { ...item, titleHi: val } : item
+                      ),
+                    }));
+                    scheduleTranslation(`bannerTitle-${bannerId}`, val, 'hi', (translated) => {
+                      setDraft((p) => ({
+                        ...p,
+                        heroBanners: p.heroBanners.map((item) =>
+                          item.id === bannerId ? { ...item, titleEn: translated } : item
+                        ),
+                      }));
+                    });
+                  }}
                   className="min-h-[38px] px-3 rounded-lg bg-[#0B0B0E] border border-white/12 text-[#F5F3EE]"
                 />
                 <input
                   type="text"
                   placeholder="Subtitle (EN)"
                   value={b.subtitleEn}
-                  onChange={(e) =>
-                    setDraft((p) => {
-                      const copy = [...p.heroBanners];
-                      copy[idx] = { ...copy[idx], subtitleEn: e.target.value };
-                      return { ...p, heroBanners: copy };
-                    })
-                  }
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    const bannerId = b.id;
+                    setDraft((p) => ({
+                      ...p,
+                      heroBanners: p.heroBanners.map((item) =>
+                        item.id === bannerId ? { ...item, subtitleEn: val } : item
+                      ),
+                    }));
+                    scheduleTranslation(`bannerSub-${bannerId}`, val, 'en', (translated) => {
+                      setDraft((p) => ({
+                        ...p,
+                        heroBanners: p.heroBanners.map((item) =>
+                          item.id === bannerId ? { ...item, subtitleHi: translated } : item
+                        ),
+                      }));
+                    });
+                  }}
                   className="min-h-[38px] px-3 rounded-lg bg-[#0B0B0E] border border-white/12 text-[#F5F3EE]"
                 />
                 <input
                   type="text"
                   placeholder="Subtitle (HI)"
                   value={b.subtitleHi}
-                  onChange={(e) =>
-                    setDraft((p) => {
-                      const copy = [...p.heroBanners];
-                      copy[idx] = { ...copy[idx], subtitleHi: e.target.value };
-                      return { ...p, heroBanners: copy };
-                    })
-                  }
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    const bannerId = b.id;
+                    setDraft((p) => ({
+                      ...p,
+                      heroBanners: p.heroBanners.map((item) =>
+                        item.id === bannerId ? { ...item, subtitleHi: val } : item
+                      ),
+                    }));
+                    scheduleTranslation(`bannerSub-${bannerId}`, val, 'hi', (translated) => {
+                      setDraft((p) => ({
+                        ...p,
+                        heroBanners: p.heroBanners.map((item) =>
+                          item.id === bannerId ? { ...item, subtitleEn: translated } : item
+                        ),
+                      }));
+                    });
+                  }}
                   className="min-h-[38px] px-3 rounded-lg bg-[#0B0B0E] border border-white/12 text-[#F5F3EE]"
                 />
                 <select
@@ -624,26 +742,48 @@ export const AdminSiteSettingsPanel: React.FC<AdminSiteSettingsPanelProps> = ({
                     type="text"
                     value={sec.titleEn}
                     placeholder="Title (EN)"
-                    onChange={(e) =>
-                      setDraft((p) => {
-                        const copy = [...p.homepageSections];
-                        copy[idx] = { ...copy[idx], titleEn: e.target.value };
-                        return { ...p, homepageSections: copy };
-                      })
-                    }
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      const secId = sec.id;
+                      setDraft((p) => ({
+                        ...p,
+                        homepageSections: p.homepageSections.map((item) =>
+                          item.id === secId ? { ...item, titleEn: val } : item
+                        ),
+                      }));
+                      scheduleTranslation(`secTitle-${secId}`, val, 'en', (translated) => {
+                        setDraft((p) => ({
+                          ...p,
+                          homepageSections: p.homepageSections.map((item) =>
+                            item.id === secId ? { ...item, titleHi: translated } : item
+                          ),
+                        }));
+                      });
+                    }}
                     className="min-h-[38px] px-3 rounded-lg bg-[#0B0B0E] border border-white/12 text-[#F5F3EE]"
                   />
                   <input
                     type="text"
                     value={sec.titleHi}
                     placeholder="Title (HI)"
-                    onChange={(e) =>
-                      setDraft((p) => {
-                        const copy = [...p.homepageSections];
-                        copy[idx] = { ...copy[idx], titleHi: e.target.value };
-                        return { ...p, homepageSections: copy };
-                      })
-                    }
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      const secId = sec.id;
+                      setDraft((p) => ({
+                        ...p,
+                        homepageSections: p.homepageSections.map((item) =>
+                          item.id === secId ? { ...item, titleHi: val } : item
+                        ),
+                      }));
+                      scheduleTranslation(`secTitle-${secId}`, val, 'hi', (translated) => {
+                        setDraft((p) => ({
+                          ...p,
+                          homepageSections: p.homepageSections.map((item) =>
+                            item.id === secId ? { ...item, titleEn: translated } : item
+                          ),
+                        }));
+                      });
+                    }}
                     className="min-h-[38px] px-3 rounded-lg bg-[#0B0B0E] border border-white/12 text-[#F5F3EE]"
                   />
                   <select
@@ -836,81 +976,153 @@ export const AdminSiteSettingsPanel: React.FC<AdminSiteSettingsPanelProps> = ({
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
             <label className="space-y-1">
-              <span className="text-[#A39E93]">Title (English)</span>
+              <span className="flex items-center justify-between text-[#A39E93]">
+                <span>Title (English)</span>
+                {translatingTarget[`legalTitle-${legalSlug}`] === 'en' && (
+                  <span className="text-[10px] text-[#E5A93C]">Translating…</span>
+                )}
+              </span>
               <input
                 type="text"
                 value={currentLegal.titleEn}
-                onChange={(e) =>
+                onChange={(e) => {
+                  const val = e.target.value;
+                  const slug = legalSlug;
                   setDraft((p) => ({
                     ...p,
                     legalPages: {
                       ...p.legalPages,
-                      [legalSlug]: { ...p.legalPages[legalSlug], titleEn: e.target.value },
+                      [slug]: { ...p.legalPages[slug], titleEn: val },
                     },
-                  }))
-                }
+                  }));
+                  scheduleTranslation(`legalTitle-${slug}`, val, 'en', (translated) => {
+                    setDraft((p) => ({
+                      ...p,
+                      legalPages: {
+                        ...p.legalPages,
+                        [slug]: { ...p.legalPages[slug], titleHi: translated },
+                      },
+                    }));
+                  });
+                }}
                 className="w-full min-h-[38px] px-3 rounded-lg bg-[#0B0B0E] border border-white/12 text-[#F5F3EE]"
               />
             </label>
             <label className="space-y-1">
-              <span className="text-[#A39E93]">Title (Hindi)</span>
+              <span className="flex items-center justify-between text-[#A39E93]">
+                <span>Title (Hindi)</span>
+                {translatingTarget[`legalTitle-${legalSlug}`] === 'hi' && (
+                  <span className="text-[10px] text-[#E5A93C]">अनुवाद हो रहा है…</span>
+                )}
+              </span>
               <input
                 type="text"
                 value={currentLegal.titleHi}
-                onChange={(e) =>
+                onChange={(e) => {
+                  const val = e.target.value;
+                  const slug = legalSlug;
                   setDraft((p) => ({
                     ...p,
                     legalPages: {
                       ...p.legalPages,
-                      [legalSlug]: { ...p.legalPages[legalSlug], titleHi: e.target.value },
+                      [slug]: { ...p.legalPages[slug], titleHi: val },
                     },
-                  }))
-                }
+                  }));
+                  scheduleTranslation(`legalTitle-${slug}`, val, 'hi', (translated) => {
+                    setDraft((p) => ({
+                      ...p,
+                      legalPages: {
+                        ...p.legalPages,
+                        [slug]: { ...p.legalPages[slug], titleEn: translated },
+                      },
+                    }));
+                  });
+                }}
                 className="w-full min-h-[38px] px-3 rounded-lg bg-[#0B0B0E] border border-white/12 text-[#F5F3EE]"
               />
             </label>
           </div>
 
           <label className="block space-y-1 text-xs">
-            <span className="text-[#A39E93]">Body Content (English)</span>
+            <span className="flex items-center justify-between text-[#A39E93]">
+              <span>Body Content (English)</span>
+              {translatingTarget[`legalBody-${legalSlug}`] === 'en' && (
+                <span className="text-[10px] text-[#E5A93C]">Translating…</span>
+              )}
+            </span>
             <AutoResizeTextarea
               minRows={6}
               value={currentLegal.bodyEn}
-              onChange={(e) =>
+              onChange={(e) => {
+                const val = e.target.value;
+                const slug = legalSlug;
                 setDraft((p) => ({
                   ...p,
                   legalPages: {
                     ...p.legalPages,
-                    [legalSlug]: {
-                      ...p.legalPages[legalSlug],
-                      bodyEn: e.target.value,
+                    [slug]: {
+                      ...p.legalPages[slug],
+                      bodyEn: val,
                       updatedAt: new Date().toISOString().slice(0, 10),
                     },
                   },
-                }))
-              }
+                }));
+                scheduleTranslation(`legalBody-${slug}`, val, 'en', (translated) => {
+                  setDraft((p) => ({
+                    ...p,
+                    legalPages: {
+                      ...p.legalPages,
+                      [slug]: {
+                        ...p.legalPages[slug],
+                        bodyHi: translated,
+                        updatedAt: new Date().toISOString().slice(0, 10),
+                      },
+                    },
+                  }));
+                });
+              }}
               className="w-full p-3 rounded-lg bg-[#0B0B0E] border border-white/12 text-[#F5F3EE]"
             />
           </label>
 
           <label className="block space-y-1 text-xs">
-            <span className="text-[#A39E93]">Body Content (Hindi)</span>
+            <span className="flex items-center justify-between text-[#A39E93]">
+              <span>Body Content (Hindi)</span>
+              {translatingTarget[`legalBody-${legalSlug}`] === 'hi' && (
+                <span className="text-[10px] text-[#E5A93C]">अनुवाद हो रहा है…</span>
+              )}
+            </span>
             <AutoResizeTextarea
               minRows={6}
               value={currentLegal.bodyHi}
-              onChange={(e) =>
+              onChange={(e) => {
+                const val = e.target.value;
+                const slug = legalSlug;
                 setDraft((p) => ({
                   ...p,
                   legalPages: {
                     ...p.legalPages,
-                    [legalSlug]: {
-                      ...p.legalPages[legalSlug],
-                      bodyHi: e.target.value,
+                    [slug]: {
+                      ...p.legalPages[slug],
+                      bodyHi: val,
                       updatedAt: new Date().toISOString().slice(0, 10),
                     },
                   },
-                }))
-              }
+                }));
+                scheduleTranslation(`legalBody-${slug}`, val, 'hi', (translated) => {
+                  setDraft((p) => ({
+                    ...p,
+                    legalPages: {
+                      ...p.legalPages,
+                      [slug]: {
+                        ...p.legalPages[slug],
+                        bodyEn: translated,
+                        updatedAt: new Date().toISOString().slice(0, 10),
+                      },
+                    },
+                  }));
+                });
+              }}
               className="w-full p-3 rounded-lg bg-[#0B0B0E] border border-white/12 text-[#F5F3EE]"
             />
           </label>

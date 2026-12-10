@@ -23,9 +23,10 @@ const BANNED_NOTICE_STORAGE_KEY = 'dhruv_tales_banned_notice_v1';
 const SESSION_REPLACED_STORAGE_KEY = 'dhruv_tales_session_replaced_v1';
 
 export interface SessionRegistrationResult {
-  status: 'registered' | 'banned' | 'skipped' | 'error';
+  status: 'registered' | 'blocked' | 'banned' | 'skipped' | 'error';
   sessionId?: string;
   activeDevice?: ActiveDeviceSession | null;
+  activeDeviceLabel?: string;
   profile?: UserProfile | null;
   warningCount?: number;
   banned?: boolean;
@@ -198,6 +199,7 @@ export async function registerDeviceSession(
       ok?: boolean;
       sessionId?: string;
       activeDevice?: ActiveDeviceSession;
+      activeDeviceLabel?: string;
       profile?: UserProfile;
       code?: string;
       reason?: string;
@@ -217,6 +219,18 @@ export async function registerDeviceSession(
         status: 'banned',
         banned: true,
         reason: res.data?.reason ?? res.error ?? null,
+      };
+    }
+
+    if (res.status === 409 && res.code === 'DEVICE_ALREADY_ACTIVE') {
+      clearActiveSessionId();
+      return {
+        status: 'blocked',
+        activeDeviceLabel: res.data?.activeDeviceLabel ?? 'another device',
+        message:
+          res.data?.error ??
+          res.error ??
+          'This account is already signed in on another active device.',
       };
     }
 
@@ -245,6 +259,51 @@ export async function registerDeviceSession(
     };
   } finally {
     activeSessionRegistrationCount = Math.max(0, activeSessionRegistrationCount - 1);
+  }
+}
+
+/**
+ * Sends a lightweight active/inactive interaction heartbeat and checks whether
+ * this device still owns the single-device session.
+ */
+export async function sendSessionHeartbeat(
+  user: User | null,
+  presence: 'active' | 'inactive',
+  options?: { keepalive?: boolean }
+): Promise<'ok' | 'replaced' | 'skipped'> {
+  if (!user) return 'skipped';
+  const sessionId = getActiveSessionId();
+  if (!sessionId) return 'skipped';
+
+  const deviceId = getOrCreateDeviceId();
+  const deviceInfo = getCurrentDeviceInfo();
+
+  try {
+    const res = await fetchApiJson<{ ok?: boolean; code?: string; error?: string }>(
+      '/api/session/heartbeat',
+      {
+        method: 'POST',
+        keepalive: Boolean(options?.keepalive),
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Session-Id': sessionId,
+        },
+        body: JSON.stringify({
+          sessionId,
+          deviceId,
+          presence,
+          deviceInfo,
+        }),
+      }
+    );
+
+    if (res.status === 401 && res.code === 'SESSION_REPLACED') {
+      return 'replaced';
+    }
+    if (res.ok) return 'ok';
+    return 'skipped';
+  } catch {
+    return 'skipped';
   }
 }
 

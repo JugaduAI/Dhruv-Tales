@@ -6,6 +6,7 @@ import {
 } from '../_lib/auth.js';
 import { applyCorsHeaders } from '../_lib/cors.js';
 import { sanitizeDeviceInfo } from '../_lib/dbMappers.js';
+import { checkSingleDeviceConflict } from '../_lib/sessionPresenceCore.js';
 
 function parseBody(req: VercelRequest): Record<string, unknown> {
   if (!req.body) return {};
@@ -30,8 +31,9 @@ function sanitizeSessionId(raw: unknown): string | null {
 
 /**
  * POST /api/session/register
- * Called after login with a fresh client-generated sessionId (e.g. crypto.randomUUID()).
- * Upserts public.sessions so any older device immediately receives 401 SESSION_REPLACED.
+ * Called after login with a fresh client-generated sessionId + persistent deviceId.
+ * Rejects login with 409 DEVICE_ALREADY_ACTIVE if another device is actively interacting,
+ * and otherwise registers this device as active in public.sessions.
  */
 export default async function handler(req: VercelRequest, res: VercelResponse): Promise<void> {
   if (applyCorsHeaders(req, res)) return;
@@ -53,9 +55,56 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
       sanitizeSessionId(body.sessionId) ??
       sanitizeSessionId(body.deviceId) ??
       crypto.randomUUID();
-    const deviceInfo = sanitizeDeviceInfo(body.deviceInfo);
-    const nowIso = new Date().toISOString();
+    const deviceId =
+      sanitizeSessionId(body.deviceId) ??
+      sanitizeSessionId(body.sessionId) ??
+      sessionId;
+    const baseDeviceInfo = sanitizeDeviceInfo(body.deviceInfo);
     const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    // Enforce strict single-device login: block if a DIFFERENT device is currently active
+    const { data: existingSession } = await supabase
+      .from('sessions')
+      .select('session_id, device_info, updated_at')
+      .eq('user_id', uid)
+      .maybeSingle();
+
+    const conflict = checkSingleDeviceConflict({
+      existingSession: existingSession as Record<string, unknown> | null,
+      incomingDeviceId: deviceId,
+      incomingSessionId: sessionId,
+      nowMs,
+    });
+
+    if (conflict.blocked) {
+      await supabase.from('session_logs').insert({
+        user_id: uid,
+        device_id: deviceId,
+        device_info: { ...baseDeviceInfo, deviceId },
+        event_type: 'violation_warning',
+        warning_count_after: auth.profile.warningCount ?? 0,
+        banned_after: false,
+        note: `Blocked concurrent login from ${baseDeviceInfo.label} while active on ${conflict.activeDeviceLabel ?? 'another device'}.`,
+      });
+
+      res.status(409).json({
+        ok: false,
+        status: 'blocked',
+        code: 'DEVICE_ALREADY_ACTIVE',
+        activeDeviceLabel: conflict.activeDeviceLabel ?? 'another device',
+        lastSeen: conflict.lastSeenMs ?? null,
+        error: `This account is already active on ${conflict.activeDeviceLabel ?? 'another device'}. Sign out on that device or wait until it becomes inactive before signing in here.`,
+      });
+      return;
+    }
+
+    const deviceInfo = {
+      ...baseDeviceInfo,
+      deviceId,
+      presence: 'active' as const,
+      lastInteractionAt: nowMs,
+    };
 
     const { error: upsertErr } = await supabase.from('sessions').upsert(
       {
@@ -78,7 +127,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
         .eq('id', uid),
       supabase.from('session_logs').insert({
         user_id: uid,
-        device_id: sessionId,
+        device_id: deviceId,
         device_info: deviceInfo,
         event_type: 'login_registered',
         warning_count_after: auth.profile.warningCount ?? 0,
@@ -94,9 +143,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
       warningCount: auth.profile.warningCount ?? 0,
       profile: auth.profile,
       activeDevice: {
-        deviceId: sessionId,
+        deviceId,
         sessionId,
         deviceInfo,
+        presence: 'active',
+        lastInteractionAt: nowMs,
         registeredAt: nowMs,
         lastSeen: nowMs,
       },

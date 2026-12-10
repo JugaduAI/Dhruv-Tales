@@ -130,11 +130,13 @@ export const LibraryPage: React.FC = () => {
               return (
                 <div
                   key={item.id}
-                  className="rounded-xl bg-[#141418] border border-white/[0.08] p-4 flex items-center justify-between gap-4"
+                  className="group rounded-xl bg-[#141418] border border-white/[0.08] p-4 flex items-center justify-between gap-4 shadow-[0_6px_18px_-8px_rgba(0,0,0,0.6)] transition-all duration-300 ease-out will-change-transform hover:scale-[1.015] hover:-translate-y-0.5 hover:border-[#E5A93C]/45 hover:shadow-[0_18px_36px_-12px_rgba(0,0,0,0.88),0_0_20px_-8px_rgba(229,169,60,0.22)]"
                 >
                   <div className="flex items-center gap-4 min-w-0 flex-1">
                     <Link to={`/story/${story.id}`} className="w-14 h-14 rounded-lg overflow-hidden shrink-0">
-                      <StoryArtwork story={story} aspect="square" />
+                      <div className="w-full h-full transition-transform duration-500 ease-out group-hover:scale-[1.08]">
+                        <StoryArtwork story={story} aspect="square" />
+                      </div>
                     </Link>
                     <div className="min-w-0 flex-1 space-y-1">
                       <Link
@@ -204,7 +206,7 @@ export const LibraryPage: React.FC = () => {
             {followedCreators.map((creator) => (
               <div
                 key={creator.id}
-                className="rounded-xl bg-[#141418] border border-white/[0.08] p-5 flex flex-col justify-between gap-4"
+                className="rounded-xl bg-[#141418] border border-white/[0.08] p-5 flex flex-col justify-between gap-4 shadow-[0_6px_18px_-8px_rgba(0,0,0,0.6)] transition-all duration-300 ease-out will-change-transform hover:scale-[1.02] hover:-translate-y-1 hover:border-[#E5A93C]/45 hover:shadow-[0_20px_38px_-12px_rgba(0,0,0,0.88),0_0_22px_-8px_rgba(229,169,60,0.22)]"
               >
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between gap-2">
@@ -258,7 +260,7 @@ export const LibraryPage: React.FC = () => {
                   return (
                     <div
                       key={entry.id}
-                      className="rounded-xl bg-[#141418] border border-white/[0.08] p-4 flex items-center justify-between gap-4"
+                      className="rounded-xl bg-[#141418] border border-white/[0.08] p-4 flex items-center justify-between gap-4 shadow-[0_6px_18px_-8px_rgba(0,0,0,0.6)] transition-all duration-300 ease-out will-change-transform hover:scale-[1.015] hover:-translate-y-0.5 hover:border-[#E5A93C]/45 hover:shadow-[0_18px_36px_-12px_rgba(0,0,0,0.88),0_0_20px_-8px_rgba(229,169,60,0.22)]"
                     >
                       <div className="min-w-0">
                         <p className="text-sm font-semibold text-[#F5F3EE] truncate">
@@ -295,7 +297,7 @@ export const LibraryPage: React.FC = () => {
                   return (
                     <div
                       key={entry.id}
-                      className="rounded-xl bg-[#141418] border border-white/[0.08] p-4 flex items-center justify-between gap-4"
+                      className="rounded-xl bg-[#141418] border border-white/[0.08] p-4 flex items-center justify-between gap-4 shadow-[0_6px_18px_-8px_rgba(0,0,0,0.6)] transition-all duration-300 ease-out will-change-transform hover:scale-[1.015] hover:-translate-y-0.5 hover:border-[#E5A93C]/45 hover:shadow-[0_18px_36px_-12px_rgba(0,0,0,0.88),0_0_20px_-8px_rgba(229,169,60,0.22)]"
                     >
                       <div className="min-w-0">
                         <p className="text-sm font-semibold text-[#F5F3EE] truncate">

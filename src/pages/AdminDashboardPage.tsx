@@ -68,6 +68,12 @@ import {
 } from '../services/supabase/adminService';
 import { formatInr } from '../services/payments/PaymentProvider';
 import { runAdminSessionActionApi } from '../services/session/sessionService';
+import { useBilingualAutoTranslate } from '../services/translate/translateService';
+import { isSupabaseConfigured, supabase } from '../lib/supabase';
+import {
+  computeUserPresence,
+  formatRelativeLastSeen,
+} from '../../api/_lib/sessionPresenceCore';
 import { getSafeErrorMessage } from '../utils/validation';
 import type {
   AdminSessionActionType,
@@ -187,28 +193,108 @@ export const AdminDashboardPage: React.FC = () => {
   } | null>(null);
   const [sessionModalReason, setSessionModalReason] = useState('');
   const [unbanWarningCount, setUnbanWarningCount] = useState<number>(0);
+  const [presenceNowMs, setPresenceNowMs] = useState<number>(() => Date.now());
+  const { translatingTarget: modalTranslating, scheduleTranslation: scheduleModalTranslation } =
+    useBilingualAutoTranslate();
 
-  const loadBundle = useCallback(async () => {
-    setLoading(true);
+  const loadBundle = useCallback(async (options?: { silent?: boolean }) => {
+    const silent = Boolean(options?.silent);
+    if (!silent) {
+      setLoading(true);
+    }
     try {
       const data = await fetchAdminDashboardBundle();
       setBundle(data);
-      setDailyFreeEnabled(data.economySettings.dailyFreeEnabled);
-      setDailyFreeLimit(data.economySettings.dailyFreeLimit);
+      if (!silent) {
+        setDailyFreeEnabled(data.economySettings.dailyFreeEnabled);
+        setDailyFreeLimit(data.economySettings.dailyFreeLimit);
+      }
       setAdjTargetUid((prev) => prev || data.users[0]?.uid || '');
+      setPresenceNowMs(Date.now());
     } catch (err) {
-      setFeedback({
-        type: 'error',
-        text: getSafeErrorMessage(err, 'Unable to load Admin Dashboard data.'),
-      });
+      if (!silent) {
+        setFeedback({
+          type: 'error',
+          text: getSafeErrorMessage(err, 'Unable to load Admin Dashboard data.'),
+        });
+      }
     } finally {
-      setLoading(false);
+      if (!silent) {
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
     void loadBundle();
   }, [loadBundle]);
+
+  // Live Admin Panel updates: Supabase Realtime on sessions & profiles + silent background refresh
+  useEffect(() => {
+    let debounceTimer: number | null = null;
+    const triggerSilentRefresh = () => {
+      if (debounceTimer !== null) {
+        window.clearTimeout(debounceTimer);
+      }
+      debounceTimer = window.setTimeout(() => {
+        debounceTimer = null;
+        if (document.visibilityState === 'visible') {
+          void loadBundle({ silent: true });
+        }
+      }, 450);
+    };
+
+    const channel = isSupabaseConfigured
+      ? supabase
+          .channel('admin-live-presence')
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'sessions' },
+            triggerSilentRefresh
+          )
+          .on(
+            'postgres_changes',
+            { event: 'UPDATE', schema: 'public', table: 'profiles' },
+            triggerSilentRefresh
+          )
+          .subscribe()
+      : null;
+
+    const pollInterval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void loadBundle({ silent: true });
+      }
+    }, 8_000);
+
+    const clockInterval = window.setInterval(() => {
+      setPresenceNowMs(Date.now());
+    }, 10_000);
+
+    return () => {
+      if (debounceTimer !== null) {
+        window.clearTimeout(debounceTimer);
+      }
+      window.clearInterval(pollInterval);
+      window.clearInterval(clockInterval);
+      if (channel) {
+        void supabase.removeChannel(channel);
+      }
+    };
+  }, [loadBundle]);
+
+  const presenceSummary = useMemo(() => {
+    const usersList = bundle?.users ?? [];
+    let activeCount = 0;
+    for (const u of usersList) {
+      if (!u.banned && !u.isDisabled && computeUserPresence(u, presenceNowMs).status === 'active') {
+        activeCount += 1;
+      }
+    }
+    return {
+      activeCount,
+      inactiveCount: Math.max(0, usersList.length - activeCount),
+    };
+  }, [bundle, presenceNowMs]);
 
   useEffect(() => {
     if (!categoryModalOpen && !pkgModalOpen && !sessionModal) return;
@@ -787,9 +873,17 @@ export const AdminDashboardPage: React.FC = () => {
             <span>{t('admin.statUsers')}</span>
             <Users className="w-4 h-4 text-[#E5A93C]" aria-hidden="true" />
           </div>
-          <p className="font-display text-3xl font-semibold text-[#F5F3EE]">
-            {bundle?.users.length ?? '—'}
-          </p>
+          <div className="flex items-baseline justify-between gap-2">
+            <p className="font-display text-3xl font-semibold text-[#F5F3EE]">
+              {bundle?.users.length ?? '—'}
+            </p>
+            {bundle && (
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-emerald-400">
+                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" aria-hidden="true" />
+                {presenceSummary.activeCount} {lang === 'hi' ? 'सक्रिय' : 'active'}
+              </span>
+            )}
+          </div>
         </div>
 
         <div className="rounded-2xl bg-[#141418] border border-white/[0.08] p-5 space-y-2">
@@ -895,18 +989,30 @@ export const AdminDashboardPage: React.FC = () => {
       {/* TAB 1: USERS */}
       {activeTab === 'users' && (
         <section className="space-y-4">
-          <div className="relative max-w-md">
-            <Search
-              className="w-4 h-4 text-[#8A857B] absolute left-3.5 top-1/2 -translate-y-1/2"
-              aria-hidden="true"
-            />
-            <input
-              type="search"
-              value={userSearch}
-              onChange={(e) => setUserSearch(e.target.value)}
-              placeholder={t('admin.searchUsersPlaceholder')}
-              className="w-full h-11 pl-10 pr-4 rounded-xl bg-[#141418] border border-white/10 text-sm text-[#F5F3EE] placeholder:text-[#78736A] focus:outline-none focus:border-[#E5A93C]"
-            />
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="relative flex-1 min-w-[240px] max-w-md">
+              <Search
+                className="w-4 h-4 text-[#8A857B] absolute left-3.5 top-1/2 -translate-y-1/2"
+                aria-hidden="true"
+              />
+              <input
+                type="search"
+                value={userSearch}
+                onChange={(e) => setUserSearch(e.target.value)}
+                placeholder={t('admin.searchUsersPlaceholder')}
+                className="w-full h-11 pl-10 pr-4 rounded-xl bg-[#141418] border border-white/10 text-sm text-[#F5F3EE] placeholder:text-[#78736A] focus:outline-none focus:border-[#E5A93C]"
+              />
+            </div>
+            <div className="flex items-center gap-4 text-xs text-[#A39E93] tabular-nums">
+              <span className="inline-flex items-center gap-1.5 text-emerald-400 font-medium">
+                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" aria-hidden="true" />
+                {lang === 'hi' ? 'सक्रिय' : 'Active now'}: {presenceSummary.activeCount}
+              </span>
+              <span className="inline-flex items-center gap-1.5 text-[#A39E93]">
+                <span className="w-2 h-2 rounded-full bg-[#78736A]" aria-hidden="true" />
+                {lang === 'hi' ? 'निष्क्रिय' : 'Inactive'}: {presenceSummary.inactiveCount}
+              </span>
+            </div>
           </div>
 
           <div className="rounded-2xl bg-[#141418] border border-white/[0.08] overflow-x-auto">
@@ -926,6 +1032,8 @@ export const AdminDashboardPage: React.FC = () => {
                   const isBannedOrDisabled = Boolean(u.banned || u.isDisabled);
                   const warningCount = u.warningCount ?? 0;
                   const rowBusy = busyId?.endsWith(`-${u.uid}`) ?? false;
+                  const livePresence = computeUserPresence(u, presenceNowMs);
+                  const isLiveActive = !isBannedOrDisabled && livePresence.status === 'active';
                   return (
                     <tr key={u.uid} className="hover:bg-white/[0.02]">
                       <td className="py-3.5 px-5">
@@ -975,21 +1083,41 @@ export const AdminDashboardPage: React.FC = () => {
                         </div>
                       </td>
                       <td className="py-3.5 px-4 whitespace-nowrap">
-                        <span
-                          className={`text-xs font-medium ${
-                            u.banned
-                              ? 'text-rose-400'
-                              : u.isDisabled
-                                ? 'text-amber-300'
-                                : 'text-emerald-400'
-                          }`}
-                        >
-                          {u.banned
-                            ? t('admin.bannedLabel')
-                            : u.isDisabled
-                              ? t('admin.disabledLabel')
-                              : t('admin.activeLabel')}
-                        </span>
+                        {u.banned ? (
+                          <span className="text-xs font-medium text-rose-400">
+                            {t('admin.bannedLabel')}
+                          </span>
+                        ) : u.isDisabled ? (
+                          <span className="text-xs font-medium text-amber-300">
+                            {t('admin.disabledLabel')}
+                          </span>
+                        ) : isLiveActive ? (
+                          <div className="space-y-0.5">
+                            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-400">
+                              <span
+                                className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"
+                                aria-hidden="true"
+                              />
+                              {lang === 'hi' ? 'अभी सक्रिय' : 'Active now'}
+                            </span>
+                            <p className="text-[11px] text-[#8A857B] tabular-nums">
+                              {formatRelativeLastSeen(livePresence.lastSeenMs, presenceNowMs, lang)}
+                            </p>
+                          </div>
+                        ) : (
+                          <div className="space-y-0.5">
+                            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#A39E93]">
+                              <span
+                                className="w-2 h-2 rounded-full bg-[#78736A]"
+                                aria-hidden="true"
+                              />
+                              {lang === 'hi' ? 'निष्क्रिय' : 'Inactive'}
+                            </span>
+                            <p className="text-[11px] text-[#78736A] tabular-nums">
+                              {formatRelativeLastSeen(livePresence.lastSeenMs, presenceNowMs, lang)}
+                            </p>
+                          </div>
+                        )}
                       </td>
                       <td className="py-3.5 px-5 text-right">
                         <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
@@ -2212,22 +2340,44 @@ export const AdminDashboardPage: React.FC = () => {
             )}
 
             <div className="space-y-1">
-              <label className="text-xs text-[#A39E93] block">{t('admin.categoryNameEn')}</label>
+              <div className="flex items-center justify-between">
+                <label className="text-xs text-[#A39E93] block">{t('admin.categoryNameEn')}</label>
+                {modalTranslating.categoryName === 'en' && (
+                  <span className="text-[11px] text-[#E5A93C]">Translating…</span>
+                )}
+              </div>
               <input
                 type="text"
                 required
                 value={catForm.nameEn}
-                onChange={(e) => setCatForm({ ...catForm, nameEn: e.target.value })}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setCatForm((prev) => ({ ...prev, nameEn: val }));
+                  scheduleModalTranslation('categoryName', val, 'en', (translated) => {
+                    setCatForm((prev) => ({ ...prev, nameHi: translated }));
+                  });
+                }}
                 className="w-full h-11 px-3 rounded-xl bg-[#0B0B0E] border border-white/10 text-sm text-[#F5F3EE]"
               />
             </div>
 
             <div className="space-y-1">
-              <label className="text-xs text-[#A39E93] block">{t('admin.categoryNameHi')}</label>
+              <div className="flex items-center justify-between">
+                <label className="text-xs text-[#A39E93] block">{t('admin.categoryNameHi')}</label>
+                {modalTranslating.categoryName === 'hi' && (
+                  <span className="text-[11px] text-[#E5A93C]">अनुवाद हो रहा है…</span>
+                )}
+              </div>
               <input
                 type="text"
                 value={catForm.nameHi}
-                onChange={(e) => setCatForm({ ...catForm, nameHi: e.target.value })}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setCatForm((prev) => ({ ...prev, nameHi: val }));
+                  scheduleModalTranslation('categoryName', val, 'hi', (translated) => {
+                    setCatForm((prev) => ({ ...prev, nameEn: translated }));
+                  });
+                }}
                 className="w-full h-11 px-3 rounded-xl bg-[#0B0B0E] border border-white/10 text-sm text-[#F5F3EE]"
               />
             </div>
@@ -2308,23 +2458,45 @@ export const AdminDashboardPage: React.FC = () => {
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="space-y-1">
-                <label className="text-xs text-[#A39E93] block">{t('admin.packageNameEn')}</label>
+                <div className="flex items-center justify-between">
+                  <label className="text-xs text-[#A39E93] block">{t('admin.packageNameEn')}</label>
+                  {modalTranslating.packageName === 'en' && (
+                    <span className="text-[11px] text-[#E5A93C]">Translating…</span>
+                  )}
+                </div>
                 <input
                   type="text"
                   required
                   maxLength={80}
                   value={pkgForm.name}
-                  onChange={(e) => setPkgForm({ ...pkgForm, name: e.target.value })}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setPkgForm((prev) => ({ ...prev, name: val }));
+                    scheduleModalTranslation('packageName', val, 'en', (translated) => {
+                      setPkgForm((prev) => ({ ...prev, nameHi: translated }));
+                    });
+                  }}
                   className="w-full h-11 px-3 rounded-xl bg-[#0B0B0E] border border-white/10 text-sm text-[#F5F3EE]"
                 />
               </div>
               <div className="space-y-1">
-                <label className="text-xs text-[#A39E93] block">{t('admin.packageNameHi')}</label>
+                <div className="flex items-center justify-between">
+                  <label className="text-xs text-[#A39E93] block">{t('admin.packageNameHi')}</label>
+                  {modalTranslating.packageName === 'hi' && (
+                    <span className="text-[11px] text-[#E5A93C]">अनुवाद हो रहा है…</span>
+                  )}
+                </div>
                 <input
                   type="text"
                   maxLength={80}
                   value={pkgForm.nameHi ?? ''}
-                  onChange={(e) => setPkgForm({ ...pkgForm, nameHi: e.target.value })}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setPkgForm((prev) => ({ ...prev, nameHi: val }));
+                    scheduleModalTranslation('packageName', val, 'hi', (translated) => {
+                      setPkgForm((prev) => ({ ...prev, name: translated }));
+                    });
+                  }}
                   className="w-full h-11 px-3 rounded-xl bg-[#0B0B0E] border border-white/10 text-sm text-[#F5F3EE]"
                 />
               </div>
