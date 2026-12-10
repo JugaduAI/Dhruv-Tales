@@ -1,7 +1,7 @@
 /**
  * Edge-safe English <-> Hindi translation core (zero Node built-ins).
- * Uses hardcoded trusted translation endpoints with automatic fallback so
- * Cloudflare Workers, Vercel, and local Node work out-of-the-box without extra API keys.
+ * Uses hardcoded trusted neural translation endpoints with sentence-aware chunking
+ * so long synopses translate into natural Hindi/English (never phonetic transliteration).
  */
 
 export type SupportedTranslateLang = 'en' | 'hi';
@@ -18,6 +18,11 @@ export interface TranslateResult {
 }
 
 export const MAX_TRANSLATE_CHARS = 2000;
+const MYMEMORY_CHUNK_MAX_CHARS = 360;
+const MYMEMORY_CONTACT_EMAIL = 'support@dhruvtales.com';
+
+const DEVANAGARI_RE = /[\u0900-\u097F]/;
+const LATIN_RE = /[A-Za-z]/;
 
 export function isSupportedTranslateLang(value: unknown): value is SupportedTranslateLang {
   return value === 'en' || value === 'hi';
@@ -52,6 +57,66 @@ export function validateTranslateInput(raw: unknown):
 }
 
 /**
+ * Splits a paragraph into sentence-aligned chunks each within `maxChars`
+ * so MyMemory's 500-byte per-query cap is never exceeded.
+ */
+export function splitIntoTranslationChunks(
+  text: string,
+  maxChars = MYMEMORY_CHUNK_MAX_CHARS
+): string[] {
+  const clean = text.trim();
+  if (!clean) return [];
+  if (clean.length <= maxChars) return [clean];
+
+  // Split by sentence terminators (English . ! ? and Hindi danda ।)
+  const rawSentences = clean.match(/[^.!?।\n]+(?:[.!?।]+|$)/g) ?? [clean];
+  const chunks: string[] = [];
+  let current = '';
+
+  const flush = () => {
+    const trimmed = current.trim();
+    if (trimmed) chunks.push(trimmed);
+    current = '';
+  };
+
+  for (const rawSentence of rawSentences) {
+    const sentence = rawSentence.trim();
+    if (!sentence) continue;
+
+    if (sentence.length > maxChars) {
+      flush();
+      // Split an oversized sentence at clause boundaries or word spaces
+      const words = sentence.split(/\s+/);
+      let piece = '';
+      for (const word of words) {
+        if (!piece) {
+          piece = word;
+        } else if (piece.length + 1 + word.length <= maxChars) {
+          piece = `${piece} ${word}`;
+        } else {
+          chunks.push(piece);
+          piece = word;
+        }
+      }
+      if (piece) chunks.push(piece);
+      continue;
+    }
+
+    if (!current) {
+      current = sentence;
+    } else if (current.length + 1 + sentence.length <= maxChars) {
+      current = `${current} ${sentence}`;
+    } else {
+      flush();
+      current = sentence;
+    }
+  }
+  flush();
+
+  return chunks;
+}
+
+/**
  * Parses Google Translate's `translate_a/single` JSON response into a single string.
  * Expected shape: `[[[translatedSegment, originalSegment, ...], ...], ...]`
  */
@@ -67,12 +132,13 @@ export function parseGoogleTranslatePayload(payload: unknown): string | null {
   return joined || null;
 }
 
-const DEVANAGARI_RE = /[\u0900-\u097F]/;
-const LATIN_RE = /[A-Za-z]/;
-
 function isValidForTargetLang(text: string, to?: SupportedTranslateLang): boolean {
   const cleaned = text.trim();
-  if (!cleaned || cleaned.toUpperCase().startsWith('MYMEMORY WARNING:')) {
+  if (
+    !cleaned ||
+    cleaned.toUpperCase().startsWith('MYMEMORY WARNING:') ||
+    cleaned.toUpperCase().startsWith('QUERY LENGTH LIMIT EXCEEDED')
+  ) {
     return false;
   }
   if (to === 'hi') {
@@ -95,14 +161,16 @@ export function parseMyMemoryPayload(
 ): string | null {
   if (!payload || typeof payload !== 'object') return null;
   const data = payload as {
-    responseStatus?: number;
+    responseStatus?: number | string;
+    quotaFinished?: boolean;
     responseData?: { translatedText?: unknown };
     matches?: Array<{
       translation?: unknown;
       'created-by'?: unknown;
     }>;
   };
-  if (typeof data.responseStatus === 'number' && data.responseStatus >= 400) {
+  const numericStatus = Number(data.responseStatus ?? 200);
+  if (data.quotaFinished || (Number.isFinite(numericStatus) && numericStatus >= 400)) {
     return null;
   }
 
@@ -132,7 +200,11 @@ export function parseMyMemoryPayload(
   // Allow numeric / punctuation-only text when no script-specific candidate exists
   if (typeof main === 'string') {
     const cleaned = main.trim();
-    if (cleaned && !cleaned.toUpperCase().startsWith('MYMEMORY WARNING:')) {
+    if (
+      cleaned &&
+      !cleaned.toUpperCase().startsWith('MYMEMORY WARNING:') &&
+      !cleaned.toUpperCase().startsWith('QUERY LENGTH LIMIT EXCEEDED')
+    ) {
       return cleaned;
     }
   }
@@ -140,25 +212,31 @@ export function parseMyMemoryPayload(
   return null;
 }
 
-/**
- * Parses Google Input Tools transliteration JSON for English -> Hindi proper-noun fallback.
- */
-export function parseGoogleInputToolsPayload(payload: unknown): string | null {
-  if (!Array.isArray(payload) || payload[0] !== 'SUCCESS' || !Array.isArray(payload[1])) {
-    return null;
-  }
-  const parts: string[] = [];
-  for (const entry of payload[1]) {
-    if (Array.isArray(entry) && Array.isArray(entry[1]) && typeof entry[1][0] === 'string') {
-      parts.push(entry[1][0]);
-    }
-  }
-  const joined = parts.join(' ').trim();
-  return joined || null;
+async function translateChunkWithMyMemory(
+  chunk: string,
+  from: SupportedTranslateLang,
+  to: SupportedTranslateLang,
+  fetchImpl: typeof fetch
+): Promise<string | null> {
+  const mUrl =
+    `https://api.mymemory.translated.net/get` +
+    `?q=${encodeURIComponent(chunk)}` +
+    `&langpair=${encodeURIComponent(`${from}|${to}`)}` +
+    `&de=${encodeURIComponent(MYMEMORY_CONTACT_EMAIL)}`;
+
+  const mRes = await fetchImpl(mUrl, {
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+  });
+  if (!mRes.ok) return null;
+  const payload = (await mRes.json()) as unknown;
+  return parseMyMemoryPayload(payload, to);
 }
 
 /**
- * Translates text between English and Hindi using hardcoded upstream hosts.
+ * Translates text between English and Hindi using hardcoded neural translation hosts.
+ * Long text is split along paragraph and sentence boundaries so MyMemory never truncates
+ * or fails with query-length errors. Never falls back to phonetic transliteration.
  */
 export async function translateEnHiText(
   input: TranslateRequestInput,
@@ -166,7 +244,7 @@ export async function translateEnHiText(
 ): Promise<TranslateResult> {
   const { text, from, to } = input;
 
-  // 1. Primary: Google Translate public endpoint
+  // 1. Primary: Google Translate neural endpoint
   try {
     const gUrl =
       `https://translate.googleapis.com/translate_a/single` +
@@ -183,45 +261,33 @@ export async function translateEnHiText(
       }
     }
   } catch {
-    // Fall through to MyMemory fallback
+    // Fall through to sentence-chunked MyMemory fallback
   }
 
-  // 2. Fallback: MyMemory Translation API (preferring clean MT! neural translations)
-  try {
-    const mUrl =
-      `https://api.mymemory.translated.net/get` +
-      `?q=${encodeURIComponent(text)}&langpair=${encodeURIComponent(`${from}|${to}`)}`;
-    const mRes = await fetchImpl(mUrl, {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-    });
-    if (mRes.ok) {
-      const payload = (await mRes.json()) as unknown;
-      const translated = parseMyMemoryPayload(payload, to);
-      if (translated) {
-        return { translatedText: translated, provider: 'mymemory' };
-      }
+  // 2. Fallback: Sentence-chunked MyMemory neural translation (preserving paragraph breaks)
+  const paragraphs = text.split(/\n+/);
+  const translatedParagraphs: string[] = [];
+
+  for (const para of paragraphs) {
+    const trimmedPara = para.trim();
+    if (!trimmedPara) continue;
+    const chunks = splitIntoTranslationChunks(trimmedPara, MYMEMORY_CHUNK_MAX_CHARS);
+    const translatedChunks = await Promise.all(
+      chunks.map((chunk) => translateChunkWithMyMemory(chunk, from, to, fetchImpl))
+    );
+    if (translatedChunks.some((part) => !part)) {
+      throw new Error(
+        'Translation service is temporarily unavailable. Please try again in a moment.'
+      );
     }
-  } catch {
-    // Fall through to transliteration fallback for en->hi
+    translatedParagraphs.push((translatedChunks as string[]).join(' '));
   }
 
-  // 3. Final fallback for English -> Hindi proper nouns via Google Input Tools
-  if (from === 'en' && to === 'hi') {
-    const tUrl =
-      `https://inputtools.google.com/request` +
-      `?text=${encodeURIComponent(text)}&itc=hi-t-i0-und&num=1&cp=0&cs=1&ie=utf-8&oe=utf-8`;
-    const tRes = await fetchImpl(tUrl, {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-    });
-    if (tRes.ok) {
-      const payload = (await tRes.json()) as unknown;
-      const transliterated = parseGoogleInputToolsPayload(payload);
-      if (transliterated) {
-        return { translatedText: transliterated, provider: 'google' };
-      }
-    }
+  if (translatedParagraphs.length > 0) {
+    return {
+      translatedText: translatedParagraphs.join('\n'),
+      provider: 'mymemory',
+    };
   }
 
   throw new Error('Translation service is temporarily unavailable. Please try again in a moment.');

@@ -1,4 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  parseGoogleTranslatePayload,
+  parseMyMemoryPayload,
+  splitIntoTranslationChunks,
+} from '../../../api/_lib/translateCore';
 import { fetchApiJson } from '../api/apiClient';
 
 export type BilingualLang = 'en' | 'hi';
@@ -21,7 +26,65 @@ function setCacheEntry(key: string, value: string): void {
 }
 
 /**
- * Translates text between English and Hindi via `/api/translate` with in-memory caching.
+ * Browser-side neural translation fallback used only when the server endpoint is
+ * temporarily rate-limited on a shared datacenter IP (uses the user's own connection).
+ */
+async function translateDirectlyFromBrowser(
+  text: string,
+  from: BilingualLang,
+  to: BilingualLang,
+  signal?: AbortSignal
+): Promise<string | null> {
+  // 1. Google Translate neural endpoint (returns CORS Access-Control-Allow-Origin: * on 200)
+  try {
+    const gUrl =
+      `https://translate.googleapis.com/translate_a/single` +
+      `?client=gtx&sl=${encodeURIComponent(from)}&tl=${encodeURIComponent(to)}&dt=t&q=${encodeURIComponent(text)}`;
+    const res = await fetch(gUrl, { method: 'GET', signal });
+    if (res.ok) {
+      const payload = (await res.json()) as unknown;
+      const translated = parseGoogleTranslatePayload(payload);
+      if (translated) return translated;
+    }
+  } catch {
+    if (signal?.aborted) return null;
+  }
+
+  // 2. Sentence-chunked MyMemory neural translation fallback
+  try {
+    const paragraphs = text.split(/\n+/);
+    const out: string[] = [];
+    for (const para of paragraphs) {
+      const clean = para.trim();
+      if (!clean) continue;
+      const chunks = splitIntoTranslationChunks(clean, 360);
+      const parts = await Promise.all(
+        chunks.map(async (chunk) => {
+          const url =
+            `https://api.mymemory.translated.net/get` +
+            `?q=${encodeURIComponent(chunk)}` +
+            `&langpair=${encodeURIComponent(`${from}|${to}`)}` +
+            `&de=${encodeURIComponent('support@dhruvtales.com')}`;
+          const res = await fetch(url, { method: 'GET', signal });
+          if (!res.ok) return null;
+          const payload = (await res.json()) as unknown;
+          return parseMyMemoryPayload(payload, to);
+        })
+      );
+      if (parts.some((p) => !p)) return null;
+      out.push((parts as string[]).join(' '));
+    }
+    if (out.length > 0) return out.join('\n');
+  } catch {
+    // Non-blocking fallback
+  }
+
+  return null;
+}
+
+/**
+ * Translates text between English and Hindi via `/api/translate` (with direct browser
+ * neural translation fallback if a shared server IP is temporarily rate-limited).
  */
 export async function translateEnHi(
   text: string,
@@ -55,6 +118,14 @@ export async function translateEnHi(
     const translated = res.data.translatedText.trim();
     setCacheEntry(cacheKey, translated);
     return translated;
+  }
+
+  // Fallback directly from the browser if the edge/server IP hit an upstream rate limit
+  const browserTranslated = await translateDirectlyFromBrowser(trimmed, from, to, signal);
+  if (signal?.aborted) return null;
+  if (browserTranslated) {
+    setCacheEntry(cacheKey, browserTranslated);
+    return browserTranslated;
   }
 
   return null;
@@ -155,7 +226,6 @@ export function useBilingualAutoTranslate(debounceMs = 550) {
         return;
       }
 
-      // Check cache immediately for snappy UX, still using a short debounce so typing feels calm
       const delay = translationCache.has(getCacheKey(from, to, trimmed)) ? 180 : debounceMs;
 
       job.timerId = window.setTimeout(() => {

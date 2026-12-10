@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   parseGoogleTranslatePayload,
   parseMyMemoryPayload,
+  splitIntoTranslationChunks,
   translateEnHiText,
   validateTranslateInput,
 } from './translateCore.js';
@@ -88,6 +89,38 @@ test('translateEnHiText uses Google primary and falls back to MyMemory when Goog
       'hi'
     ),
     'महाभारत'
+  );
+});
+
+test('splitIntoTranslationChunks splits long synopses along sentence boundaries under 360 chars and never calls phonetic transliteration', async () => {
+  const longSynopsis =
+    'On the sacred plains of Kurukshetra, armies gather for a war that will decide the fate of an entire era. ' +
+    'Torn apart by greed, betrayal, and a rigged game of dice, brothers stand across the battlefield as mortal enemies. ' +
+    'Yet amidst the chaos of chariots and clashing steel, the true turning point lies not in weapons, but in divine wisdom—as Krishna guides Arjuna through doubt, duty, and destiny toward the ultimate triumph of Dharma.';
+
+  const chunks = splitIntoTranslationChunks(longSynopsis, 360);
+  assert.ok(chunks.length >= 2);
+  for (const chunk of chunks) {
+    assert.ok(chunk.length <= 360);
+  }
+
+  const requestedUrls: string[] = [];
+  await assert.rejects(
+    () =>
+      translateEnHiText(
+        { text: longSynopsis, from: 'en', to: 'hi' },
+        (async (url: string | URL | Request) => {
+          requestedUrls.push(String(url));
+          return new Response('rate limited', { status: 429 });
+        }) as typeof fetch
+      ),
+    /temporarily unavailable/i
+  );
+
+  // Verify Google Input Tools phonetic transliteration is NEVER called
+  assert.equal(
+    requestedUrls.some((u) => u.includes('inputtools.google.com')),
+    false
   );
 });
 
