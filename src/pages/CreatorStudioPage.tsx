@@ -27,6 +27,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import { CoverImageUploader } from '../components/CoverImageUploader';
 import { PortraitVideoFrame } from '../components/PortraitVideoFrame';
 import { DriveFolderPicker } from '../components/studio/DriveFolderPicker';
 import { useAudioPlayer } from '../hooks/useAudioPlayer';
@@ -64,6 +65,7 @@ import {
   reorderEpisodeList,
   validateChoicePoint,
 } from '../services/studio/studioAnalytics';
+import { useBilingualAutoTranslate } from '../services/translate/translateService';
 import { getSafeErrorMessage } from '../utils/validation';
 import type {
   ContentLanguage,
@@ -150,6 +152,13 @@ export const CreatorStudioPage: React.FC = () => {
   const [selectedStoryId, setSelectedStoryId] = useState<string>('');
   const [busy, setBusy] = useState(false);
   const [banner, setBanner] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  // Bidirectional English <-> Hindi auto-translation state for Story & Episode modals
+  const {
+    translatingTarget,
+    scheduleTranslation,
+    cancelAll: cancelAllTranslations,
+  } = useBilingualAutoTranslate(500);
 
   // Story modal state
   const [storyModalOpen, setStoryModalOpen] = useState(false);
@@ -383,6 +392,7 @@ export const CreatorStudioPage: React.FC = () => {
   // --- Story CRUD Handlers ---
   const openCreateStory = () => {
     setBanner(null);
+    cancelAllTranslations();
     setStoryForm({
       title: '',
       titleHi: '',
@@ -401,6 +411,7 @@ export const CreatorStudioPage: React.FC = () => {
 
   const openEditStory = (story: Story) => {
     setBanner(null);
+    cancelAllTranslations();
     setStoryForm({
       id: story.id,
       title: story.title,
@@ -421,7 +432,9 @@ export const CreatorStudioPage: React.FC = () => {
   const handleSaveStory = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!profile) return;
-    if (storyForm.title.trim().length < 2 || storyForm.synopsis.trim().length < 5) {
+    const effectiveTitle = storyForm.title.trim() || storyForm.titleHi.trim();
+    const effectiveSynopsis = storyForm.synopsis.trim() || storyForm.synopsisHi.trim();
+    if (effectiveTitle.length < 2 || effectiveSynopsis.length < 5) {
       setBanner({ type: 'error', text: 'Please enter a valid story title and synopsis.' });
       return;
     }
@@ -1413,7 +1426,10 @@ export const CreatorStudioPage: React.FC = () => {
               <button
                 type="button"
                 aria-label={t('common.close')}
-                onClick={() => setStoryModalOpen(false)}
+                onClick={() => {
+                  cancelAllTranslations();
+                  setStoryModalOpen(false);
+                }}
                 className="min-w-[44px] min-h-[44px] rounded-lg bg-[#0B0B0E] border border-white/10 text-[#A39E93] hover:text-[#F5F3EE] flex items-center justify-center shrink-0"
               >
                 <X className="w-4 h-4" />
@@ -1422,23 +1438,50 @@ export const CreatorStudioPage: React.FC = () => {
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="space-y-1.5">
-                <label className="text-xs text-[#A39E93] block">{t('studio.storyTitleEn')}</label>
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs text-[#A39E93] block">{t('studio.storyTitleEn')}</label>
+                  {translatingTarget.storyTitle === 'en' && (
+                    <span className="text-[11px] text-[#E5A93C] inline-flex items-center gap-1">
+                      <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                      Translating…
+                    </span>
+                  )}
+                </div>
                 <input
                   type="text"
-                  required
                   maxLength={140}
                   value={storyForm.title}
-                  onChange={(e) => setStoryForm({ ...storyForm, title: e.target.value })}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setStoryForm((prev) => ({ ...prev, title: nextVal }));
+                    scheduleTranslation('storyTitle', nextVal, 'en', (translated) => {
+                      setStoryForm((prev) => ({ ...prev, titleHi: translated }));
+                    });
+                  }}
                   className="w-full h-11 px-3.5 rounded-xl bg-[#0B0B0E] border border-white/10 text-sm text-[#F5F3EE]"
                 />
               </div>
               <div className="space-y-1.5">
-                <label className="text-xs text-[#A39E93] block">{t('studio.storyTitleHi')}</label>
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs text-[#A39E93] block">{t('studio.storyTitleHi')}</label>
+                  {translatingTarget.storyTitle === 'hi' && (
+                    <span className="text-[11px] text-[#E5A93C] inline-flex items-center gap-1">
+                      <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                      Translating…
+                    </span>
+                  )}
+                </div>
                 <input
                   type="text"
                   maxLength={140}
                   value={storyForm.titleHi}
-                  onChange={(e) => setStoryForm({ ...storyForm, titleHi: e.target.value })}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setStoryForm((prev) => ({ ...prev, titleHi: nextVal }));
+                    scheduleTranslation('storyTitle', nextVal, 'hi', (translated) => {
+                      setStoryForm((prev) => ({ ...prev, title: translated }));
+                    });
+                  }}
                   className="w-full h-11 px-3.5 rounded-xl bg-[#0B0B0E] border border-white/10 text-sm text-[#F5F3EE]"
                 />
               </div>
@@ -1446,23 +1489,50 @@ export const CreatorStudioPage: React.FC = () => {
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="space-y-1.5">
-                <label className="text-xs text-[#A39E93] block">{t('studio.storySynopsisEn')}</label>
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs text-[#A39E93] block">{t('studio.storySynopsisEn')}</label>
+                  {translatingTarget.storySynopsis === 'en' && (
+                    <span className="text-[11px] text-[#E5A93C] inline-flex items-center gap-1">
+                      <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                      Translating…
+                    </span>
+                  )}
+                </div>
                 <textarea
                   rows={3}
-                  required
                   maxLength={1200}
                   value={storyForm.synopsis}
-                  onChange={(e) => setStoryForm({ ...storyForm, synopsis: e.target.value })}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setStoryForm((prev) => ({ ...prev, synopsis: nextVal }));
+                    scheduleTranslation('storySynopsis', nextVal, 'en', (translated) => {
+                      setStoryForm((prev) => ({ ...prev, synopsisHi: translated }));
+                    });
+                  }}
                   className="w-full p-3 rounded-xl bg-[#0B0B0E] border border-white/10 text-sm text-[#F5F3EE]"
                 />
               </div>
               <div className="space-y-1.5">
-                <label className="text-xs text-[#A39E93] block">{t('studio.storySynopsisHi')}</label>
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs text-[#A39E93] block">{t('studio.storySynopsisHi')}</label>
+                  {translatingTarget.storySynopsis === 'hi' && (
+                    <span className="text-[11px] text-[#E5A93C] inline-flex items-center gap-1">
+                      <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                      Translating…
+                    </span>
+                  )}
+                </div>
                 <textarea
                   rows={3}
                   maxLength={1200}
                   value={storyForm.synopsisHi}
-                  onChange={(e) => setStoryForm({ ...storyForm, synopsisHi: e.target.value })}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setStoryForm((prev) => ({ ...prev, synopsisHi: nextVal }));
+                    scheduleTranslation('storySynopsis', nextVal, 'hi', (translated) => {
+                      setStoryForm((prev) => ({ ...prev, synopsis: translated }));
+                    });
+                  }}
                   className="w-full p-3 rounded-xl bg-[#0B0B0E] border border-white/10 text-sm text-[#F5F3EE]"
                 />
               </div>
@@ -1514,7 +1584,7 @@ export const CreatorStudioPage: React.FC = () => {
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="space-y-1.5">
                 <label className="text-xs text-[#A39E93] block">{t('studio.storyCoverTheme')}</label>
                 <select
@@ -1546,19 +1616,14 @@ export const CreatorStudioPage: React.FC = () => {
                   <option value="video">Video</option>
                 </select>
               </div>
-
-              <div className="space-y-1.5">
-                <label className="text-xs text-[#A39E93] block">{t('studio.storyCoverUrl')}</label>
-                <input
-                  type="url"
-                  maxLength={300}
-                  placeholder="https://..."
-                  value={storyForm.coverUrl}
-                  onChange={(e) => setStoryForm({ ...storyForm, coverUrl: e.target.value })}
-                  className="w-full h-11 px-3 rounded-xl bg-[#0B0B0E] border border-white/10 text-sm text-[#F5F3EE]"
-                />
-              </div>
             </div>
+
+            <CoverImageUploader
+              label={t('studio.storyCoverUrl')}
+              value={storyForm.coverUrl}
+              onChange={(nextUrl) => setStoryForm((prev) => ({ ...prev, coverUrl: nextUrl }))}
+              disabled={busy}
+            />
 
             <label className="flex items-center gap-2.5 text-xs text-[#D6D2C9] cursor-pointer">
               <input
@@ -1573,7 +1638,10 @@ export const CreatorStudioPage: React.FC = () => {
             <div className="flex items-center justify-end gap-2.5 pt-2">
               <button
                 type="button"
-                onClick={() => setStoryModalOpen(false)}
+                onClick={() => {
+                  cancelAllTranslations();
+                  setStoryModalOpen(false);
+                }}
                 className="min-h-[44px] px-4 rounded-xl bg-[#1C1C22] text-xs font-medium text-[#F5F3EE]"
               >
                 {t('common.cancel')}
@@ -1700,23 +1768,51 @@ export const CreatorStudioPage: React.FC = () => {
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="space-y-1.5">
-                <label className="text-xs text-[#A39E93] block">{t('studio.epTitleEn')}</label>
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs text-[#A39E93] block">{t('studio.epTitleEn')}</label>
+                  {translatingTarget.episodeTitle === 'en' && (
+                    <span className="text-[11px] text-[#E5A93C] inline-flex items-center gap-1">
+                      <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                      Translating…
+                    </span>
+                  )}
+                </div>
                 <input
                   type="text"
                   required
                   maxLength={160}
                   value={episodeForm.title}
-                  onChange={(e) => setEpisodeForm({ ...episodeForm, title: e.target.value })}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setEpisodeForm((prev) => (prev ? { ...prev, title: nextVal } : prev));
+                    scheduleTranslation('episodeTitle', nextVal, 'en', (translated) => {
+                      setEpisodeForm((prev) => (prev ? { ...prev, titleHi: translated } : prev));
+                    });
+                  }}
                   className="w-full h-11 px-3.5 rounded-xl bg-[#0B0B0E] border border-white/10 text-sm text-[#F5F3EE]"
                 />
               </div>
               <div className="space-y-1.5">
-                <label className="text-xs text-[#A39E93] block">{t('studio.epTitleHi')}</label>
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs text-[#A39E93] block">{t('studio.epTitleHi')}</label>
+                  {translatingTarget.episodeTitle === 'hi' && (
+                    <span className="text-[11px] text-[#E5A93C] inline-flex items-center gap-1">
+                      <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                      Translating…
+                    </span>
+                  )}
+                </div>
                 <input
                   type="text"
                   maxLength={160}
                   value={episodeForm.titleHi}
-                  onChange={(e) => setEpisodeForm({ ...episodeForm, titleHi: e.target.value })}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setEpisodeForm((prev) => (prev ? { ...prev, titleHi: nextVal } : prev));
+                    scheduleTranslation('episodeTitle', nextVal, 'hi', (translated) => {
+                      setEpisodeForm((prev) => (prev ? { ...prev, title: translated } : prev));
+                    });
+                  }}
                   className="w-full h-11 px-3.5 rounded-xl bg-[#0B0B0E] border border-white/10 text-sm text-[#F5F3EE]"
                 />
               </div>
@@ -1724,22 +1820,50 @@ export const CreatorStudioPage: React.FC = () => {
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="space-y-1.5">
-                <label className="text-xs text-[#A39E93] block">{t('studio.epDescEn')}</label>
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs text-[#A39E93] block">{t('studio.epDescEn')}</label>
+                  {translatingTarget.episodeDesc === 'en' && (
+                    <span className="text-[11px] text-[#E5A93C] inline-flex items-center gap-1">
+                      <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                      Translating…
+                    </span>
+                  )}
+                </div>
                 <textarea
                   rows={2}
                   maxLength={600}
                   value={episodeForm.description}
-                  onChange={(e) => setEpisodeForm({ ...episodeForm, description: e.target.value })}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setEpisodeForm((prev) => (prev ? { ...prev, description: nextVal } : prev));
+                    scheduleTranslation('episodeDesc', nextVal, 'en', (translated) => {
+                      setEpisodeForm((prev) => (prev ? { ...prev, descriptionHi: translated } : prev));
+                    });
+                  }}
                   className="w-full p-3 rounded-xl bg-[#0B0B0E] border border-white/10 text-sm text-[#F5F3EE]"
                 />
               </div>
               <div className="space-y-1.5">
-                <label className="text-xs text-[#A39E93] block">{t('studio.epDescHi')}</label>
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs text-[#A39E93] block">{t('studio.epDescHi')}</label>
+                  {translatingTarget.episodeDesc === 'hi' && (
+                    <span className="text-[11px] text-[#E5A93C] inline-flex items-center gap-1">
+                      <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                      Translating…
+                    </span>
+                  )}
+                </div>
                 <textarea
                   rows={2}
                   maxLength={600}
                   value={episodeForm.descriptionHi}
-                  onChange={(e) => setEpisodeForm({ ...episodeForm, descriptionHi: e.target.value })}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setEpisodeForm((prev) => (prev ? { ...prev, descriptionHi: nextVal } : prev));
+                    scheduleTranslation('episodeDesc', nextVal, 'hi', (translated) => {
+                      setEpisodeForm((prev) => (prev ? { ...prev, description: translated } : prev));
+                    });
+                  }}
                   className="w-full p-3 rounded-xl bg-[#0B0B0E] border border-white/10 text-sm text-[#F5F3EE]"
                 />
               </div>

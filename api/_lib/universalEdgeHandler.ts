@@ -64,6 +64,11 @@ import {
   sanitizeMediaContentType,
   validateRangeHeader,
 } from './mediaProxySecurity.js';
+import { translateEnHiText, validateTranslateInput } from './translateCore.js';
+import {
+  decodeBase64ImagePayload,
+  uploadCoverToSupabaseStorage,
+} from './coverUploadCore.js';
 
 export interface UniversalEdgeEnv extends DriveServiceAccountEnv, RazorpayEnv {
   MEDIA_SIGNING_SECRET?: SecretBindingValue;
@@ -2529,6 +2534,152 @@ async function handleAdminCmsEdge(
   }
 }
 
+async function handleTranslateEdge(
+  request: Request,
+  env: UniversalEdgeEnv,
+  cors: Record<string, string>
+): Promise<Response> {
+  if (request.method !== 'POST') {
+    return jsonResponse(
+      { code: 'method_not_allowed', error: 'Use POST /api/translate.' },
+      405,
+      { ...cors, Allow: 'POST' }
+    );
+  }
+
+  const auth = await verifySupabaseJwtEdge(request.headers.get('authorization'), env);
+  if (!auth.ok) {
+    return jsonResponse(
+      {
+        code: auth.code,
+        error: auth.message,
+        ...(auth.banReason ? { banReason: auth.banReason } : {}),
+      },
+      auth.status,
+      cors
+    );
+  }
+
+  let body: unknown = {};
+  try {
+    body = await request.json();
+  } catch {
+    body = {};
+  }
+
+  const parsed = validateTranslateInput(body);
+  if (!parsed.ok) {
+    return jsonResponse({ code: 'invalid_input', error: parsed.error }, 400, cors);
+  }
+
+  try {
+    const result = await translateEnHiText(parsed.value);
+    return jsonResponse(
+      {
+        ok: true,
+        translatedText: result.translatedText,
+        provider: result.provider,
+      },
+      200,
+      cors
+    );
+  } catch (err) {
+    return jsonResponse(
+      {
+        code: 'translation_failed',
+        error: err instanceof Error ? err.message : 'Unable to translate text right now.',
+      },
+      502,
+      cors
+    );
+  }
+}
+
+async function handleMediaUploadCoverEdge(
+  request: Request,
+  env: UniversalEdgeEnv,
+  cors: Record<string, string>
+): Promise<Response> {
+  if (request.method !== 'POST') {
+    return jsonResponse(
+      { code: 'method_not_allowed', error: 'Use POST /api/media/upload-cover.' },
+      405,
+      { ...cors, Allow: 'POST' }
+    );
+  }
+
+  const auth = await verifySupabaseJwtEdge(request.headers.get('authorization'), env, {
+    requireServiceRole: true,
+  });
+  if (!auth.ok) {
+    return jsonResponse(
+      {
+        code: auth.code,
+        error: auth.message,
+        ...(auth.banReason ? { banReason: auth.banReason } : {}),
+      },
+      auth.status,
+      cors
+    );
+  }
+
+  const role = auth.profile?.role ?? 'listener';
+  if (role !== 'creator' && role !== 'admin' && !auth.profile?.admin) {
+    return jsonResponse(
+      {
+        code: 'forbidden',
+        error: 'Creator or Admin privileges are required to upload cover images.',
+      },
+      403,
+      cors
+    );
+  }
+
+  let body: { dataBase64?: unknown } = {};
+  try {
+    body = (await request.json()) as { dataBase64?: unknown };
+  } catch {
+    body = {};
+  }
+
+  const decoded = decodeBase64ImagePayload(
+    typeof body?.dataBase64 === 'string' ? body.dataBase64 : ''
+  );
+  if (!decoded.ok) {
+    return jsonResponse({ code: 'invalid_image', error: decoded.error }, 400, cors);
+  }
+
+  try {
+    const uploaded = await uploadCoverToSupabaseStorage({
+      supabaseUrl: auth.supabaseUrl,
+      serviceRoleKey: auth.serviceRoleKey,
+      uid: auth.uid,
+      bytes: decoded.bytes,
+      mimeType: decoded.mimeType,
+      ext: decoded.ext,
+    });
+    return jsonResponse(
+      {
+        ok: true,
+        url: uploaded.publicUrl,
+        objectPath: uploaded.objectPath,
+        mimeType: decoded.mimeType,
+      },
+      200,
+      cors
+    );
+  } catch (err) {
+    return jsonResponse(
+      {
+        code: 'upload_failed',
+        error: err instanceof Error ? err.message : 'Could not upload cover image.',
+      },
+      502,
+      cors
+    );
+  }
+}
+
 /**
  * Runtime-agnostic Web Fetch API router for Dhruv Tales edge & serverless hosts
  * (Cloudflare Workers, Netlify Functions v2, Deno Deploy, Bun, Fastly, etc.).
@@ -2555,6 +2706,9 @@ export async function handleUniversalEdgeApiRequest(
     });
   }
 
+  if (path === '/api/translate') {
+    return handleTranslateEdge(request, env, cors);
+  }
   if (path === '/api/create-order') {
     return handleCreateOrder(request, env, cors);
   }
@@ -2593,6 +2747,9 @@ export async function handleUniversalEdgeApiRequest(
   }
   if (path === '/api/media/authorize') {
     return handleMediaAuthorizeEdge(request, env, cors);
+  }
+  if (path === '/api/media/upload-cover') {
+    return handleMediaUploadCoverEdge(request, env, cors);
   }
   if (path === '/api/media/stream') {
     return handleProxyStream(request, url, env, cors);

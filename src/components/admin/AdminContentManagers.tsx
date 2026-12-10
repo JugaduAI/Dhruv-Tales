@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import type { User } from '@supabase/supabase-js';
-import { Save, X } from 'lucide-react';
+import { Loader2, Save, X } from 'lucide-react';
+import { CoverImageUploader } from '../CoverImageUploader';
 import type {
   Category,
   ContentLanguage,
@@ -18,6 +19,7 @@ import {
   adminSaveStoryCms,
   adminUpdateUserDisplayName,
 } from '../../services/supabase/adminCmsService';
+import { useBilingualAutoTranslate } from '../../services/translate/translateService';
 
 const COVER_THEMES: CoverTheme[] = [
   'mythology-gold',
@@ -78,11 +80,14 @@ export const AdminStoryEditorModal: React.FC<StoryModalProps> = ({
   const [isInteractive, setIsInteractive] = useState(Boolean(story?.isInteractive));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const { translatingTarget, scheduleTranslation } = useBilingualAutoTranslate(500);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!title.trim() || !synopsis.trim()) {
-      setError('English title and synopsis are required.');
+    const effectiveTitle = title.trim() || titleHi.trim();
+    const effectiveSynopsis = synopsis.trim() || synopsisHi.trim();
+    if (!effectiveTitle || !effectiveSynopsis) {
+      setError('Story title and synopsis are required.');
       return;
     }
     setSaving(true);
@@ -94,10 +99,10 @@ export const AdminStoryEditorModal: React.FC<StoryModalProps> = ({
         actor,
         {
           id: story?.id,
-          title,
-          titleHi: titleHi || title,
-          synopsis,
-          synopsisHi: synopsisHi || synopsis,
+          title: effectiveTitle,
+          titleHi: titleHi.trim() || effectiveTitle,
+          synopsis: effectiveSynopsis,
+          synopsisHi: synopsisHi.trim() || effectiveSynopsis,
           genreId,
           language,
           creatorId,
@@ -147,19 +152,42 @@ export const AdminStoryEditorModal: React.FC<StoryModalProps> = ({
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
           <label className="space-y-1">
-            <span className="text-[#A39E93]">Title (EN) *</span>
+            <span className="text-[#A39E93] flex items-center justify-between gap-2">
+              <span>Title (EN) *</span>
+              {translatingTarget.adminStoryTitle === 'en' && (
+                <span className="text-[11px] text-[#E5A93C] inline-flex items-center gap-1">
+                  <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                  Translating…
+                </span>
+              )}
+            </span>
             <input
-              required
               value={title}
-              onChange={(e) => setTitle(e.target.value)}
+              onChange={(e) => {
+                const nextVal = e.target.value;
+                setTitle(nextVal);
+                scheduleTranslation('adminStoryTitle', nextVal, 'en', setTitleHi);
+              }}
               className="w-full min-h-[38px] px-3 rounded-lg bg-[#0B0B0E] border border-white/12 text-[#F5F3EE]"
             />
           </label>
           <label className="space-y-1">
-            <span className="text-[#A39E93]">Title (HI)</span>
+            <span className="text-[#A39E93] flex items-center justify-between gap-2">
+              <span>Title (HI)</span>
+              {translatingTarget.adminStoryTitle === 'hi' && (
+                <span className="text-[11px] text-[#E5A93C] inline-flex items-center gap-1">
+                  <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                  Translating…
+                </span>
+              )}
+            </span>
             <input
               value={titleHi}
-              onChange={(e) => setTitleHi(e.target.value)}
+              onChange={(e) => {
+                const nextVal = e.target.value;
+                setTitleHi(nextVal);
+                scheduleTranslation('adminStoryTitle', nextVal, 'hi', setTitle);
+              }}
               className="w-full min-h-[38px] px-3 rounded-lg bg-[#0B0B0E] border border-white/12 text-[#F5F3EE]"
             />
           </label>
@@ -167,21 +195,44 @@ export const AdminStoryEditorModal: React.FC<StoryModalProps> = ({
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
           <label className="space-y-1">
-            <span className="text-[#A39E93]">Synopsis (EN) *</span>
+            <span className="text-[#A39E93] flex items-center justify-between gap-2">
+              <span>Synopsis (EN) *</span>
+              {translatingTarget.adminStorySynopsis === 'en' && (
+                <span className="text-[11px] text-[#E5A93C] inline-flex items-center gap-1">
+                  <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                  Translating…
+                </span>
+              )}
+            </span>
             <textarea
-              required
               rows={3}
               value={synopsis}
-              onChange={(e) => setSynopsis(e.target.value)}
+              onChange={(e) => {
+                const nextVal = e.target.value;
+                setSynopsis(nextVal);
+                scheduleTranslation('adminStorySynopsis', nextVal, 'en', setSynopsisHi);
+              }}
               className="w-full p-2.5 rounded-lg bg-[#0B0B0E] border border-white/12 text-[#F5F3EE]"
             />
           </label>
           <label className="space-y-1">
-            <span className="text-[#A39E93]">Synopsis (HI)</span>
+            <span className="text-[#A39E93] flex items-center justify-between gap-2">
+              <span>Synopsis (HI)</span>
+              {translatingTarget.adminStorySynopsis === 'hi' && (
+                <span className="text-[11px] text-[#E5A93C] inline-flex items-center gap-1">
+                  <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                  Translating…
+                </span>
+              )}
+            </span>
             <textarea
               rows={3}
               value={synopsisHi}
-              onChange={(e) => setSynopsisHi(e.target.value)}
+              onChange={(e) => {
+                const nextVal = e.target.value;
+                setSynopsisHi(nextVal);
+                scheduleTranslation('adminStorySynopsis', nextVal, 'hi', setSynopsis);
+              }}
               className="w-full p-2.5 rounded-lg bg-[#0B0B0E] border border-white/12 text-[#F5F3EE]"
             />
           </label>
@@ -265,8 +316,8 @@ export const AdminStoryEditorModal: React.FC<StoryModalProps> = ({
           </label>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-          <label className="space-y-1">
+        <div className="space-y-3 text-xs">
+          <label className="block space-y-1">
             <span className="text-[#A39E93]">Cover Theme</span>
             <select
               value={coverTheme}
@@ -280,16 +331,13 @@ export const AdminStoryEditorModal: React.FC<StoryModalProps> = ({
               ))}
             </select>
           </label>
-          <label className="space-y-1">
-            <span className="text-[#A39E93]">Cover Image URL (optional)</span>
-            <input
-              type="url"
-              value={coverUrl}
-              onChange={(e) => setCoverUrl(e.target.value)}
-              placeholder="https://..."
-              className="w-full min-h-[38px] px-3 rounded-lg bg-[#0B0B0E] border border-white/12 text-[#F5F3EE]"
-            />
-          </label>
+          <CoverImageUploader
+            label="Cover Image (optional)"
+            value={coverUrl}
+            onChange={setCoverUrl}
+            disabled={saving}
+            compact
+          />
         </div>
 
         <div className="flex flex-wrap gap-4 text-xs text-[#D6D2C9] pt-1">
@@ -376,10 +424,12 @@ export const AdminEpisodeEditorModal: React.FC<EpisodeModalProps> = ({
   );
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const { translatingTarget, scheduleTranslation } = useBilingualAutoTranslate(500);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!storyId || !title.trim()) {
+    const effectiveTitle = title.trim() || titleHi.trim();
+    if (!storyId || !effectiveTitle) {
       setError('Story and Episode title are required.');
       return;
     }
@@ -399,10 +449,10 @@ export const AdminEpisodeEditorModal: React.FC<EpisodeModalProps> = ({
           storyId,
           creatorOwnerUid: parentStory?.creatorOwnerUid ?? actor.uid,
           episodeNumber: Math.max(1, Math.floor(Number(episodeNumber) || 1)),
-          title,
-          titleHi: titleHi || title,
-          description,
-          descriptionHi: descriptionHi || description,
+          title: effectiveTitle,
+          titleHi: titleHi.trim() || effectiveTitle,
+          description: description.trim() || descriptionHi.trim(),
+          descriptionHi: descriptionHi.trim() || description.trim(),
           durationSec: Math.max(10, Math.floor(Number(durationSec) || 180)),
           priceCoins: Math.max(0, Math.floor(Number(priceCoins) || 0)),
           provider,
@@ -471,19 +521,42 @@ export const AdminEpisodeEditorModal: React.FC<EpisodeModalProps> = ({
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
           <label className="space-y-1">
-            <span className="text-[#A39E93]">Title (EN) *</span>
+            <span className="text-[#A39E93] flex items-center justify-between gap-2">
+              <span>Title (EN) *</span>
+              {translatingTarget.adminEpTitle === 'en' && (
+                <span className="text-[11px] text-[#E5A93C] inline-flex items-center gap-1">
+                  <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                  Translating…
+                </span>
+              )}
+            </span>
             <input
-              required
               value={title}
-              onChange={(e) => setTitle(e.target.value)}
+              onChange={(e) => {
+                const nextVal = e.target.value;
+                setTitle(nextVal);
+                scheduleTranslation('adminEpTitle', nextVal, 'en', setTitleHi);
+              }}
               className="w-full min-h-[38px] px-3 rounded-lg bg-[#0B0B0E] border border-white/12 text-[#F5F3EE]"
             />
           </label>
           <label className="space-y-1">
-            <span className="text-[#A39E93]">Title (HI)</span>
+            <span className="text-[#A39E93] flex items-center justify-between gap-2">
+              <span>Title (HI)</span>
+              {translatingTarget.adminEpTitle === 'hi' && (
+                <span className="text-[11px] text-[#E5A93C] inline-flex items-center gap-1">
+                  <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                  Translating…
+                </span>
+              )}
+            </span>
             <input
               value={titleHi}
-              onChange={(e) => setTitleHi(e.target.value)}
+              onChange={(e) => {
+                const nextVal = e.target.value;
+                setTitleHi(nextVal);
+                scheduleTranslation('adminEpTitle', nextVal, 'hi', setTitle);
+              }}
               className="w-full min-h-[38px] px-3 rounded-lg bg-[#0B0B0E] border border-white/12 text-[#F5F3EE]"
             />
           </label>
@@ -550,20 +623,44 @@ export const AdminEpisodeEditorModal: React.FC<EpisodeModalProps> = ({
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
           <label className="space-y-1">
-            <span className="text-[#A39E93]">Description (EN)</span>
+            <span className="text-[#A39E93] flex items-center justify-between gap-2">
+              <span>Description (EN)</span>
+              {translatingTarget.adminEpDesc === 'en' && (
+                <span className="text-[11px] text-[#E5A93C] inline-flex items-center gap-1">
+                  <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                  Translating…
+                </span>
+              )}
+            </span>
             <textarea
               rows={2}
               value={description}
-              onChange={(e) => setDescription(e.target.value)}
+              onChange={(e) => {
+                const nextVal = e.target.value;
+                setDescription(nextVal);
+                scheduleTranslation('adminEpDesc', nextVal, 'en', setDescriptionHi);
+              }}
               className="w-full p-2.5 rounded-lg bg-[#0B0B0E] border border-white/12 text-[#F5F3EE]"
             />
           </label>
           <label className="space-y-1">
-            <span className="text-[#A39E93]">Description (HI)</span>
+            <span className="text-[#A39E93] flex items-center justify-between gap-2">
+              <span>Description (HI)</span>
+              {translatingTarget.adminEpDesc === 'hi' && (
+                <span className="text-[11px] text-[#E5A93C] inline-flex items-center gap-1">
+                  <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                  Translating…
+                </span>
+              )}
+            </span>
             <textarea
               rows={2}
               value={descriptionHi}
-              onChange={(e) => setDescriptionHi(e.target.value)}
+              onChange={(e) => {
+                const nextVal = e.target.value;
+                setDescriptionHi(nextVal);
+                scheduleTranslation('adminEpDesc', nextVal, 'hi', setDescription);
+              }}
               className="w-full p-2.5 rounded-lg bg-[#0B0B0E] border border-white/12 text-[#F5F3EE]"
             />
           </label>

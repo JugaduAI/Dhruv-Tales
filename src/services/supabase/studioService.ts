@@ -224,9 +224,9 @@ export async function saveCreatorStoryToFirestore(
 ): Promise<Story> {
   requireConfigured();
   const nowIso = new Date().toISOString();
-  const title = form.title.trim().slice(0, 140);
+  const title = (form.title.trim() || form.titleHi.trim()).slice(0, 140);
   const titleHi = (form.titleHi.trim() || title).slice(0, 140);
-  const synopsis = form.synopsis.trim().slice(0, 1200);
+  const synopsis = (form.synopsis.trim() || form.synopsisHi.trim()).slice(0, 1200);
   const synopsisHi = (form.synopsisHi.trim() || synopsis).slice(0, 1200);
   const isEdit = Boolean(form.id);
   const id = form.id?.trim() || `story-${slugify(title)}-${Date.now().toString(36)}`;

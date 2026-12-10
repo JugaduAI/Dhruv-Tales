@@ -13,6 +13,7 @@ import driveActionHandler from './api/drive/[action]';
 import healthHandler from './api/health';
 import mediaActionHandler from './api/media/[action]';
 import sessionActionHandler from './api/session/[action]';
+import translateHandler from './api/translate';
 import verifyPaymentHandler from './api/verify-payment';
 
 // Load local env files without overriding host-injected environment variables
@@ -25,6 +26,7 @@ const EXACT_API_ROUTES: Record<string, ApiHandler> = {
   '/api/health': healthHandler,
   '/api/auth-callback': authCallbackHandler,
   '/api/create-order': createOrderHandler,
+  '/api/translate': translateHandler,
   '/api/verify-payment': verifyPaymentHandler,
 };
 
@@ -54,7 +56,7 @@ function resolveLocalApiHandler(normalizedPath: string): {
   return null;
 }
 
-const MAX_BODY_BYTES = 1024 * 1024; // 1 MB JSON payload cap
+const MAX_BODY_BYTES = 4 * 1024 * 1024; // 4 MB JSON payload cap (accommodates base64 cover image uploads)
 
 const MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
