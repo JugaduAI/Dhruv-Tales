@@ -67,7 +67,10 @@ import {
   type AdminDashboardBundle,
 } from '../services/supabase/adminService';
 import { formatInr } from '../services/payments/PaymentProvider';
-import { runAdminSessionActionApi } from '../services/session/sessionService';
+import {
+  broadcastAccountUnbanned,
+  runAdminSessionActionApi,
+} from '../services/session/sessionService';
 import { useBilingualAutoTranslate } from '../services/translate/translateService';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import {
@@ -415,6 +418,9 @@ export const AdminDashboardPage: React.FC = () => {
       });
       if (!res.ok) {
         throw new Error(res.error || 'Admin session action requires the backend API server.');
+      }
+      if (action === 'unban') {
+        broadcastAccountUnbanned(target.uid);
       }
       await loadBundle();
       setFeedback({

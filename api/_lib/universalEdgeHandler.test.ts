@@ -590,3 +590,56 @@ test('edge admin routes enforce administrator role and execute pricing/wallet ac
   }
 });
 
+test('edge /api/session/status validates UUID and returns only boolean banned state for live unban auto-refresh', async () => {
+  const origFetch = globalThis.fetch;
+  const targetUid = '33333333-3333-4333-8333-333333333333';
+  const env = {
+    SUPABASE_URL: 'https://demo.supabase.co',
+    SUPABASE_SERVICE_ROLE_KEY: 'service-role-secret',
+  };
+  let isBannedInDb = true;
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes(`/rest/v1/profiles?id=eq.${targetUid}`)) {
+      return new Response(
+        JSON.stringify([{ banned: isBannedInDb, is_disabled: isBannedInDb }]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response('Not Found', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const badRes = await handleUniversalEdgeApiRequest(
+      new Request('https://tales.example.com/api/session/status?uid=not-a-uuid', { method: 'GET' }),
+      env
+    );
+    assert.ok(badRes);
+    assert.equal(badRes.status, 400);
+
+    const bannedRes = await handleUniversalEdgeApiRequest(
+      new Request(`https://tales.example.com/api/session/status?uid=${targetUid}`, { method: 'GET' }),
+      env
+    );
+    assert.ok(bannedRes);
+    assert.equal(bannedRes.status, 200);
+    const bannedBody = (await bannedRes.json()) as Record<string, unknown>;
+    assert.deepEqual(bannedBody, { ok: true, banned: true });
+
+    // Admin unbans user in DB -> status flips immediately to banned: false
+    isBannedInDb = false;
+    const unbannedRes = await handleUniversalEdgeApiRequest(
+      new Request(`https://tales.example.com/api/session/status?uid=${targetUid}`, { method: 'GET' }),
+      env
+    );
+    assert.ok(unbannedRes);
+    assert.equal(unbannedRes.status, 200);
+    const unbannedBody = (await unbannedRes.json()) as Record<string, unknown>;
+    assert.deepEqual(unbannedBody, { ok: true, banned: false });
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+

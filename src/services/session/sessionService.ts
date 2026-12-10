@@ -21,9 +21,12 @@ export interface DeviceInfoSummary {
 const DEVICE_ID_STORAGE_KEY = 'dhruv_tales_device_id_v1';
 const BANNED_NOTICE_STORAGE_KEY = 'dhruv_tales_banned_notice_v1';
 const SESSION_REPLACED_STORAGE_KEY = 'dhruv_tales_session_replaced_v1';
+export const UNBAN_BROADCAST_CHANNEL = 'dhruv_tales_unban_sync';
+export const UNBAN_STORAGE_KEY = 'dhruv_tales_unban_signal_v1';
 
 export interface SessionRegistrationResult {
   status: 'registered' | 'blocked' | 'banned' | 'skipped' | 'error';
+  userId?: string;
   sessionId?: string;
   activeDevice?: ActiveDeviceSession | null;
   activeDeviceLabel?: string;
@@ -36,6 +39,8 @@ export interface SessionRegistrationResult {
 }
 
 export interface BannedNotice {
+  userId?: string | null;
+  warningCount?: number;
   reason: string;
   bannedAt: number;
 }
@@ -89,15 +94,31 @@ export function getCurrentDeviceInfo(): DeviceInfoSummary {
   };
 }
 
-export function savePendingBannedNotice(reason?: string | null): void {
+export function savePendingBannedNotice(
+  reason?: string | null,
+  options?: { userId?: string | null; warningCount?: number }
+): void {
   try {
     const notice: BannedNotice = {
+      userId: options?.userId?.trim() || null,
+      warningCount:
+        typeof options?.warningCount === 'number' && Number.isFinite(options.warningCount)
+          ? Math.max(0, Math.floor(options.warningCount))
+          : 3,
       reason:
         reason?.trim() ||
         'Your account has been suspended by an administrator. Contact support for assistance.',
       bannedAt: Date.now(),
     };
     sessionStorage.setItem(BANNED_NOTICE_STORAGE_KEY, JSON.stringify(notice));
+  } catch {
+    // Ignore restricted frame storage errors
+  }
+}
+
+export function clearPendingBannedNotice(): void {
+  try {
+    sessionStorage.removeItem(BANNED_NOTICE_STORAGE_KEY);
   } catch {
     // Ignore restricted frame storage errors
   }
@@ -111,6 +132,11 @@ export function loadPendingBannedNotice(): BannedNotice | null {
     const parsed = JSON.parse(raw) as Partial<BannedNotice>;
     if (typeof parsed.reason === 'string') {
       return {
+        userId: typeof parsed.userId === 'string' && parsed.userId.trim() ? parsed.userId.trim() : null,
+        warningCount:
+          typeof parsed.warningCount === 'number' && Number.isFinite(parsed.warningCount)
+            ? Math.max(0, Math.floor(parsed.warningCount))
+            : 3,
         reason: parsed.reason,
         bannedAt: typeof parsed.bannedAt === 'number' ? parsed.bannedAt : Date.now(),
       };
@@ -118,6 +144,48 @@ export function loadPendingBannedNotice(): BannedNotice | null {
     return null;
   } catch {
     return null;
+  }
+}
+
+export function broadcastAccountUnbanned(userId: string): void {
+  const cleanUid = userId.trim();
+  if (!cleanUid) return;
+  const payload = { type: 'ACCOUNT_UNBANNED', uid: cleanUid, at: Date.now() };
+  try {
+    if (typeof BroadcastChannel !== 'undefined') {
+      const bc = new BroadcastChannel(UNBAN_BROADCAST_CHANNEL);
+      bc.postMessage(payload);
+      bc.close();
+    }
+  } catch {
+    // Ignore BroadcastChannel errors
+  }
+  try {
+    localStorage.setItem(UNBAN_STORAGE_KEY, JSON.stringify(payload));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export async function checkAccountBanStatus(
+  userId: string
+): Promise<{ checked: boolean; banned: boolean }> {
+  const cleanUid = userId.trim();
+  if (!cleanUid) return { checked: false, banned: true };
+  try {
+    const res = await fetchApiJson<{ ok?: boolean; banned?: boolean }>(
+      `/api/session/status?uid=${encodeURIComponent(cleanUid)}`,
+      {
+        method: 'GET',
+        cache: 'no-store',
+      }
+    );
+    if (res.ok && res.data && typeof res.data.banned === 'boolean') {
+      return { checked: true, banned: res.data.banned };
+    }
+    return { checked: false, banned: true };
+  } catch {
+    return { checked: false, banned: true };
   }
 }
 
@@ -221,6 +289,7 @@ export async function registerDeviceSession(
       clearActiveSessionId();
       return {
         status: 'banned',
+        userId: user.id,
         banned: true,
         warningCount: typeof res.data?.warningCount === 'number' ? res.data.warningCount : 3,
         maxWarnings: typeof res.data?.maxWarnings === 'number' ? res.data.maxWarnings : 3,

@@ -114,12 +114,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
       nextBanned = false;
       nextIsDisabled = false;
       nextBanReason = null;
-      nextWarningCount = 0;
+      nextWarningCount = Math.min(2, warningCountOverride);
       profileUpdate.banned = false;
       profileUpdate.is_disabled = false;
       profileUpdate.banned_at = null;
       profileUpdate.ban_reason = null;
-      profileUpdate.warning_count = 0;
+      profileUpdate.warning_count = nextWarningCount;
       auditAction = 'user_unban';
       sessionEventType = 'admin_unban';
       summary = `Unbanned user ${targetLabel}${reason ? `: ${reason}` : ''}`;
@@ -157,6 +157,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
         },
         { onConflict: 'user_id' }
       );
+    } else if (action === 'unban') {
+      await supabase.from('sessions').delete().eq('user_id', targetUid);
     }
 
     // Best-effort Auth ban/unban via Supabase Admin Auth API

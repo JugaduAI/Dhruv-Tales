@@ -1836,6 +1836,71 @@ async function handleSessionLogoutEdge(
   }
 }
 
+async function handleSessionStatusEdge(
+  request: Request,
+  url: URL,
+  env: UniversalEdgeEnv,
+  cors: Record<string, string>
+): Promise<Response> {
+  if (request.method !== 'GET') {
+    return jsonResponse(
+      { code: 'method_not_allowed', error: 'Use GET /api/session/status.' },
+      405,
+      { ...cors, Allow: 'GET' }
+    );
+  }
+
+  const uid = (url.searchParams.get('uid') || '').trim();
+  if (!isValidUuid(uid)) {
+    return jsonResponse(
+      { code: 'invalid_user', error: 'Valid uid query parameter is required.' },
+      400,
+      cors
+    );
+  }
+
+  const cfg = await resolveEdgeSupabaseConfig(env);
+  if (!cfg.url || !cfg.serviceRoleKey) {
+    return jsonResponse(
+      {
+        ok: false,
+        code: 'server_not_configured',
+        error: 'Supabase server credentials are not configured.',
+      },
+      503,
+      cors
+    );
+  }
+
+  try {
+    const resp = await fetch(
+      `${cfg.url}/rest/v1/profiles?id=eq.${encodeURIComponent(uid)}&select=banned,is_disabled&limit=1`,
+      { headers: supabaseServiceHeaders(cfg.serviceRoleKey) }
+    );
+    if (!resp.ok) {
+      throw new Error(`Supabase status lookup failed (${resp.status})`);
+    }
+    const rows = (await resp.json()) as Array<{ banned?: boolean; is_disabled?: boolean }>;
+    const row = rows[0] ?? null;
+    const banned = Boolean(row?.banned || row?.is_disabled);
+    return jsonResponse(
+      { ok: true, banned },
+      200,
+      { ...cors, 'Cache-Control': 'private, no-store, max-age=0' }
+    );
+  } catch {
+    return jsonResponse(
+      {
+        ok: false,
+        code: 'status_unavailable',
+        error: 'Unable to check account status right now.',
+      },
+      503,
+      cors
+    );
+  }
+}
+
 async function writeEdgeAuditLog(
   supabaseUrl: string,
   serviceRoleKey: string,
@@ -2514,12 +2579,12 @@ async function handleSessionAdminEdge(
       summary = `Banned user ${targetLabel}: ${nextBanReason}`;
     } else if (action === 'unban') {
       nextBanned = false;
-      nextWarningCount = 0;
+      nextWarningCount = Math.min(2, warningCountOverride);
       profileUpdate.banned = false;
       profileUpdate.is_disabled = false;
       profileUpdate.banned_at = null;
       profileUpdate.ban_reason = null;
-      profileUpdate.warning_count = 0;
+      profileUpdate.warning_count = nextWarningCount;
       auditAction = 'user_unban';
       sessionEventType = 'admin_unban';
       summary = `Unbanned user ${targetLabel}${reason ? `: ${reason}` : ''}`;
@@ -2566,6 +2631,14 @@ async function handleSessionAdminEdge(
           updated_at: nowIso,
         }),
       });
+    } else if (action === 'unban') {
+      await fetch(
+        `${admin.supabaseUrl}/rest/v1/sessions?user_id=eq.${encodeURIComponent(targetUid)}`,
+        {
+          method: 'DELETE',
+          headers: supabaseServiceHeaders(admin.serviceRoleKey),
+        }
+      ).catch(() => undefined);
     }
 
     // Best-effort Auth ban/unban via Supabase Admin Auth API
@@ -3090,6 +3163,9 @@ export async function handleUniversalEdgeApiRequest(
   }
   if (path === '/api/session/logout') {
     return handleSessionLogoutEdge(request, env, cors);
+  }
+  if (path === '/api/session/status') {
+    return handleSessionStatusEdge(request, url, env, cors);
   }
   if (path === '/api/session/admin') {
     return handleSessionAdminEdge(request, env, cors);

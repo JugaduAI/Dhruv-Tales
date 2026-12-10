@@ -39,6 +39,8 @@ import {
 } from '../services/payments/PaymentProvider';
 import { RazorpayCheckoutCancelledError } from '../services/payments/razorpayClient';
 import {
+  checkAccountBanStatus,
+  clearPendingBannedNotice,
   isOwnRecentSessionId,
   isSessionRegistrationInFlight,
   loadPendingBannedNotice,
@@ -48,6 +50,8 @@ import {
   savePendingBannedNotice,
   savePendingSessionReplacedNotice,
   sendSessionHeartbeat,
+  UNBAN_BROADCAST_CHANNEL,
+  UNBAN_STORAGE_KEY,
   type SessionReplacedNotice,
 } from '../services/session/sessionService';
 import {
@@ -128,6 +132,7 @@ export interface DeviceWarningState {
 }
 
 export interface AccountBannedState {
+  userId?: string | null;
   warningCount: number;
   banReason: string;
   supportContact: string;
@@ -264,7 +269,8 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
     const pending = loadPendingBannedNotice();
     return pending
       ? {
-          warningCount: 3,
+          userId: pending.userId ?? null,
+          warningCount: pending.warningCount ?? 3,
           banReason: pending.reason,
           supportContact: DEFAULT_SUPPORT_CONTACT,
         }
@@ -352,17 +358,20 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
   );
 
   const triggerBannedNotice = useCallback(
-    (reason?: string | null, warningCount = 3) => {
+    (reason?: string | null, warningCount = 3, userId?: string | null) => {
+      const resolvedUid = userId?.trim() || authUserRef.current?.id || null;
       const msg =
         reason?.trim() ||
         'Your account has been suspended by an administrator. Contact support for assistance.';
-      savePendingBannedNotice(msg);
+      const cleanWarnings = Math.max(0, Math.floor(warningCount));
+      savePendingBannedNotice(msg, { userId: resolvedUid, warningCount: cleanWarnings });
       setDeviceWarning(null);
-      setAccountBanned({
-        warningCount: Math.max(0, Math.floor(warningCount)),
+      setAccountBanned((prev) => ({
+        userId: resolvedUid ?? prev?.userId ?? null,
+        warningCount: cleanWarnings,
         banReason: msg,
         supportContact: DEFAULT_SUPPORT_CONTACT,
-      });
+      }));
       void forceLocalSignOut();
     },
     [forceLocalSignOut]
@@ -375,7 +384,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
       triggerSessionReplaced(message);
     });
     registerAccountBannedHandler((reason) => {
-      triggerBannedNotice(reason);
+      triggerBannedNotice(reason, 3, authUserRef.current?.id ?? null);
     });
     return () => {
       registerSessionReplacedHandler(null);
@@ -383,12 +392,145 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
     };
   }, [triggerSessionReplaced, triggerBannedNotice]);
 
+  // Live unban watcher: as soon as an admin unbans this user, automatically clear
+  // the Account Banned screen and refresh the page cleanly.
+  useEffect(() => {
+    if (!accountBanned) return;
+    const bannedUid = accountBanned.userId?.trim() || '';
+    let triggeredReload = false;
+
+    const handleUnbanned = () => {
+      if (triggeredReload) return;
+      triggeredReload = true;
+      clearPendingBannedNotice();
+      setAccountBanned(null);
+      window.location.reload();
+    };
+
+    const matchesUid = (candidate: unknown) => {
+      if (typeof candidate !== 'string' || !candidate.trim()) return false;
+      return !bannedUid || candidate.trim() === bannedUid;
+    };
+
+    // 1. Instant same-browser cross-tab notification via BroadcastChannel
+    let bc: BroadcastChannel | null = null;
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        bc = new BroadcastChannel(UNBAN_BROADCAST_CHANNEL);
+        bc.onmessage = (event: MessageEvent<{ type?: string; uid?: string }>) => {
+          if (event.data?.type === 'ACCOUNT_UNBANNED' && matchesUid(event.data.uid)) {
+            handleUnbanned();
+          }
+        };
+      }
+    } catch {
+      // Ignore BroadcastChannel errors
+    }
+
+    // 2. Same-browser cross-tab fallback via localStorage event
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== UNBAN_STORAGE_KEY || !event.newValue) return;
+      try {
+        const parsed = JSON.parse(event.newValue) as { type?: string; uid?: string };
+        if (parsed.type === 'ACCOUNT_UNBANNED' && matchesUid(parsed.uid)) {
+          handleUnbanned();
+        }
+      } catch {
+        // Ignore malformed payloads
+      }
+    };
+    window.addEventListener('storage', onStorage);
+
+    // 3. Cross-device live detection via Supabase Realtime + 3s server status check
+    let realtimeChannel: ReturnType<typeof supabase.channel> | null = null;
+    let pollTimer: number | null = null;
+    let initialCheckTimer: number | null = null;
+    let checking = false;
+
+    const pollBanStatus = async () => {
+      if (!bannedUid || triggeredReload || checking) return;
+      checking = true;
+      try {
+        const result = await checkAccountBanStatus(bannedUid);
+        if (result.checked && !result.banned) {
+          handleUnbanned();
+        }
+      } finally {
+        checking = false;
+      }
+    };
+
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void pollBanStatus();
+      }
+    };
+
+    if (bannedUid) {
+      if (isSupabaseConfigured) {
+        realtimeChannel = supabase
+          .channel(`unban-watch-${bannedUid}`)
+          .on(
+            'postgres_changes',
+            {
+              event: 'UPDATE',
+              schema: 'public',
+              table: 'profiles',
+              filter: `id=eq.${bannedUid}`,
+            },
+            (payload) => {
+              const next = payload.new as Record<string, unknown>;
+              if (next.banned === false && next.is_disabled === false) {
+                handleUnbanned();
+              }
+            }
+          )
+          .subscribe();
+      }
+
+      initialCheckTimer = window.setTimeout(() => {
+        void pollBanStatus();
+      }, 1_200);
+
+      pollTimer = window.setInterval(() => {
+        if (document.visibilityState === 'visible') {
+          void pollBanStatus();
+        }
+      }, 3_000);
+
+      window.addEventListener('focus', onFocusOrVisible);
+      document.addEventListener('visibilitychange', onFocusOrVisible);
+    }
+
+    return () => {
+      triggeredReload = true;
+      if (bc) {
+        try {
+          bc.close();
+        } catch {
+          // Ignore close errors
+        }
+      }
+      window.removeEventListener('storage', onStorage);
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+      if (initialCheckTimer !== null) window.clearTimeout(initialCheckTimer);
+      if (pollTimer !== null) window.clearInterval(pollTimer);
+      if (realtimeChannel) {
+        void supabase.removeChannel(realtimeChannel);
+      }
+    };
+  }, [accountBanned]);
+
   useEffect(() => {
     clearLegacyDemoWalletStorage();
   }, []);
 
   const dismissDeviceWarning = useCallback(() => setDeviceWarning(null), []);
-  const dismissAccountBanned = useCallback(() => setAccountBanned(null), []);
+  const dismissAccountBanned = useCallback(() => {
+    clearPendingBannedNotice();
+    setAccountBanned(null);
+  }, []);
   const dismissSessionReplaced = useCallback(() => setSessionReplaced(null), []);
 
   const refreshSiteSettings = useCallback(async () => {
@@ -492,7 +634,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
         });
         if (authSeqRef.current !== seq) return;
         if (regResult.status === 'banned') {
-          triggerBannedNotice(regResult.reason, regResult.warningCount ?? 3);
+          triggerBannedNotice(regResult.reason, regResult.warningCount ?? 3, user.id);
           setAuthReady(true);
           return;
         }
@@ -538,7 +680,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
             }).catch(() => null);
             if (authSeqRef.current !== seq) return;
             if (regResult?.status === 'banned') {
-              triggerBannedNotice(regResult.reason, regResult.warningCount ?? 3);
+              triggerBannedNotice(regResult.reason, regResult.warningCount ?? 3, user.id);
               setAuthReady(true);
               return;
             }
@@ -566,7 +708,11 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
         if (authSeqRef.current !== seq) return;
 
         if (resolvedProfile.banned || resolvedProfile.isDisabled) {
-          triggerBannedNotice(resolvedProfile.banReason);
+          triggerBannedNotice(
+            resolvedProfile.banReason,
+            resolvedProfile.warningCount ?? 3,
+            user.id
+          );
           setAuthReady(true);
           return;
         }
@@ -752,7 +898,11 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
         (payload) => {
           const next = payload.new as Record<string, unknown>;
           if (next.banned === true || next.is_disabled === true) {
-            triggerBannedNotice(typeof next.ban_reason === 'string' ? next.ban_reason : null);
+            triggerBannedNotice(
+              typeof next.ban_reason === 'string' ? next.ban_reason : null,
+              typeof next.warning_count === 'number' ? next.warning_count : 3,
+              authUser.id
+            );
           } else {
             const hasRoleUpdate = typeof next.role === 'string' && next.role.trim().length > 0;
             const nextRole = hasRoleUpdate ? normalizeRole(next.role) : null;
@@ -791,7 +941,8 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
           if (remoteSessionId.startsWith('revoked_ban_')) {
             triggerBannedNotice(
               'Account banned after reaching 3 of 3 concurrent device warnings.',
-              3
+              3,
+              authUser.id
             );
             return;
           }
@@ -1387,7 +1538,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
         () => null
       );
       if (regResult?.status === 'banned') {
-        triggerBannedNotice(regResult.reason);
+        triggerBannedNotice(regResult.reason, regResult.warningCount ?? 3, current.id);
         return;
       }
       if (regResult?.profile) {
@@ -1397,7 +1548,11 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
 
     if (resolvedProfile.banned || resolvedProfile.isDisabled) {
-      triggerBannedNotice(resolvedProfile.banReason);
+      triggerBannedNotice(
+        resolvedProfile.banReason,
+        resolvedProfile.warningCount ?? 3,
+        current.id
+      );
       return;
     }
 

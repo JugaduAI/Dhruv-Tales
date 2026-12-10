@@ -95,7 +95,12 @@ export const SessionEnforcementOverlays: React.FC = () => {
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center justify-end gap-3 pt-1">
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <p className="text-[11px] text-[#A39E93] leading-relaxed">
+              {lang === 'hi'
+                ? 'एडमिन द्वारा अनबैन होते ही यह पेज अपने आप रिफ़्रेश हो जाएगा।'
+                : 'This page refreshes automatically as soon as an admin unbans your account.'}
+            </p>
             <button
               type="button"
               data-testid="account-banned-dismiss-btn"
@@ -103,7 +108,7 @@ export const SessionEnforcementOverlays: React.FC = () => {
                 dismissAccountBanned();
                 navigate('/');
               }}
-              className="min-h-[44px] px-5 rounded-xl bg-[#E5A93C] text-[#0B0B0E] text-xs font-semibold hover:bg-[#F3C669] transition-colors"
+              className="min-h-[44px] px-5 rounded-xl bg-[#E5A93C] text-[#0B0B0E] text-xs font-semibold hover:bg-[#F3C669] transition-colors shrink-0"
             >
               {t('session.returnHomeBtn')}
             </button>
