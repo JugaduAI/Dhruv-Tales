@@ -352,13 +352,14 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
   );
 
   const triggerBannedNotice = useCallback(
-    (reason?: string | null) => {
+    (reason?: string | null, warningCount = 3) => {
       const msg =
         reason?.trim() ||
         'Your account has been suspended by an administrator. Contact support for assistance.';
       savePendingBannedNotice(msg);
+      setDeviceWarning(null);
       setAccountBanned({
-        warningCount: 3,
+        warningCount: Math.max(0, Math.floor(warningCount)),
         banReason: msg,
         supportContact: DEFAULT_SUPPORT_CONTACT,
       });
@@ -491,18 +492,18 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
         });
         if (authSeqRef.current !== seq) return;
         if (regResult.status === 'banned') {
-          triggerBannedNotice(regResult.reason);
+          triggerBannedNotice(regResult.reason, regResult.warningCount ?? 3);
           setAuthReady(true);
           return;
         }
         if (regResult.status === 'blocked') {
           setDeviceWarning({
-            warningCount: 0,
-            maxWarnings: 3,
+            warningCount: regResult.warningCount ?? 1,
+            maxWarnings: regResult.maxWarnings ?? 3,
             activeDeviceLabel: regResult.activeDeviceLabel,
             message:
               regResult.message ||
-              'This account is already active on another device. Sign out there or wait until it becomes inactive.',
+              'This account is already in use on another device. Sign out on that device before signing in here.',
           });
           await forceLocalSignOut();
           setAuthReady(true);
@@ -537,18 +538,18 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
             }).catch(() => null);
             if (authSeqRef.current !== seq) return;
             if (regResult?.status === 'banned') {
-              triggerBannedNotice(regResult.reason);
+              triggerBannedNotice(regResult.reason, regResult.warningCount ?? 3);
               setAuthReady(true);
               return;
             }
             if (regResult?.status === 'blocked') {
               setDeviceWarning({
-                warningCount: 0,
-                maxWarnings: 3,
+                warningCount: regResult.warningCount ?? 1,
+                maxWarnings: regResult.maxWarnings ?? 3,
                 activeDeviceLabel: regResult.activeDeviceLabel,
                 message:
                   regResult.message ||
-                  'This account is already active on another device. Sign out there or wait until it becomes inactive.',
+                  'This account is already in use on another device. Sign out on that device before signing in here.',
               });
               await forceLocalSignOut();
               setAuthReady(true);
@@ -787,6 +788,13 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
           const remoteSessionId = typeof next.session_id === 'string' ? next.session_id.trim() : '';
           const localSessionId = getActiveSessionId();
           if (!remoteSessionId || !localSessionId) return;
+          if (remoteSessionId.startsWith('revoked_ban_')) {
+            triggerBannedNotice(
+              'Account banned after reaching 3 of 3 concurrent device warnings.',
+              3
+            );
+            return;
+          }
           if (remoteSessionId.startsWith('revoked_')) {
             triggerSessionReplaced(
               'Your session was signed out by an administrator. Please sign in again.'

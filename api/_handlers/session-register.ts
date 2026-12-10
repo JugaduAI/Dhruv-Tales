@@ -6,7 +6,10 @@ import {
 } from '../_lib/auth.js';
 import { applyCorsHeaders } from '../_lib/cors.js';
 import { sanitizeDeviceInfo } from '../_lib/dbMappers.js';
-import { checkSingleDeviceConflict } from '../_lib/sessionPresenceCore.js';
+import {
+  checkSingleDeviceConflict,
+  evaluateMultiDeviceStrike,
+} from '../_lib/sessionPresenceCore.js';
 
 function parseBody(req: VercelRequest): Record<string, unknown> {
   if (!req.body) return {};
@@ -32,8 +35,9 @@ function sanitizeSessionId(raw: unknown): string | null {
 /**
  * POST /api/session/register
  * Called after login with a fresh client-generated sessionId + persistent deviceId.
- * Rejects login with 409 DEVICE_ALREADY_ACTIVE if another device is actively interacting,
- * and otherwise registers this device as active in public.sessions.
+ * Enforces strict single-device login with 3-strike warning & auto-ban:
+ * - Strikes 1 & 2: increment warning_count and return 409 DEVICE_ALREADY_ACTIVE (keeping Device 1 active)
+ * - Strike 3: auto-ban account, revoke Device 1 session immediately, and return 403 account_banned
  */
 export default async function handler(req: VercelRequest, res: VercelResponse): Promise<void> {
   if (applyCorsHeaders(req, res)) return;
@@ -63,7 +67,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
 
-    // Enforce strict single-device login: block if a DIFFERENT device is currently active
+    // Enforce strict single-device login: block if a DIFFERENT device holds an active session lock
     const { data: existingSession } = await supabase
       .from('sessions')
       .select('session_id, device_info, updated_at')
@@ -78,23 +82,91 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     });
 
     if (conflict.blocked) {
-      await supabase.from('session_logs').insert({
-        user_id: uid,
-        device_id: deviceId,
-        device_info: { ...baseDeviceInfo, deviceId },
-        event_type: 'violation_warning',
-        warning_count_after: auth.profile.warningCount ?? 0,
-        banned_after: false,
-        note: `Blocked concurrent login from ${baseDeviceInfo.label} while active on ${conflict.activeDeviceLabel ?? 'another device'}.`,
+      const strike = evaluateMultiDeviceStrike({
+        currentWarningCount: auth.profile.warningCount ?? 0,
+        activeDeviceLabel: conflict.activeDeviceLabel,
+        incomingDeviceLabel: baseDeviceInfo.label,
       });
+
+      if (strike.action === 'ban') {
+        const revokedSessionId = `revoked_ban_${crypto.randomUUID()}`;
+        await Promise.all([
+          supabase
+            .from('profiles')
+            .update({
+              warning_count: strike.warningCount,
+              banned: true,
+              is_disabled: true,
+              banned_at: nowIso,
+              ban_reason: strike.banReason,
+              updated_at: nowIso,
+            })
+            .eq('id', uid),
+          supabase.from('sessions').upsert(
+            {
+              user_id: uid,
+              session_id: revokedSessionId,
+              device_info: {
+                label: 'Banned (multi-device violation)',
+                platform: baseDeviceInfo.platform,
+                presence: 'inactive',
+              },
+              updated_at: nowIso,
+            },
+            { onConflict: 'user_id' }
+          ),
+          supabase.from('session_logs').insert({
+            user_id: uid,
+            device_id: deviceId,
+            device_info: { ...baseDeviceInfo, deviceId },
+            event_type: strike.eventType,
+            warning_count_after: strike.warningCount,
+            banned_after: true,
+            note: strike.note,
+          }),
+        ]);
+
+        res.status(403).json({
+          ok: false,
+          status: 'banned',
+          code: 'account_banned',
+          banned: true,
+          warningCount: strike.warningCount,
+          maxWarnings: strike.maxWarnings,
+          reason: strike.banReason,
+          error: strike.banReason,
+        });
+        return;
+      }
+
+      await Promise.all([
+        supabase
+          .from('profiles')
+          .update({
+            warning_count: strike.warningCount,
+            updated_at: nowIso,
+          })
+          .eq('id', uid),
+        supabase.from('session_logs').insert({
+          user_id: uid,
+          device_id: deviceId,
+          device_info: { ...baseDeviceInfo, deviceId },
+          event_type: strike.eventType,
+          warning_count_after: strike.warningCount,
+          banned_after: false,
+          note: strike.note,
+        }),
+      ]);
 
       res.status(409).json({
         ok: false,
         status: 'blocked',
         code: 'DEVICE_ALREADY_ACTIVE',
+        warningCount: strike.warningCount,
+        maxWarnings: strike.maxWarnings,
         activeDeviceLabel: conflict.activeDeviceLabel ?? 'another device',
         lastSeen: conflict.lastSeenMs ?? null,
-        error: `This account is already active on ${conflict.activeDeviceLabel ?? 'another device'}. Sign out on that device or wait until it becomes inactive before signing in here.`,
+        error: strike.message,
       });
       return;
     }

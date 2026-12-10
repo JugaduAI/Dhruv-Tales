@@ -1,6 +1,7 @@
 /**
- * Edge-safe pure logic for strict single-device login enforcement and live
- * user interaction presence (active vs inactive).
+ * Edge-safe pure logic for strict single-device login enforcement,
+ * 3-strike concurrent-device warning & automatic ban progression,
+ * and live user interaction presence (active vs inactive).
  * Zero Node.js built-ins — safe across Cloudflare Workers, Vercel, Node, and browser.
  */
 
@@ -13,10 +14,26 @@ export const USER_INACTIVE_TIMEOUT_MS = 60_000;
 export const SESSION_HEARTBEAT_INTERVAL_MS = 25_000;
 
 /**
- * Fallback staleness window: if a browser crashes or drops offline without sending
- * an inactive beacon, its session automatically transitions to inactive after 90s.
+ * Fallback staleness window for live Admin Panel presence: if a browser crashes or drops
+ * offline without sending an inactive beacon, its status shows inactive after 90s.
  */
 export const ACTIVE_SESSION_STALE_MS = 90_000;
+
+/**
+ * Maximum concurrent-device warnings before automatic account ban.
+ * Strike 1 -> Warning 1 of 3
+ * Strike 2 -> Warning 2 of 3
+ * Strike 3 -> Automatic ban (3 of 3) + immediate revocation of all active sessions
+ */
+export const MAX_MULTI_DEVICE_WARNINGS = 3;
+
+/**
+ * Safety TTL for an unrevoked single-device session lock if a device was abandoned
+ * permanently without ever clicking Sign Out (24 hours).
+ * While within this window, switching tabs or going idle NEVER releases the single-device
+ * lock — only an explicit Sign Out or Admin Force Logout releases it.
+ */
+export const SESSION_LOCK_TTL_MS = 24 * 60 * 60 * 1000;
 
 export interface SessionRowLike {
   session_id?: string | null;
@@ -28,6 +45,16 @@ export interface SingleDeviceConflictResult {
   blocked: boolean;
   activeDeviceLabel?: string;
   lastSeenMs?: number | null;
+}
+
+export interface MultiDeviceStrikeResult {
+  action: 'warn' | 'ban';
+  warningCount: number;
+  maxWarnings: number;
+  eventType: 'violation_warning' | 'violation_ban';
+  message: string;
+  banReason: string | null;
+  note: string;
 }
 
 export interface ComputedUserPresence {
@@ -85,7 +112,8 @@ export function extractSessionLastActivityMs(row: SessionRowLike | null | undefi
 }
 
 /**
- * Returns true if the stored session row represents a live, actively interacting device.
+ * Returns true if the stored session row represents a live, actively interacting device
+ * (used for live Admin Panel Active vs Inactive presence indicators).
  */
 export function isSessionCurrentlyActive(
   row: SessionRowLike | null | undefined,
@@ -102,14 +130,33 @@ export function isSessionCurrentlyActive(
 }
 
 /**
- * Checks whether a new sign-in from `incomingDeviceId` must be blocked because
- * the account is already actively signed in on a DIFFERENT device.
+ * Returns true if the stored session row still holds an unrevoked single-device lock
+ * (independent of whether the user temporarily switched tabs or went idle).
+ */
+export function isSessionLockHeld(
+  row: SessionRowLike | null | undefined,
+  nowMs: number = Date.now()
+): boolean {
+  if (!row || typeof row.session_id !== 'string') return false;
+  const sid = row.session_id.trim();
+  if (!sid || sid.startsWith('revoked_')) return false;
+
+  const lastActivityMs = extractSessionLastActivityMs(row);
+  if (lastActivityMs <= 0) return true;
+  return nowMs - lastActivityMs <= SESSION_LOCK_TTL_MS;
+}
+
+/**
+ * Checks whether a new sign-in from `incomingDeviceId` conflicts with an existing
+ * signed-in session on a DIFFERENT device.
  *
- * - Same `deviceId` (page reload, token refresh, or re-login on the same browser) is ALWAYS allowed.
- * - Different `deviceId` while the other device is actively interacting (heartbeat within 90s and
- *   not marked inactive) is BLOCKED (`blocked: true`).
- * - Once the first device logs out OR becomes inactive (idle >= 60s / tab hidden / closed),
- *   a new device is allowed to sign in, and the old session ID is superseded.
+ * - Same `sessionId` or same `deviceId` (reload, token refresh, or re-login on the
+ *   same browser) is ALWAYS allowed and never counts as a multi-device violation.
+ * - Different `deviceId` while another device holds an unrevoked session (even if
+ *   that tab is currently in the background or idle) is BLOCKED (`blocked: true`),
+ *   triggering a warning strike and auto-ban on the 3rd violation.
+ * - Clean Sign Out (`/api/session/logout`) or Admin Force Logout (`revoked_*`)
+ *   releases the lock so switching devices cleanly never triggers a warning.
  */
 export function checkSingleDeviceConflict(params: {
   existingSession: SessionRowLike | null | undefined;
@@ -137,7 +184,7 @@ export function checkSingleDeviceConflict(params: {
     return { blocked: false };
   }
 
-  if (isSessionCurrentlyActive(existingSession, nowMs)) {
+  if (isSessionLockHeld(existingSession, nowMs)) {
     return {
       blocked: true,
       activeDeviceLabel: extractSessionDeviceLabel(existingSession),
@@ -146,6 +193,80 @@ export function checkSingleDeviceConflict(params: {
   }
 
   return { blocked: false };
+}
+
+/**
+ * Pure 3-strike multi-device violation state machine:
+ * - Strike 1 -> warn (1 of 3)
+ * - Strike 2 -> warn (2 of 3)
+ * - Strike 3+ -> auto-ban (3 of 3) and revoke all active sessions
+ */
+export function evaluateMultiDeviceStrike(params: {
+  currentWarningCount?: number | null;
+  maxWarnings?: number;
+  activeDeviceLabel?: string | null;
+  incomingDeviceLabel?: string | null;
+}): MultiDeviceStrikeResult {
+  const maxWarnings = Math.max(1, Math.floor(params.maxWarnings ?? MAX_MULTI_DEVICE_WARNINGS));
+  const rawCurrent =
+    typeof params.currentWarningCount === 'number' && Number.isFinite(params.currentWarningCount)
+      ? Math.max(0, Math.floor(params.currentWarningCount))
+      : 0;
+  const nextWarningCount = rawCurrent + 1;
+  const activeLabel = params.activeDeviceLabel?.trim() || 'another device';
+  const incomingLabel = params.incomingDeviceLabel?.trim() || 'another device';
+
+  if (nextWarningCount >= maxWarnings) {
+    const banReason = `Account banned after reaching ${nextWarningCount} of ${maxWarnings} concurrent device warnings.`;
+    return {
+      action: 'ban',
+      warningCount: nextWarningCount,
+      maxWarnings,
+      eventType: 'violation_ban',
+      message: banReason,
+      banReason,
+      note: `Auto-banned after ${nextWarningCount}/${maxWarnings} concurrent login attempts (${incomingLabel} while signed in on ${activeLabel}).`,
+    };
+  }
+
+  return {
+    action: 'warn',
+    warningCount: nextWarningCount,
+    maxWarnings,
+    eventType: 'violation_warning',
+    message: `Warning ${nextWarningCount} of ${maxWarnings}: this account is already in use on another device (${activeLabel}).`,
+    banReason: null,
+    note: `Warning ${nextWarningCount}/${maxWarnings}: blocked concurrent login from ${incomingLabel} while signed in on ${activeLabel}.`,
+  };
+}
+
+/**
+ * Verifies that a logout caller actually owns the stored `public.sessions` row before
+ * deleting it, preventing a blocked secondary device from releasing Device 1's lock.
+ */
+export function doesLogoutOwnSession(params: {
+  existingSession: SessionRowLike | null | undefined;
+  requestedSessionId?: string | null;
+  requestedDeviceId?: string | null;
+}): boolean {
+  const { existingSession, requestedSessionId, requestedDeviceId } = params;
+  if (!existingSession || typeof existingSession.session_id !== 'string') {
+    return false;
+  }
+  const existingSid = existingSession.session_id.trim();
+  if (!existingSid || existingSid.startsWith('revoked_')) {
+    return false;
+  }
+  const cleanSid = typeof requestedSessionId === 'string' ? requestedSessionId.trim() : '';
+  if (cleanSid && existingSid === cleanSid) {
+    return true;
+  }
+  const cleanDeviceId = typeof requestedDeviceId === 'string' ? requestedDeviceId.trim() : '';
+  const existingDeviceId = extractSessionDeviceId(existingSession);
+  if (cleanDeviceId && existingDeviceId && cleanDeviceId === existingDeviceId) {
+    return true;
+  }
+  return false;
 }
 
 /**

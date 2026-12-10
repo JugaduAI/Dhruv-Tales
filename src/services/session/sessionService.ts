@@ -29,6 +29,7 @@ export interface SessionRegistrationResult {
   activeDeviceLabel?: string;
   profile?: UserProfile | null;
   warningCount?: number;
+  maxWarnings?: number;
   banned?: boolean;
   reason?: string | null;
   message?: string;
@@ -201,6 +202,8 @@ export async function registerDeviceSession(
       activeDevice?: ActiveDeviceSession;
       activeDeviceLabel?: string;
       profile?: UserProfile;
+      warningCount?: number;
+      maxWarnings?: number;
       code?: string;
       reason?: string;
       error?: string;
@@ -215,9 +218,12 @@ export async function registerDeviceSession(
     });
 
     if (res.status === 403 && res.code === 'account_banned') {
+      clearActiveSessionId();
       return {
         status: 'banned',
         banned: true,
+        warningCount: typeof res.data?.warningCount === 'number' ? res.data.warningCount : 3,
+        maxWarnings: typeof res.data?.maxWarnings === 'number' ? res.data.maxWarnings : 3,
         reason: res.data?.reason ?? res.error ?? null,
       };
     }
@@ -226,6 +232,8 @@ export async function registerDeviceSession(
       clearActiveSessionId();
       return {
         status: 'blocked',
+        warningCount: typeof res.data?.warningCount === 'number' ? res.data.warningCount : 1,
+        maxWarnings: typeof res.data?.maxWarnings === 'number' ? res.data.maxWarnings : 3,
         activeDeviceLabel: res.data?.activeDeviceLabel ?? 'another device',
         message:
           res.data?.error ??

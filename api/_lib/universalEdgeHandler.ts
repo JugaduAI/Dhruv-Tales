@@ -43,6 +43,8 @@ import {
 } from './siteSettingsPure.js';
 import {
   checkSingleDeviceConflict,
+  doesLogoutOwnSession,
+  evaluateMultiDeviceStrike,
 } from './sessionPresenceCore.js';
 import {
   DEFAULT_COIN_PACKAGES,
@@ -1438,31 +1440,127 @@ async function handleSessionRegisterEdge(
     });
 
     if (conflict.blocked) {
-      await fetch(`${authCheck.supabaseUrl}/rest/v1/session_logs`, {
-        method: 'POST',
-        headers: supabaseServiceHeaders(authCheck.serviceRoleKey, {
-          'Content-Type': 'application/json',
-          Prefer: 'return=minimal',
-        }),
-        body: JSON.stringify({
-          user_id: authCheck.uid,
-          device_id: deviceId,
-          device_info: { ...baseDeviceInfo, deviceId },
-          event_type: 'violation_warning',
-          warning_count_after: authCheck.profile?.warningCount ?? 0,
-          banned_after: false,
-          note: `Blocked concurrent login from ${baseDeviceInfo.label} while active on ${conflict.activeDeviceLabel ?? 'another device'}.`,
-        }),
-      }).catch(() => undefined);
+      const strike = evaluateMultiDeviceStrike({
+        currentWarningCount: authCheck.profile?.warningCount ?? 0,
+        activeDeviceLabel: conflict.activeDeviceLabel,
+        incomingDeviceLabel: baseDeviceInfo.label,
+      });
+
+      if (strike.action === 'ban') {
+        const revokedSessionId = `revoked_ban_${crypto.randomUUID()}`;
+        await Promise.all([
+          fetch(
+            `${authCheck.supabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(authCheck.uid)}`,
+            {
+              method: 'PATCH',
+              headers: supabaseServiceHeaders(authCheck.serviceRoleKey, {
+                'Content-Type': 'application/json',
+                Prefer: 'return=minimal',
+              }),
+              body: JSON.stringify({
+                warning_count: strike.warningCount,
+                banned: true,
+                is_disabled: true,
+                banned_at: nowIso,
+                ban_reason: strike.banReason,
+                updated_at: nowIso,
+              }),
+            }
+          ),
+          fetch(`${authCheck.supabaseUrl}/rest/v1/sessions?on_conflict=user_id`, {
+            method: 'POST',
+            headers: supabaseServiceHeaders(authCheck.serviceRoleKey, {
+              'Content-Type': 'application/json',
+              Prefer: 'resolution=merge-duplicates,return=minimal',
+            }),
+            body: JSON.stringify({
+              user_id: authCheck.uid,
+              session_id: revokedSessionId,
+              device_info: {
+                label: 'Banned (multi-device violation)',
+                platform: baseDeviceInfo.platform,
+                presence: 'inactive',
+              },
+              updated_at: nowIso,
+            }),
+          }),
+          fetch(`${authCheck.supabaseUrl}/rest/v1/session_logs`, {
+            method: 'POST',
+            headers: supabaseServiceHeaders(authCheck.serviceRoleKey, {
+              'Content-Type': 'application/json',
+              Prefer: 'return=minimal',
+            }),
+            body: JSON.stringify({
+              user_id: authCheck.uid,
+              device_id: deviceId,
+              device_info: { ...baseDeviceInfo, deviceId },
+              event_type: strike.eventType,
+              warning_count_after: strike.warningCount,
+              banned_after: true,
+              note: strike.note,
+            }),
+          }).catch(() => undefined),
+        ]);
+
+        return jsonResponse(
+          {
+            ok: false,
+            status: 'banned',
+            code: 'account_banned',
+            banned: true,
+            warningCount: strike.warningCount,
+            maxWarnings: strike.maxWarnings,
+            reason: strike.banReason,
+            error: strike.banReason,
+          },
+          403,
+          cors
+        );
+      }
+
+      await Promise.all([
+        fetch(
+          `${authCheck.supabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(authCheck.uid)}`,
+          {
+            method: 'PATCH',
+            headers: supabaseServiceHeaders(authCheck.serviceRoleKey, {
+              'Content-Type': 'application/json',
+              Prefer: 'return=minimal',
+            }),
+            body: JSON.stringify({
+              warning_count: strike.warningCount,
+              updated_at: nowIso,
+            }),
+          }
+        ),
+        fetch(`${authCheck.supabaseUrl}/rest/v1/session_logs`, {
+          method: 'POST',
+          headers: supabaseServiceHeaders(authCheck.serviceRoleKey, {
+            'Content-Type': 'application/json',
+            Prefer: 'return=minimal',
+          }),
+          body: JSON.stringify({
+            user_id: authCheck.uid,
+            device_id: deviceId,
+            device_info: { ...baseDeviceInfo, deviceId },
+            event_type: strike.eventType,
+            warning_count_after: strike.warningCount,
+            banned_after: false,
+            note: strike.note,
+          }),
+        }).catch(() => undefined),
+      ]);
 
       return jsonResponse(
         {
           ok: false,
           status: 'blocked',
           code: 'DEVICE_ALREADY_ACTIVE',
+          warningCount: strike.warningCount,
+          maxWarnings: strike.maxWarnings,
           activeDeviceLabel: conflict.activeDeviceLabel ?? 'another device',
           lastSeen: conflict.lastSeenMs ?? null,
-          error: `This account is already active on ${conflict.activeDeviceLabel ?? 'another device'}. Sign out on that device or wait until it becomes inactive before signing in here.`,
+          error: strike.message,
         },
         409,
         cors
@@ -1691,17 +1789,50 @@ async function handleSessionLogoutEdge(
     return jsonResponse({ code: authCheck.code, error: authCheck.message }, authCheck.status, cors);
   }
 
+  let body: Record<string, unknown> = {};
   try {
-    await fetch(
-      `${authCheck.supabaseUrl}/rest/v1/sessions?user_id=eq.${encodeURIComponent(authCheck.uid)}`,
-      {
-        method: 'DELETE',
-        headers: supabaseServiceHeaders(authCheck.serviceRoleKey),
-      }
-    );
-    return jsonResponse({ ok: true, status: 'logged_out' }, 200, cors);
+    body = (await request.json()) as Record<string, unknown>;
   } catch {
-    return jsonResponse({ ok: true, status: 'logged_out' }, 200, cors);
+    body = {};
+  }
+  const requestedSessionId =
+    (typeof body.sessionId === 'string' && body.sessionId.trim()) ||
+    request.headers.get('x-session-id')?.trim() ||
+    null;
+  const requestedDeviceId =
+    typeof body.deviceId === 'string' && body.deviceId.trim() ? body.deviceId.trim() : null;
+
+  try {
+    const existingRes = await fetch(
+      `${authCheck.supabaseUrl}/rest/v1/sessions?user_id=eq.${encodeURIComponent(authCheck.uid)}&select=session_id,device_info&limit=1`,
+      { headers: supabaseServiceHeaders(authCheck.serviceRoleKey) }
+    );
+    const existingRows = existingRes.ok
+      ? ((await existingRes.json()) as Array<Record<string, unknown>>)
+      : [];
+    const existingSession = existingRows[0] ?? null;
+
+    let clearedActiveDevice = false;
+    if (
+      doesLogoutOwnSession({
+        existingSession,
+        requestedSessionId,
+        requestedDeviceId,
+      })
+    ) {
+      await fetch(
+        `${authCheck.supabaseUrl}/rest/v1/sessions?user_id=eq.${encodeURIComponent(authCheck.uid)}`,
+        {
+          method: 'DELETE',
+          headers: supabaseServiceHeaders(authCheck.serviceRoleKey),
+        }
+      );
+      clearedActiveDevice = true;
+    }
+
+    return jsonResponse({ ok: true, status: 'logged_out', clearedActiveDevice }, 200, cors);
+  } catch {
+    return jsonResponse({ ok: true, status: 'logged_out', clearedActiveDevice: false }, 200, cors);
   }
 }
 

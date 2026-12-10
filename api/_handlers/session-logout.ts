@@ -1,6 +1,7 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { requireAuth, sendAuthErrorResponse } from '../_lib/auth.js';
 import { applyCorsHeaders } from '../_lib/cors.js';
+import { doesLogoutOwnSession } from '../_lib/sessionPresenceCore.js';
 
 function parseBody(req: VercelRequest): Record<string, unknown> {
   if (!req.body) return {};
@@ -31,20 +32,23 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     const requestedSessionId =
       typeof body.sessionId === 'string' && body.sessionId.trim()
         ? body.sessionId.trim()
-        : typeof body.deviceId === 'string' && body.deviceId.trim()
-          ? body.deviceId.trim()
-          : auth.sessionId;
+        : auth.sessionId;
+    const requestedDeviceId =
+      typeof body.deviceId === 'string' && body.deviceId.trim() ? body.deviceId.trim() : null;
 
     const { data: existingSession } = await supabase
       .from('sessions')
-      .select('session_id')
+      .select('session_id, device_info')
       .eq('user_id', uid)
       .maybeSingle();
 
     let clearedActiveDevice = false;
     if (
-      existingSession &&
-      (!requestedSessionId || existingSession.session_id === requestedSessionId)
+      doesLogoutOwnSession({
+        existingSession: existingSession as Record<string, unknown> | null,
+        requestedSessionId,
+        requestedDeviceId,
+      })
     ) {
       await supabase.from('sessions').delete().eq('user_id', uid);
       clearedActiveDevice = true;

@@ -2,8 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   ACTIVE_SESSION_STALE_MS,
+  MAX_MULTI_DEVICE_WARNINGS,
+  SESSION_LOCK_TTL_MS,
   checkSingleDeviceConflict,
   computeUserPresence,
+  doesLogoutOwnSession,
+  evaluateMultiDeviceStrike,
   formatRelativeLastSeen,
   isSessionCurrentlyActive,
 } from './sessionPresenceCore.js';
@@ -32,6 +36,34 @@ test('blocks second device login while first device is actively interacting', ()
   assert.equal(result.activeDeviceLabel, 'Chrome on Windows');
 });
 
+test('still blocks second device login even when first device tab is hidden or idle (presence=inactive)', () => {
+  const now = 1_750_000_000_000;
+  const existingSession = {
+    session_id: 'sess-device-1',
+    device_info: {
+      label: 'Safari on iOS',
+      deviceId: 'dev_alpha_111',
+      presence: 'inactive',
+      lastInteractionAt: now - 10_000,
+    },
+    updated_at: new Date(now - 10_000).toISOString(),
+  };
+
+  // Live admin presence accurately shows inactive...
+  assert.equal(isSessionCurrentlyActive(existingSession, now), false);
+
+  // ...while the unrevoked single-device lock STILL blocks a second device!
+  const result = checkSingleDeviceConflict({
+    existingSession,
+    incomingDeviceId: 'dev_beta_222',
+    incomingSessionId: 'sess-device-2',
+    nowMs: now,
+  });
+
+  assert.equal(result.blocked, true);
+  assert.equal(result.activeDeviceLabel, 'Safari on iOS');
+});
+
 test('never self-blocks reloads or re-login on the same deviceId', () => {
   const now = 1_750_000_000_000;
   const existingSession = {
@@ -55,43 +87,18 @@ test('never self-blocks reloads or re-login on the same deviceId', () => {
   assert.equal(result.blocked, false);
 });
 
-test('allows second device login once first device is explicitly marked inactive', () => {
+test('allows second device login once abandoned session exceeds 24h lock TTL', () => {
   const now = 1_750_000_000_000;
-  const existingSession = {
-    session_id: 'sess-device-1',
-    device_info: {
-      label: 'Safari on iOS',
-      deviceId: 'dev_alpha_111',
-      presence: 'inactive',
-      lastInteractionAt: now - 10_000,
-    },
-    updated_at: new Date(now - 10_000).toISOString(),
-  };
-
-  assert.equal(isSessionCurrentlyActive(existingSession, now), false);
-
-  const result = checkSingleDeviceConflict({
-    existingSession,
-    incomingDeviceId: 'dev_beta_222',
-    incomingSessionId: 'sess-device-2',
-    nowMs: now,
-  });
-
-  assert.equal(result.blocked, false);
-});
-
-test('allows second device login once first device heartbeat expires past staleness threshold', () => {
-  const now = 1_750_000_000_000;
-  const staleTime = now - ACTIVE_SESSION_STALE_MS - 5_000;
+  const expiredTime = now - SESSION_LOCK_TTL_MS - 60_000;
   const existingSession = {
     session_id: 'sess-device-1',
     device_info: {
       label: 'Firefox on Linux',
       deviceId: 'dev_alpha_111',
-      presence: 'active',
-      lastInteractionAt: staleTime,
+      presence: 'inactive',
+      lastInteractionAt: expiredTime,
     },
-    updated_at: new Date(staleTime).toISOString(),
+    updated_at: new Date(expiredTime).toISOString(),
   };
 
   assert.equal(isSessionCurrentlyActive(existingSession, now), false);
@@ -124,6 +131,80 @@ test('allows login when existing session was revoked by logout or admin force lo
     nowMs: now,
   });
   assert.equal(result.blocked, false);
+});
+
+test('evaluateMultiDeviceStrike warns on strikes 1 & 2 and auto-bans on strike 3', () => {
+  const s1 = evaluateMultiDeviceStrike({
+    currentWarningCount: 0,
+    activeDeviceLabel: 'Chrome on Windows',
+    incomingDeviceLabel: 'Safari on iOS',
+  });
+  assert.equal(s1.action, 'warn');
+  assert.equal(s1.warningCount, 1);
+  assert.equal(s1.maxWarnings, MAX_MULTI_DEVICE_WARNINGS);
+  assert.equal(s1.eventType, 'violation_warning');
+  assert.equal(s1.banReason, null);
+  assert.match(s1.message, /Warning 1 of 3/);
+
+  const s2 = evaluateMultiDeviceStrike({
+    currentWarningCount: 1,
+    activeDeviceLabel: 'Chrome on Windows',
+    incomingDeviceLabel: 'Safari on iOS',
+  });
+  assert.equal(s2.action, 'warn');
+  assert.equal(s2.warningCount, 2);
+  assert.equal(s2.eventType, 'violation_warning');
+  assert.match(s2.message, /Warning 2 of 3/);
+
+  const s3 = evaluateMultiDeviceStrike({
+    currentWarningCount: 2,
+    activeDeviceLabel: 'Chrome on Windows',
+    incomingDeviceLabel: 'Safari on iOS',
+  });
+  assert.equal(s3.action, 'ban');
+  assert.equal(s3.warningCount, 3);
+  assert.equal(s3.eventType, 'violation_ban');
+  assert.ok(s3.banReason && s3.banReason.includes('3 of 3'));
+});
+
+test('doesLogoutOwnSession only allows the owning device/session to release the lock', () => {
+  const existingSession = {
+    session_id: 'sess-device-1',
+    device_info: { deviceId: 'dev_alpha_111', label: 'Chrome on Windows' },
+  };
+
+  assert.equal(
+    doesLogoutOwnSession({
+      existingSession,
+      requestedSessionId: 'sess-device-1',
+      requestedDeviceId: 'dev_other',
+    }),
+    true
+  );
+  assert.equal(
+    doesLogoutOwnSession({
+      existingSession,
+      requestedSessionId: 'sess-other',
+      requestedDeviceId: 'dev_alpha_111',
+    }),
+    true
+  );
+  assert.equal(
+    doesLogoutOwnSession({
+      existingSession,
+      requestedSessionId: 'sess-device-2',
+      requestedDeviceId: 'dev_beta_222',
+    }),
+    false
+  );
+  assert.equal(
+    doesLogoutOwnSession({
+      existingSession,
+      requestedSessionId: '',
+      requestedDeviceId: '',
+    }),
+    false
+  );
 });
 
 test('computeUserPresence reports active for recent interacting session and inactive when idle/stale', () => {
