@@ -238,6 +238,9 @@ export function mapStoryRow(row: DbRow): Story {
     isDeleted: Boolean(row.is_deleted),
     deletedAt: row.deleted_at ? toMillis(row.deleted_at, 0) || null : null,
     deletedByUid: typeof row.deleted_by_uid === 'string' ? row.deleted_by_uid : null,
+    ...(parseMediaRef(row.trailer_media_ref)
+      ? { trailerMediaRef: parseMediaRef(row.trailer_media_ref) }
+      : {}),
     publishedAt: toIsoString(row.published_at),
     createdAt: row.created_at ? toIsoString(row.created_at) : undefined,
     updatedAt: row.updated_at ? toIsoString(row.updated_at) : undefined,

@@ -238,9 +238,11 @@ export async function fetchApiJson<T = Record<string, unknown>>(
       notifySessionReplaced(error);
     } else if (response.status === 403 && code === 'account_banned') {
       const reason =
-        typeof parsed.reason === 'string' && parsed.reason.trim()
-          ? parsed.reason.trim()
-          : error ?? null;
+        typeof parsed.banReason === 'string' && parsed.banReason.trim()
+          ? parsed.banReason.trim()
+          : typeof parsed.reason === 'string' && parsed.reason.trim()
+            ? parsed.reason.trim()
+            : error ?? null;
       notifyAccountBanned(reason);
     }
 

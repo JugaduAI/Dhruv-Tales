@@ -755,5 +755,82 @@ input[type="range"].dt-trailer-slider:hover::-webkit-slider-thumb {
   transform: scale(1.22);
 }
 
+/* ============================================================================
+   IDLE PLAYBACK: SUBTLE AMBIENT CINEMATIC PARTICLE OVERLAYS
+   ============================================================================ */
+
+@keyframes dtIdleParticleDriftA {
+  0% {
+    transform: translate3d(0px, 14px, 0) scale(0.75);
+    opacity: 0;
+  }
+  20% {
+    opacity: 0.58;
+  }
+  55% {
+    transform: translate3d(12px, -22px, 0) scale(1.1);
+    opacity: 0.72;
+  }
+  85% {
+    opacity: 0.35;
+  }
+  100% {
+    transform: translate3d(-6px, -48px, 0) scale(0.8);
+    opacity: 0;
+  }
+}
+
+@keyframes dtIdleParticleDriftB {
+  0% {
+    transform: translate3d(0px, 10px, 0) scale(0.85);
+    opacity: 0;
+  }
+  25% {
+    opacity: 0.48;
+  }
+  60% {
+    transform: translate3d(-14px, -26px, 0) scale(1.2);
+    opacity: 0.65;
+  }
+  100% {
+    transform: translate3d(8px, -54px, 0) scale(0.75);
+    opacity: 0;
+  }
+}
+
+@keyframes dtIdleParticleDriftC {
+  0% {
+    transform: translate3d(0px, 8px, 0) scale(0.7);
+    opacity: 0;
+  }
+  30% {
+    opacity: 0.52;
+  }
+  65% {
+    transform: translate3d(16px, -16px, 0) scale(1.05);
+    opacity: 0.68;
+  }
+  100% {
+    transform: translate3d(-10px, -42px, 0) scale(0.7);
+    opacity: 0;
+  }
+}
+
+.dt-idle-particle-a {
+  animation: dtIdleParticleDriftA 10s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.dt-idle-particle-b {
+  animation: dtIdleParticleDriftB 11.5s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.dt-idle-particle-c {
+  animation: dtIdleParticleDriftC 9.5s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+
 
 

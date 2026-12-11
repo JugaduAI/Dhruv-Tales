@@ -7,6 +7,7 @@ import { useAudioPlayer } from '../hooks/useAudioPlayer';
 import { useAppData } from '../hooks/useAuthAndActivity';
 import { useLanguage } from '../hooks/useLanguage';
 import { formatDuration } from '../services/access/episodeAccess';
+import { extractEpisodeIdFromBookmarkTarget } from '../utils/shortsReelLogic';
 import type { Category } from '../types';
 
 type LibraryTab = 'history' | 'bookmarks' | 'favorites' | 'following' | 'unlocks';
@@ -44,12 +45,32 @@ export const LibraryPage: React.FC = () => {
     return stories.filter((s) => ids.has(s.id));
   }, [bookmarks, stories]);
 
+  const savedEpisodes = useMemo(() => {
+    const epIds = new Set(
+      bookmarks
+        .filter((b) => b.targetType === 'story_bookmark')
+        .map((b) => extractEpisodeIdFromBookmarkTarget(b.targetId))
+        .filter((id): id is string => Boolean(id))
+    );
+    return episodes.filter((ep) => epIds.has(ep.id));
+  }, [bookmarks, episodes]);
+
   const favoriteStories = useMemo(() => {
     const ids = new Set(
       bookmarks.filter((b) => b.targetType === 'story_favorite').map((b) => b.targetId)
     );
     return stories.filter((s) => ids.has(s.id));
   }, [bookmarks, stories]);
+
+  const likedEpisodes = useMemo(() => {
+    const epIds = new Set(
+      bookmarks
+        .filter((b) => b.targetType === 'story_favorite')
+        .map((b) => extractEpisodeIdFromBookmarkTarget(b.targetId))
+        .filter((id): id is string => Boolean(id))
+    );
+    return episodes.filter((ep) => epIds.has(ep.id));
+  }, [bookmarks, episodes]);
 
   const followedCreators = useMemo(() => {
     const ids = new Set(
@@ -60,8 +81,16 @@ export const LibraryPage: React.FC = () => {
 
   const tabs: { id: LibraryTab; label: string; count: number }[] = [
     { id: 'history', label: t('library.tabHistory'), count: history.length },
-    { id: 'bookmarks', label: t('library.tabBookmarks'), count: bookmarkedStories.length },
-    { id: 'favorites', label: t('library.tabFavorites'), count: favoriteStories.length },
+    {
+      id: 'bookmarks',
+      label: t('library.tabBookmarks'),
+      count: bookmarkedStories.length + savedEpisodes.length,
+    },
+    {
+      id: 'favorites',
+      label: t('library.tabFavorites'),
+      count: favoriteStories.length + likedEpisodes.length,
+    },
     { id: 'following', label: t('library.tabFollowing'), count: followedCreators.length },
     {
       id: 'unlocks',
@@ -175,25 +204,105 @@ export const LibraryPage: React.FC = () => {
       )}
 
       {activeTab === 'bookmarks' && (
-        bookmarkedStories.length === 0 ? (
+        bookmarkedStories.length === 0 && savedEpisodes.length === 0 ? (
           <EmptyState message={t('library.emptyBookmarks')} cta={t('library.browseCta')} />
         ) : (
-          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-5">
-            {bookmarkedStories.map((story) => (
-              <StoryCard key={story.id} story={story} category={categoriesById[story.genreId]} />
-            ))}
+          <div className="space-y-6">
+            {savedEpisodes.length > 0 && (
+              <div className="space-y-3">
+                <h2 className="text-xs font-semibold uppercase tracking-wider text-[#A39E93]">
+                  {lang === 'hi' ? 'सेव किए गए एपिसोड' : 'Saved Episodes'} ({savedEpisodes.length})
+                </h2>
+                <div className="space-y-2.5">
+                  {savedEpisodes.map((ep) => {
+                    const story = stories.find((s) => s.id === ep.storyId);
+                    if (!story) return null;
+                    return (
+                      <div
+                        key={ep.id}
+                        className="rounded-xl bg-[#141418] border border-white/[0.08] p-4 flex items-center justify-between gap-4"
+                      >
+                        <div className="min-w-0">
+                          <p className="text-sm font-semibold text-[#F5F3EE] truncate">
+                            {lang === 'hi' ? story.titleHi : story.title} — Ep {ep.episodeNumber}
+                          </p>
+                          <p className="text-xs text-[#A39E93] truncate">
+                            {lang === 'hi' ? ep.titleHi : ep.title} · {formatDuration(ep.durationSec)}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void playEpisode(story, ep)}
+                          className="min-h-[42px] px-4 rounded-xl bg-[#E5A93C] text-[#0B0B0E] text-xs font-semibold hover:bg-[#F3C669] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                        >
+                          <Play className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
+                          {t('player.play')}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+            {bookmarkedStories.length > 0 && (
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-5">
+                {bookmarkedStories.map((story) => (
+                  <StoryCard key={story.id} story={story} category={categoriesById[story.genreId]} />
+                ))}
+              </div>
+            )}
           </div>
         )
       )}
 
       {activeTab === 'favorites' && (
-        favoriteStories.length === 0 ? (
+        favoriteStories.length === 0 && likedEpisodes.length === 0 ? (
           <EmptyState message={t('library.emptyFavorites')} cta={t('library.browseCta')} />
         ) : (
-          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-5">
-            {favoriteStories.map((story) => (
-              <StoryCard key={story.id} story={story} category={categoriesById[story.genreId]} />
-            ))}
+          <div className="space-y-6">
+            {likedEpisodes.length > 0 && (
+              <div className="space-y-3">
+                <h2 className="text-xs font-semibold uppercase tracking-wider text-[#A39E93]">
+                  {lang === 'hi' ? 'पसंद किए गए एपिसोड' : 'Liked Episodes'} ({likedEpisodes.length})
+                </h2>
+                <div className="space-y-2.5">
+                  {likedEpisodes.map((ep) => {
+                    const story = stories.find((s) => s.id === ep.storyId);
+                    if (!story) return null;
+                    return (
+                      <div
+                        key={ep.id}
+                        className="rounded-xl bg-[#141418] border border-white/[0.08] p-4 flex items-center justify-between gap-4"
+                      >
+                        <div className="min-w-0">
+                          <p className="text-sm font-semibold text-[#F5F3EE] truncate">
+                            {lang === 'hi' ? story.titleHi : story.title} — Ep {ep.episodeNumber}
+                          </p>
+                          <p className="text-xs text-[#A39E93] truncate">
+                            {lang === 'hi' ? ep.titleHi : ep.title} · {formatDuration(ep.durationSec)}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void playEpisode(story, ep)}
+                          className="min-h-[42px] px-4 rounded-xl bg-[#E5A93C] text-[#0B0B0E] text-xs font-semibold hover:bg-[#F3C669] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                        >
+                          <Play className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
+                          {t('player.play')}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+            {favoriteStories.length > 0 && (
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-5">
+                {favoriteStories.map((story) => (
+                  <StoryCard key={story.id} story={story} category={categoriesById[story.genreId]} />
+                ))}
+              </div>
+            )}
           </div>
         )
       )}

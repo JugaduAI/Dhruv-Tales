@@ -1,4 +1,4 @@
-import type { Creator, Episode } from '../types';
+import type { Creator, Episode, MediaRef, Story, StoryTrailerRecord } from '../types';
 
 export type ShortsSlideStatus = 'active' | 'locked' | 'preview';
 
@@ -8,6 +8,131 @@ export interface ShortsSlideDescriptor {
   status: ShortsSlideStatus;
   isCurrentEpisode: boolean;
   isUnlocked: boolean;
+}
+
+/** Prefix used to store per-episode Likes & Saves cleanly inside public.bookmarks without colliding with story-level IDs. */
+export const EPISODE_BOOKMARK_PREFIX = 'ep:';
+
+/** Default inactivity duration (12 seconds — within the 10-15s cinematic idle window) before playback overlays fade out. */
+export const IDLE_FADE_DELAY_MS = 12_000;
+
+/**
+ * Generates an episode-scoped bookmark target ID so liking or saving Episode 1
+ * only affects Episode 1 and never auto-likes/saves Episode 2, 3, etc.
+ */
+export function getEpisodeBookmarkTargetId(episodeId: string): string {
+  const clean = (episodeId || '').trim();
+  if (!clean) return '';
+  return clean.startsWith(EPISODE_BOOKMARK_PREFIX)
+    ? clean
+    : `${EPISODE_BOOKMARK_PREFIX}${clean}`;
+}
+
+/** Returns true if a bookmark targetId refers to an individual episode rather than a whole story. */
+export function isEpisodeBookmarkTarget(targetId: string): boolean {
+  return typeof targetId === 'string' && targetId.startsWith(EPISODE_BOOKMARK_PREFIX) && targetId.length > EPISODE_BOOKMARK_PREFIX.length;
+}
+
+/** Extracts the raw episode ID from an episode-scoped bookmark targetId, or null if it is a story-level bookmark. */
+export function extractEpisodeIdFromBookmarkTarget(targetId: string): string | null {
+  if (!isEpisodeBookmarkTarget(targetId)) return null;
+  return targetId.slice(EPISODE_BOOKMARK_PREFIX.length);
+}
+
+export interface PlayerIdleStateInput {
+  isExpanded: boolean;
+  isPlaying: boolean;
+  isIdle: boolean;
+  hasOverlayOpen: boolean;
+  isScrubbing: boolean;
+  accessAllowed: boolean;
+}
+
+/**
+ * Determines whether all Shorts player UI controls/overlays should fade out for distraction-free viewing.
+ * Never hides while paused, locked, scrubbing, or when Details / Episodes / Choice sheets are open.
+ */
+export function shouldHidePlayerControls(input: PlayerIdleStateInput): boolean {
+  return (
+    input.isExpanded &&
+    input.isPlaying &&
+    input.isIdle &&
+    input.accessAllowed &&
+    !input.hasOverlayOpen &&
+    !input.isScrubbing
+  );
+}
+
+/**
+ * Determines whether subtle ambient cinematic particle overlays should fade in during idle playback.
+ */
+export function shouldShowIdleParticles(input: PlayerIdleStateInput): boolean {
+  return shouldHidePlayerControls(input);
+}
+
+export interface VerticalCylinderRollTransform {
+  rotateXDeg: number;
+  translateZ: number;
+  scale: number;
+  opacity: number;
+}
+
+/**
+ * Computes a smooth, unbroken 3D vertical cylindrical roll transform for a Shorts slide
+ * based on its normalized scroll distance `offset` from the viewport center (-1 .. +1).
+ * At rest (offset === 0), the card sits completely flat at full scale & opacity.
+ */
+export function computeVerticalCylinderRollTransform(
+  offset: number
+): VerticalCylinderRollTransform {
+  const clamped = Math.max(-1.15, Math.min(1.15, Number.isFinite(offset) ? offset : 0));
+  const absO = Math.abs(clamped);
+  if (absO < 0.01) {
+    return { rotateXDeg: 0, translateZ: 0, scale: 1, opacity: 1 };
+  }
+  const rotateXDeg = -(clamped * 22) || 0;
+  const arcRad = Math.min(Math.PI * 0.42, absO * Math.PI * 0.36);
+  const translateZ = -((1 - Math.cos(arcRad)) * 88) || 0;
+  const scale = Math.max(0.88, 1 - absO * 0.1);
+  const opacity = Math.max(0.45, 1 - absO * 0.42);
+  return { rotateXDeg, translateZ, scale, opacity };
+}
+
+/**
+ * Resolves the highest-priority playable MediaRef for a Story's Trailer / Preview:
+ * 1. Dedicated Creator Studio video trailer
+ * 2. Dedicated Creator Studio audio trailer
+ * 3. Story-level trailerMediaRef (if present from DB)
+ * 4. Episode 1 video mediaRef
+ * 5. Episode 1 audio/mediaRef
+ */
+export function resolveStoryTrailerMediaRef(
+  story: Pick<Story, 'id' | 'trailerMediaRef'>,
+  episodes: Episode[],
+  savedTrailer?: StoryTrailerRecord | null
+): { mediaRef: MediaRef | null; episode?: Episode; source: 'trailer' | 'episode' | 'none' } {
+  if (savedTrailer?.videoRef?.id?.trim()) {
+    return { mediaRef: savedTrailer.videoRef, source: 'trailer' };
+  }
+  if (savedTrailer?.audioRef?.id?.trim()) {
+    return { mediaRef: savedTrailer.audioRef, source: 'trailer' };
+  }
+  if (story.trailerMediaRef?.id?.trim()) {
+    return { mediaRef: story.trailerMediaRef, source: 'trailer' };
+  }
+
+  const storyEps = episodes
+    .filter((ep) => ep.storyId === story.id)
+    .sort((a, b) => a.episodeNumber - b.episodeNumber);
+  const firstEp = storyEps[0];
+
+  if (firstEp?.videoMediaRef?.id?.trim()) {
+    return { mediaRef: firstEp.videoMediaRef, episode: firstEp, source: 'episode' };
+  }
+  if (firstEp?.mediaRef?.id?.trim()) {
+    return { mediaRef: firstEp.mediaRef, episode: firstEp, source: 'episode' };
+  }
+  return { mediaRef: null, episode: firstEp, source: 'none' };
 }
 
 /**

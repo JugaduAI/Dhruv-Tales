@@ -167,9 +167,20 @@ export interface Story {
   isDeleted?: boolean;
   deletedAt?: string | number | null;
   deletedByUid?: string | null;
+  /** Optional story trailer/preview media reference uploaded in Creator Studio. */
+  trailerMediaRef?: MediaRef | null;
   publishedAt: string;
   createdAt?: string;
   updatedAt?: string;
+}
+
+export interface StoryTrailerRecord {
+  storyId: string;
+  title?: string;
+  audioRef?: MediaRef | null;
+  videoRef?: MediaRef | null;
+  durationSec?: number;
+  updatedAt: string;
 }
 
 export interface InteractiveChoiceOption {

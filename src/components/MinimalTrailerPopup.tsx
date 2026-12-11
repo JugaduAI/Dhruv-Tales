@@ -5,6 +5,8 @@ import { useAudioPlayer } from '../hooks/useAudioPlayer';
 import { useAppData } from '../hooks/useAuthAndActivity';
 import { useLanguage } from '../hooks/useLanguage';
 import { getMediaProvider } from '../services/media';
+import { getStoryTrailer, TRAILERS_UPDATED_EVENT } from '../services/media/trailerStore';
+import { resolveStoryTrailerMediaRef } from '../utils/shortsReelLogic';
 import type { Episode, Story } from '../types';
 
 interface MinimalTrailerPopupProps {
@@ -39,6 +41,14 @@ export const MinimalTrailerPopup: React.FC<MinimalTrailerPopupProps> = ({
   const [duration, setDuration] = useState(0);
   const [seeking, setSeeking] = useState(false);
   const [sliderActive, setSliderActive] = useState(false);
+  const [trailerVersion, setTrailerVersion] = useState(0);
+
+  // Re-resolve if a creator updates the story's trailer while open
+  useEffect(() => {
+    const onUpdated = () => setTrailerVersion((v) => v + 1);
+    window.addEventListener(TRAILERS_UPDATED_EVENT, onUpdated);
+    return () => window.removeEventListener(TRAILERS_UPDATED_EVENT, onUpdated);
+  }, []);
 
   // Ensure global player pauses immediately when trailer opens
   useEffect(() => {
@@ -57,7 +67,7 @@ export const MinimalTrailerPopup: React.FC<MinimalTrailerPopupProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [onClose]);
 
-  // Resolve trailer/demo media URL (preferring video if present, falling back cleanly to playable preview audio)
+  // Resolve trailer/demo media URL (prefers dedicated Creator Studio Trailer / Preview first, then Episode 1, then playable demo preview)
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
@@ -67,17 +77,12 @@ export const MinimalTrailerPopup: React.FC<MinimalTrailerPopupProps> = ({
     setIsPlaying(false);
 
     const resolveTrailer = async () => {
-      const storyEps = episodes
-        .filter((ep) => ep.storyId === story.id)
-        .sort((a, b) => a.episodeNumber - b.episodeNumber);
-      const firstEp = storyEps[0];
-
-      const preferredRef =
-        firstEp?.videoMediaRef?.id?.trim()
-          ? firstEp.videoMediaRef
-          : firstEp?.mediaRef?.id?.trim()
-            ? firstEp.mediaRef
-            : null;
+      const savedTrailer = getStoryTrailer(story.id);
+      const { mediaRef: preferredRef, episode: firstEp } = resolveStoryTrailerMediaRef(
+        story,
+        episodes,
+        savedTrailer
+      );
 
       const requiresAuthStream =
         preferredRef !== null &&
@@ -124,7 +129,7 @@ export const MinimalTrailerPopup: React.FC<MinimalTrailerPopupProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [episodes, profile, story.genreId, story.id]);
+  }, [episodes, profile, story, trailerVersion]);
 
   // Auto-start playback once streamUrl mounts
   useEffect(() => {

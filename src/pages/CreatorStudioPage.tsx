@@ -7,6 +7,7 @@ import {
   BarChart3,
   BookOpen,
   CheckCircle2,
+  Clapperboard,
   Clock,
   Edit3,
   ExternalLink,
@@ -31,6 +32,8 @@ import { AutoResizeTextarea } from '../components/AutoResizeTextarea';
 import { CoverImageUploader } from '../components/CoverImageUploader';
 import { PortraitVideoFrame } from '../components/PortraitVideoFrame';
 import { DriveFolderPicker } from '../components/studio/DriveFolderPicker';
+import { StoryTrailerSection } from '../components/studio/StoryTrailerSection';
+import { getStoryTrailer } from '../services/media/trailerStore';
 import { useAudioPlayer } from '../hooks/useAudioPlayer';
 import { useAppData } from '../hooks/useAuthAndActivity';
 import { useLanguage } from '../hooks/useLanguage';
@@ -97,7 +100,7 @@ const COVER_THEMES: CoverTheme[] = [
   'drama-sepia',
 ];
 
-type StudioTab = 'stories' | 'episodes' | 'analytics';
+type StudioTab = 'stories' | 'trailer' | 'episodes' | 'analytics';
 
 interface StoryFormState {
   id?: string;
@@ -1012,11 +1015,16 @@ export const CreatorStudioPage: React.FC = () => {
         </div>
       </section>
 
-      {/* Studio Workspace Tabs */}
+      {/* Studio Workspace Tabs (Trailer / Preview placed directly BEFORE Episodes Upload) */}
       <div className="flex items-center gap-1 border-b border-white/[0.08] overflow-x-auto">
         {(
           [
             { id: 'stories', label: t('studio.tabStories'), icon: BookOpen },
+            {
+              id: 'trailer',
+              label: lang === 'hi' ? 'ट्रेलर / प्रीव्यू' : 'Trailer / Preview',
+              icon: Clapperboard,
+            },
             { id: 'episodes', label: t('studio.tabEpisodes'), icon: Layers },
             { id: 'analytics', label: t('studio.tabAnalytics'), icon: BarChart3 },
           ] as const
@@ -1027,6 +1035,7 @@ export const CreatorStudioPage: React.FC = () => {
             <button
               key={tab.id}
               type="button"
+              data-testid={`studio-tab-${tab.id}`}
               onClick={() => setActiveTab(tab.id)}
               className={`min-h-[44px] px-4 py-2.5 text-xs sm:text-sm font-medium border-b-2 inline-flex items-center gap-2 whitespace-nowrap transition-colors ${
                 active
@@ -1117,6 +1126,17 @@ export const CreatorStudioPage: React.FC = () => {
                         type="button"
                         onClick={() => {
                           setSelectedStoryId(story.id);
+                          setActiveTab('trailer');
+                        }}
+                        className="min-h-[40px] px-3.5 rounded-xl bg-[#1C1C24] border border-[#E5A93C]/40 text-xs font-medium text-[#F3C669] hover:border-[#E5A93C] inline-flex items-center gap-1.5 transition-colors"
+                      >
+                        <Clapperboard className="w-3.5 h-3.5" aria-hidden="true" />
+                        {lang === 'hi' ? 'ट्रेलर' : 'Trailer'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedStoryId(story.id);
                           setActiveTab('episodes');
                         }}
                         className="min-h-[40px] px-3.5 rounded-xl bg-[#1C1C22] border border-white/10 text-xs font-medium text-[#F5F3EE] hover:border-[#E5A93C]/50 transition-colors"
@@ -1155,9 +1175,62 @@ export const CreatorStudioPage: React.FC = () => {
         </section>
       )}
 
-      {/* TAB 2: EPISODES & INTERACTIVE CHOICES */}
+      {/* TAB 2: TRAILER / PREVIEW (BEFORE EPISODE UPLOAD) */}
+      {activeTab === 'trailer' && (
+        <StoryTrailerSection
+          stories={ownStories}
+          selectedStory={selectedStory}
+          episodes={studioEpisodes}
+          onSelectStory={(storyId) => setSelectedStoryId(storyId)}
+          onJumpToEpisodes={() => setActiveTab('episodes')}
+          onStatusMessage={(msg) => setBanner(msg)}
+        />
+      )}
+
+      {/* TAB 3: EPISODES & INTERACTIVE CHOICES */}
       {activeTab === 'episodes' && (
         <section className="space-y-5">
+          {/* Quick Trailer / Preview Callout directly before Episode Upload */}
+          {selectedStory && (
+            <div
+              data-testid="studio-pre-episode-trailer-bar"
+              className="rounded-2xl bg-[#16161D] border border-[#E5A93C]/30 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+            >
+              <div className="flex items-start gap-3 min-w-0">
+                <span className="w-10 h-10 rounded-xl bg-[#E5A93C]/15 border border-[#E5A93C]/40 text-[#F3C669] flex items-center justify-center shrink-0">
+                  <Clapperboard className="w-5 h-5" aria-hidden="true" />
+                </span>
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-[#F5F3EE]">
+                    {lang === 'hi' ? 'कहानी ट्रेलर / प्रीव्यू' : 'Story Trailer / Preview'}
+                  </p>
+                  <p className="text-[11px] text-[#A39E93] truncate">
+                    {getStoryTrailer(selectedStory.id)
+                      ? lang === 'hi'
+                        ? 'ट्रेलर जुड़ा हुआ है — एपिसोड से पहले प्रीव्यू तैयार है।'
+                        : 'Trailer attached — ready for Genre Showcase previews.'
+                      : lang === 'hi'
+                        ? 'एपिसोड अपलोड करने से पहले एक संक्षिप्त वीडियो या ऑडियो ट्रेलर जोड़ें।'
+                        : 'Attach a short video or audio teaser before uploading full episodes.'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveTab('trailer')}
+                className="min-h-[40px] px-4 rounded-xl bg-[#1C1C26] border border-[#E5A93C]/50 text-[#F3C669] hover:bg-[#E5A93C] hover:text-[#0B0B0E] text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+              >
+                {getStoryTrailer(selectedStory.id)
+                  ? lang === 'hi'
+                    ? 'ट्रेलर संपादित करें'
+                    : 'Manage Trailer'
+                  : lang === 'hi'
+                    ? '+ ट्रेलर / प्रीव्यू जोड़ें'
+                    : '+ Upload Trailer / Preview'}
+              </button>
+            </div>
+          )}
+
           <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 rounded-2xl bg-[#141418] border border-white/[0.08] p-5">
             <div className="space-y-1.5 flex-1 max-w-md">
               <label htmlFor="studio-story-select" className="text-xs font-medium text-[#A39E93] block">

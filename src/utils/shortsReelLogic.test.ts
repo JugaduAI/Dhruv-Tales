@@ -3,11 +3,19 @@ import assert from 'node:assert/strict';
 import type { Episode } from '../types';
 import {
   buildShortsSlideDescriptors,
+  computeVerticalCylinderRollTransform,
+  extractEpisodeIdFromBookmarkTarget,
   formatCreatorHandle,
   getCreatorInitials,
+  getEpisodeBookmarkTargetId,
+  IDLE_FADE_DELAY_MS,
+  isEpisodeBookmarkTarget,
   resolveActiveSlideIndex,
   resolveSteppedSlideIndex,
+  resolveStoryTrailerMediaRef,
   resolveVerticalStepDirection,
+  shouldHidePlayerControls,
+  shouldShowIdleParticles,
 } from './shortsReelLogic';
 
 function makeEpisode(id: string, episodeNumber: number, priceCoins = 0): Episode {
@@ -84,4 +92,86 @@ test('buildShortsSlideDescriptors classifies active, preview, and locked episode
   assert.equal(descriptors[1].isUnlocked, true);
   assert.equal(descriptors[2].status, 'locked');
   assert.equal(descriptors[2].isUnlocked, false);
+});
+
+test('per-episode bookmark target IDs isolate Episode 1 from Episode 2 and story-level bookmarks', () => {
+  const ep1Target = getEpisodeBookmarkTargetId('ep-1');
+  const ep2Target = getEpisodeBookmarkTargetId('ep-2');
+
+  assert.equal(ep1Target, 'ep:ep-1');
+  assert.equal(ep2Target, 'ep:ep-2');
+  assert.notEqual(ep1Target, ep2Target);
+  assert.equal(getEpisodeBookmarkTargetId('ep:ep-1'), 'ep:ep-1');
+
+  assert.equal(isEpisodeBookmarkTarget(ep1Target), true);
+  assert.equal(isEpisodeBookmarkTarget('story-1'), false);
+  assert.equal(extractEpisodeIdFromBookmarkTarget(ep1Target), 'ep-1');
+  assert.equal(extractEpisodeIdFromBookmarkTarget('story-1'), null);
+});
+
+test('12s idle auto-fade & ambient particles activate ONLY during uninterrupted unlocked playback', () => {
+  assert.ok(IDLE_FADE_DELAY_MS >= 10_000 && IDLE_FADE_DELAY_MS <= 15_000);
+
+  const activeIdle = {
+    isExpanded: true,
+    isPlaying: true,
+    isIdle: true,
+    hasOverlayOpen: false,
+    isScrubbing: false,
+    accessAllowed: true,
+  };
+  assert.equal(shouldHidePlayerControls(activeIdle), true);
+  assert.equal(shouldShowIdleParticles(activeIdle), true);
+
+  // Never hide while paused, interacting, scrubbing, locked, or reading Details/Episodes drawer
+  assert.equal(shouldHidePlayerControls({ ...activeIdle, isPlaying: false }), false);
+  assert.equal(shouldShowIdleParticles({ ...activeIdle, isPlaying: false }), false);
+  assert.equal(shouldHidePlayerControls({ ...activeIdle, isIdle: false }), false);
+  assert.equal(shouldHidePlayerControls({ ...activeIdle, hasOverlayOpen: true }), false);
+  assert.equal(shouldHidePlayerControls({ ...activeIdle, isScrubbing: true }), false);
+  assert.equal(shouldHidePlayerControls({ ...activeIdle, accessAllowed: false }), false);
+});
+
+test('computeVerticalCylinderRollTransform stays flat at rest and curves smoothly during scroll', () => {
+  const rest = computeVerticalCylinderRollTransform(0);
+  assert.equal(rest.rotateXDeg, 0);
+  assert.equal(rest.translateZ, 0);
+  assert.equal(rest.scale, 1);
+  assert.equal(rest.opacity, 1);
+
+  const rollingDown = computeVerticalCylinderRollTransform(0.6);
+  assert.ok(rollingDown.rotateXDeg < 0);
+  assert.ok(rollingDown.translateZ < 0);
+  assert.ok(rollingDown.scale < 1 && rollingDown.scale >= 0.88);
+
+  const rollingUp = computeVerticalCylinderRollTransform(-0.6);
+  assert.ok(rollingUp.rotateXDeg > 0);
+  assert.equal(rollingUp.translateZ, rollingDown.translateZ);
+});
+
+test('resolveStoryTrailerMediaRef prefers dedicated Creator Studio trailer over Episode 1 media', () => {
+  const ep1 = makeEpisode('ep-1', 1, 0);
+  const trailerVideo = { provider: 'drive' as const, id: 'trailer-vid-123', type: 'video' as const };
+  const trailerAudio = { provider: 'drive' as const, id: 'trailer-aud-456', type: 'audio' as const };
+
+  const resVideo = resolveStoryTrailerMediaRef({ id: 'story-1' }, [ep1], {
+    storyId: 'story-1',
+    videoRef: trailerVideo,
+    audioRef: trailerAudio,
+    updatedAt: '2026-01-01T00:00:00Z',
+  });
+  assert.equal(resVideo.source, 'trailer');
+  assert.deepEqual(resVideo.mediaRef, trailerVideo);
+
+  const resAudio = resolveStoryTrailerMediaRef({ id: 'story-1' }, [ep1], {
+    storyId: 'story-1',
+    audioRef: trailerAudio,
+    updatedAt: '2026-01-01T00:00:00Z',
+  });
+  assert.equal(resAudio.source, 'trailer');
+  assert.deepEqual(resAudio.mediaRef, trailerAudio);
+
+  const resFallback = resolveStoryTrailerMediaRef({ id: 'story-1' }, [ep1], null);
+  assert.equal(resFallback.source, 'episode');
+  assert.equal(resFallback.mediaRef?.id, 'demo-ep-1');
 });
