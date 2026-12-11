@@ -1,6 +1,11 @@
 export type LanguageCode = string;
 export type ContentLanguage = 'en' | 'hi' | 'bilingual';
 export type UserRole = 'listener' | 'creator' | 'admin';
+/**
+ * 4-tier decreasing-access platform hierarchy:
+ * sovereign (Owner · Full Control) > sutradhar (Manager · Catalog & Studio) > sentinel (Moderator · Safety & Review) > voyager (User · Listener)
+ */
+export type PlatformRoleTier = 'sovereign' | 'sutradhar' | 'sentinel' | 'voyager';
 export type PaymentProviderType = 'mock' | 'razorpay' | 'razorpay_stub';
 export type StoryVisibility = 'published' | 'draft' | 'archived';
 export type StoryFormat = 'audio' | 'video' | 'hybrid';
@@ -75,6 +80,7 @@ export interface UserProfile {
   preferredLanguage: LanguageCode;
   preferredFormat?: PlaybackFormat;
   role: UserRole;
+  roleTier?: PlatformRoleTier;
   admin?: boolean;
   isDisabled?: boolean;
   /** Server-only single-device enforcement fields (never client-editable). */
@@ -469,6 +475,8 @@ export interface SiteBrandingSettings {
   bgCanvasHex: string;
   bgSurfaceHex: string;
   supportEmail: string;
+  /** Persisted uid -> PlatformRoleTier map for 4-tier RBAC without breaking Postgres role check constraints */
+  roleDirectory?: Record<string, PlatformRoleTier>;
 }
 
 export interface SiteFooterSettings {

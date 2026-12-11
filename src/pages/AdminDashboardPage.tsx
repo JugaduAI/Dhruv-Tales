@@ -78,6 +78,16 @@ import {
   formatRelativeLastSeen,
 } from '../../api/_lib/sessionPresenceCore';
 import { getSafeErrorMessage } from '../utils/validation';
+import {
+  canActorChangeUserRole,
+  canActorModerateUser,
+  getAllowedAdminTabsForTier,
+  getRoleDefinition,
+  getRoleLabel,
+  PLATFORM_ROLE_ORDER,
+  resolveUserRoleTier,
+  ROLE_HIERARCHY,
+} from '../utils/roleHierarchy';
 import type {
   AdminSessionActionType,
   Category,
@@ -86,10 +96,10 @@ import type {
   Creator,
   CreatorRequest,
   Episode,
+  PlatformRoleTier,
   Story,
   StoryVisibility,
   UserProfile,
-  UserRole,
 } from '../types';
 
 type AdminTab =
@@ -115,7 +125,21 @@ export const AdminDashboardPage: React.FC = () => {
   } = useAppData();
   const { playEpisode } = useAudioPlayer();
 
-  const [activeTab, setActiveTab] = useState<AdminTab>('analytics');
+  const roleDirectory = siteSettings.branding.roleDirectory;
+  const actorTier = useMemo(
+    () => resolveUserRoleTier(profile, roleDirectory),
+    [profile, roleDirectory]
+  );
+  const actorRoleDef = getRoleDefinition(actorTier);
+  const allowedTabs = useMemo(() => getAllowedAdminTabsForTier(actorTier), [actorTier]);
+
+  const [activeTab, setActiveTab] = useState<AdminTab>(allowedTabs[0] ?? 'stories');
+
+  useEffect(() => {
+    if (allowedTabs.length > 0 && !allowedTabs.includes(activeTab)) {
+      setActiveTab(allowedTabs[0]);
+    }
+  }, [allowedTabs, activeTab]);
   const [inspectUserId, setInspectUserId] = useState<string | null>(null);
   const [storyViewMode, setStoryViewMode] = useState<'active' | 'trash'>('active');
   const [storyModal, setStoryModal] = useState<{ open: boolean; story: Story | null }>({
@@ -394,11 +418,36 @@ export const AdminDashboardPage: React.FC = () => {
     }
   };
 
-  const handleRoleChange = (target: UserProfile, nextRole: UserRole) => {
-    if (!profile || target.role === nextRole) return;
-    void runAdminMutation(`role-${target.uid}`, () =>
-      adminChangeUserRole(profile, target, nextRole)
-    );
+  const handleRoleChange = (target: UserProfile, nextTier: PlatformRoleTier) => {
+    if (!profile) return;
+    const currentTier = resolveUserRoleTier(target, roleDirectory);
+    if (currentTier === nextTier) return;
+    if (!canActorChangeUserRole(actorTier, profile.uid, target.uid)) {
+      setFeedback({
+        type: 'error',
+        text:
+          lang === 'hi'
+            ? 'केवल सम्राट (Sovereign) अन्य खातों की भूमिका बदल सकते हैं।'
+            : 'Only a Sovereign (Owner) can assign or change platform roles for other accounts.',
+      });
+      return;
+    }
+    void runAdminMutation(`role-${target.uid}`, async () => {
+      const { auditLog, nextRoleDirectory } = await adminChangeUserRole(
+        profile,
+        target,
+        nextTier,
+        roleDirectory
+      );
+      applyLocalSiteSettings({
+        ...siteSettings,
+        branding: {
+          ...siteSettings.branding,
+          roleDirectory: nextRoleDirectory,
+        },
+      });
+      return auditLog;
+    });
   };
 
   const executeAdminSessionAction = async (
@@ -923,43 +972,53 @@ export const AdminDashboardPage: React.FC = () => {
         </div>
       </section>
 
-      {/* Admin Workspace Tabs */}
-      <div className="flex items-center gap-1 border-b border-white/[0.08] overflow-x-auto">
-        {(
-          [
-            { id: 'analytics', label: t('admin.tabAnalytics'), icon: BarChart3 },
-            { id: 'stories', label: t('admin.tabStories'), icon: BookOpen },
-            { id: 'site', label: t('admin.tabSiteSettings'), icon: Globe },
-            { id: 'economy', label: t('admin.tabEconomy'), icon: Star },
-            { id: 'users', label: t('admin.tabUsers'), icon: Users },
-            {
-              id: 'requests',
-              label: `${t('admin.tabRequests')} (${pendingRequestsCount})`,
-              icon: UserCheck,
-            },
-            { id: 'creators', label: t('admin.tabCreators'), icon: BadgeCheck },
-            { id: 'categories', label: t('admin.tabCategories'), icon: FolderKanban },
-            { id: 'audit', label: t('admin.tabAudit'), icon: ScrollText },
-          ] as const
-        ).map((tab) => {
-          const Icon = tab.icon;
-          const active = activeTab === tab.id;
-          return (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={() => setActiveTab(tab.id)}
-              className={`min-h-[44px] px-4 py-2.5 text-xs sm:text-sm font-medium border-b-2 inline-flex items-center gap-2 whitespace-nowrap transition-colors ${
-                active
-                  ? 'border-[#E5A93C] text-[#F5F3EE]'
-                  : 'border-transparent text-[#A39E93] hover:text-[#F5F3EE]'
-              }`}
-            >
-              <Icon className="w-4 h-4" aria-hidden="true" />
-              {tab.label}
-            </button>
-          );
-        })}
+      {/* Admin Workspace Tabs (filtered strictly by role tier hierarchy) */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08]">
+        <div className="flex items-center gap-1 overflow-x-auto">
+          {(
+            [
+              { id: 'analytics', label: t('admin.tabAnalytics'), icon: BarChart3 },
+              { id: 'stories', label: t('admin.tabStories'), icon: BookOpen },
+              { id: 'site', label: t('admin.tabSiteSettings'), icon: Globe },
+              { id: 'economy', label: t('admin.tabEconomy'), icon: Star },
+              { id: 'users', label: t('admin.tabUsers'), icon: Users },
+              {
+                id: 'requests',
+                label: `${t('admin.tabRequests')} (${pendingRequestsCount})`,
+                icon: UserCheck,
+              },
+              { id: 'creators', label: t('admin.tabCreators'), icon: BadgeCheck },
+              { id: 'categories', label: t('admin.tabCategories'), icon: FolderKanban },
+              { id: 'audit', label: t('admin.tabAudit'), icon: ScrollText },
+            ] as const
+          )
+            .filter((tab) => allowedTabs.includes(tab.id))
+            .map((tab) => {
+              const Icon = tab.icon;
+              const active = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setActiveTab(tab.id)}
+                  className={`min-h-[44px] px-4 py-2.5 text-xs sm:text-sm font-medium border-b-2 inline-flex items-center gap-2 whitespace-nowrap transition-colors ${
+                    active
+                      ? 'border-[#E5A93C] text-[#F5F3EE]'
+                      : 'border-transparent text-[#A39E93] hover:text-[#F5F3EE]'
+                  }`}
+                >
+                  <Icon className="w-4 h-4" aria-hidden="true" />
+                  {tab.label}
+                </button>
+              );
+            })}
+        </div>
+        <span
+          data-testid="admin-actor-role-badge"
+          className={`mb-1.5 px-3 py-1 rounded-full border text-[11px] font-semibold whitespace-nowrap ${actorRoleDef.badgeClass}`}
+        >
+          {getRoleLabel(actorTier, lang)} · {lang === 'hi' ? `स्तर ${actorRoleDef.rank}/4` : `Tier ${actorRoleDef.rank}/4`}
+        </span>
       </div>
 
       {/* TAB 0: ADMIN ANALYTICS DASHBOARD */}
@@ -1021,6 +1080,33 @@ export const AdminDashboardPage: React.FC = () => {
             </div>
           </div>
 
+          {/* 4-Tier Role Hierarchy Overview */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+            {PLATFORM_ROLE_ORDER.map((tier) => {
+              const def = ROLE_HIERARCHY[tier];
+              return (
+                <div
+                  key={tier}
+                  className="rounded-xl bg-[#141418] border border-white/[0.08] p-3.5 space-y-1.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span
+                      className={`px-2.5 py-0.5 rounded-full border text-[11px] font-semibold ${def.badgeClass}`}
+                    >
+                      {getRoleLabel(tier, lang)}
+                    </span>
+                    <span className="text-[11px] font-mono-tabular text-[#8A857B]">
+                      {lang === 'hi' ? `स्तर ${def.rank}` : `Rank ${def.rank}`}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-[#A39E93] leading-relaxed">
+                    {lang === 'hi' ? def.subtitleHi : def.subtitleEn}
+                  </p>
+                </div>
+              );
+            })}
+          </div>
+
           <div className="rounded-2xl bg-[#141418] border border-white/[0.08] overflow-x-auto">
             <table className="w-full text-left text-xs sm:text-sm border-collapse">
               <thead>
@@ -1035,6 +1121,14 @@ export const AdminDashboardPage: React.FC = () => {
               <tbody className="divide-y divide-white/[0.06]">
                 {filteredUsers.map((u) => {
                   const isSelf = u.uid === profile?.uid;
+                  const targetTier = resolveUserRoleTier(u, roleDirectory);
+                  const targetRoleDef = getRoleDefinition(targetTier);
+                  const canEditRole = profile
+                    ? canActorChangeUserRole(actorTier, profile.uid, u.uid)
+                    : false;
+                  const canModerateTarget = profile
+                    ? canActorModerateUser(actorTier, targetTier, profile.uid, u.uid)
+                    : false;
                   const isBannedOrDisabled = Boolean(u.banned || u.isDisabled);
                   const warningCount = u.warningCount ?? 0;
                   const rowBusy = busyId?.endsWith(`-${u.uid}`) ?? false;
@@ -1052,17 +1146,30 @@ export const AdminDashboardPage: React.FC = () => {
                         )}
                       </td>
                       <td className="py-3.5 px-4">
-                        <select
-                          aria-label={`Change role for ${u.email || u.phoneNumber || u.uid}`}
-                          disabled={busyId === `role-${u.uid}`}
-                          value={u.role}
-                          onChange={(e) => handleRoleChange(u, e.target.value as UserRole)}
-                          className="h-9 px-2.5 rounded-lg bg-[#0B0B0E] border border-white/15 text-xs text-[#F5F3EE]"
-                        >
-                          <option value="user">user</option>
-                          <option value="creator">creator</option>
-                          <option value="admin">admin</option>
-                        </select>
+                        {canEditRole ? (
+                          <select
+                            data-testid={`user-role-select-${u.uid}`}
+                            aria-label={`Change role for ${u.email || u.phoneNumber || u.uid}`}
+                            disabled={busyId === `role-${u.uid}`}
+                            value={targetTier}
+                            onChange={(e) =>
+                              handleRoleChange(u, e.target.value as PlatformRoleTier)
+                            }
+                            className="h-9 px-2.5 rounded-lg bg-[#0B0B0E] border border-white/15 text-xs text-[#F5F3EE] focus:border-[#E5A93C] focus:outline-none"
+                          >
+                            {PLATFORM_ROLE_ORDER.map((tier) => (
+                              <option key={tier} value={tier}>
+                                {getRoleLabel(tier, lang)}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <span
+                            className={`inline-flex items-center px-2.5 py-1 rounded-full border text-xs font-semibold ${targetRoleDef.badgeClass}`}
+                          >
+                            {getRoleLabel(targetTier, lang)}
+                          </span>
+                        )}
                       </td>
                       <td className="py-3.5 px-4">
                         <div className="space-y-1 text-xs">
@@ -1135,17 +1242,19 @@ export const AdminDashboardPage: React.FC = () => {
                             <BarChart3 className="w-3.5 h-3.5" aria-hidden="true" />
                             {t('admin.inspectUserBtn')}
                           </button>
+                          {actorRoleDef.canManageRoles && (
+                            <button
+                              type="button"
+                              onClick={() => setEditingUser(u)}
+                              className="min-h-[36px] px-2.5 rounded-lg text-xs font-medium border border-white/15 text-[#D6D2C9] hover:border-white/30 hover:text-[#F5F3EE] inline-flex items-center gap-1.5 transition-colors"
+                            >
+                              <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
+                              {t('common.edit')}
+                            </button>
+                          )}
                           <button
                             type="button"
-                            onClick={() => setEditingUser(u)}
-                            className="min-h-[36px] px-2.5 rounded-lg text-xs font-medium border border-white/15 text-[#D6D2C9] hover:border-white/30 hover:text-[#F5F3EE] inline-flex items-center gap-1.5 transition-colors"
-                          >
-                            <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
-                            {t('common.edit')}
-                          </button>
-                          <button
-                            type="button"
-                            disabled={rowBusy || isSelf}
+                            disabled={rowBusy || isSelf || !canModerateTarget}
                             onClick={() => void executeAdminSessionAction(u, 'force_logout')}
                             className="min-h-[36px] px-2.5 rounded-lg text-xs font-medium border border-white/15 text-[#D6D2C9] hover:border-[#E5A93C]/50 hover:text-[#F5F3EE] inline-flex items-center gap-1.5 transition-colors disabled:opacity-35"
                           >
@@ -1154,7 +1263,7 @@ export const AdminDashboardPage: React.FC = () => {
                           </button>
                           <button
                             type="button"
-                            disabled={rowBusy || warningCount === 0}
+                            disabled={rowBusy || warningCount === 0 || !canModerateTarget}
                             onClick={() => void executeAdminSessionAction(u, 'reset_warnings')}
                             className="min-h-[36px] px-2.5 rounded-lg text-xs font-medium border border-[#E5A93C]/35 text-[#F3C669] hover:bg-[#E5A93C]/10 inline-flex items-center gap-1.5 transition-colors disabled:opacity-35"
                           >
@@ -1164,7 +1273,7 @@ export const AdminDashboardPage: React.FC = () => {
                           {isBannedOrDisabled ? (
                             <button
                               type="button"
-                              disabled={rowBusy || isSelf}
+                              disabled={rowBusy || isSelf || !canModerateTarget}
                               onClick={() => openSessionModal('unban', u)}
                               className="min-h-[36px] px-3 rounded-lg text-xs font-medium border border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/10 transition-colors disabled:opacity-35"
                             >
@@ -1173,7 +1282,7 @@ export const AdminDashboardPage: React.FC = () => {
                           ) : (
                             <button
                               type="button"
-                              disabled={rowBusy || isSelf}
+                              disabled={rowBusy || isSelf || !canModerateTarget}
                               onClick={() => openSessionModal('ban', u)}
                               className="min-h-[36px] px-3 rounded-lg text-xs font-medium border border-rose-500/40 text-rose-300 hover:bg-rose-500/10 inline-flex items-center gap-1.5 transition-colors disabled:opacity-35"
                             >
@@ -1476,15 +1585,17 @@ export const AdminDashboardPage: React.FC = () => {
                             <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
                             {t('admin.restoreBtn')}
                           </button>
-                          <button
-                            type="button"
-                            disabled={busyId === `del-story-${story.id}`}
-                            onClick={() => handleDeleteStory(story)}
-                            className="min-h-[36px] px-3 rounded-lg border border-rose-500/40 text-rose-300 hover:bg-rose-500/15 text-xs font-medium inline-flex items-center gap-1.5"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                            {t('admin.deletePermanentlyBtn')}
-                          </button>
+                          {actorRoleDef.canDeletePermanently && (
+                            <button
+                              type="button"
+                              disabled={busyId === `del-story-${story.id}`}
+                              onClick={() => handleDeleteStory(story)}
+                              className="min-h-[36px] px-3 rounded-lg border border-rose-500/40 text-rose-300 hover:bg-rose-500/15 text-xs font-medium inline-flex items-center gap-1.5"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                              {t('admin.deletePermanentlyBtn')}
+                            </button>
+                          )}
                         </>
                       )}
                     </div>

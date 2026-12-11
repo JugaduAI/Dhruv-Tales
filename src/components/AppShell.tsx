@@ -6,6 +6,7 @@ import { useAppData } from '../hooks/useAuthAndActivity';
 import { useLanguage } from '../hooks/useLanguage';
 import { useOnlineStatus, usePWAInstall } from '../hooks/usePWAInstall';
 import { resolveDisplayIdentity } from '../services/supabase/activityPersistence';
+import { canAccessAdminPanel, canAccessCreatorStudio } from '../utils/roleHierarchy';
 import { AudioPlayerBar } from './AudioPlayerBar';
 
 export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -36,8 +37,9 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [showIOSGuide]);
 
-  const canAccessStudio = profile?.role === 'creator' || profile?.role === 'admin';
-  const canAccessAdmin = profile?.role === 'admin';
+  const roleDirectory = siteSettings.branding.roleDirectory;
+  const canAccessStudio = canAccessCreatorStudio(profile, roleDirectory);
+  const canAccessAdmin = canAccessAdminPanel(profile, roleDirectory);
 
   const desktopNavItems = [
     { to: '/', label: t('nav.home'), end: true },

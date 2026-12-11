@@ -20,6 +20,12 @@ import { useAppData } from '../hooks/useAuthAndActivity';
 import { useLanguage } from '../hooks/useLanguage';
 import { resolveDisplayIdentity } from '../services/supabase/activityPersistence';
 import { extractOAuthErrorFromLocation } from '../services/supabase/authService';
+import {
+  canAccessAdminPanel,
+  canAccessCreatorStudio,
+  getRoleLabel,
+  resolveUserRoleTier,
+} from '../utils/roleHierarchy';
 import { getSafeErrorMessage } from '../utils/validation';
 import type { ContentLanguage, LanguageCode, PlaybackFormat } from '../types';
 
@@ -35,6 +41,7 @@ export const ProfilePage: React.FC = () => {
     wallet,
     episodeUnlocks,
     creatorRequest,
+    siteSettings,
     loginWithGoogle,
     loginWithEmail,
     registerWithEmail,
@@ -499,8 +506,14 @@ export const ProfilePage: React.FC = () => {
                     {identity.email || profile?.phoneNumber || firebaseUser?.phone}
                   </p>
                   <p className="text-xs text-[#E5A93C] mt-0.5 tabular-nums">
-                    {t('profile.roleLabel')}: <span className="capitalize">{profile?.role ?? 'listener'}</span> ·{' '}
-                    {wallet.balance.toLocaleString()} {t('coins.unit')}
+                    {t('profile.roleLabel')}:{' '}
+                    <span className="font-semibold">
+                      {getRoleLabel(
+                        resolveUserRoleTier(profile, siteSettings.branding.roleDirectory),
+                        lang
+                      )}
+                    </span>{' '}
+                    · {wallet.balance.toLocaleString()} {t('coins.unit')}
                   </p>
                 </div>
               </div>
@@ -636,7 +649,7 @@ export const ProfilePage: React.FC = () => {
                 <ArrowRight className="w-4 h-4 text-[#8A857B]" aria-hidden="true" />
               </Link>
 
-              {(profile?.role === 'creator' || profile?.role === 'admin') && (
+              {canAccessCreatorStudio(profile, siteSettings.branding.roleDirectory) && (
                 <Link
                   to="/studio"
                   className="min-h-[56px] p-4 rounded-xl bg-[#0B0B0E] border border-[#E5A93C]/30 hover:border-[#E5A93C] flex items-center justify-between gap-2 transition-colors"
@@ -649,7 +662,7 @@ export const ProfilePage: React.FC = () => {
                 </Link>
               )}
 
-              {profile?.role === 'admin' && (
+              {canAccessAdminPanel(profile, siteSettings.branding.roleDirectory) && (
                 <Link
                   to="/admin"
                   className="min-h-[56px] p-4 rounded-xl bg-[#0B0B0E] border border-[#E5A93C]/30 hover:border-[#E5A93C] flex items-center justify-between gap-2 transition-colors"

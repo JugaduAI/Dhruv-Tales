@@ -9,11 +9,16 @@ import type {
   CreatorRequest,
   EconomySettings,
   Episode,
+  PlatformRoleTier,
   Story,
   StoryVisibility,
   UserProfile,
-  UserRole,
 } from '../../types';
+import {
+  getRoleDefinition,
+  mapTierToDbRole,
+  resolveUserRoleTier,
+} from '../../utils/roleHierarchy';
 import { DEFAULT_ECONOMY_SETTINGS } from '../access/episodeAccess';
 import { DEFAULT_COIN_PACKAGES } from '../payments/PaymentProvider';
 import { slugify } from '../studio/studioAnalytics';
@@ -176,25 +181,76 @@ export async function fetchAdminDashboardBundle(): Promise<AdminDashboardBundle>
 export async function adminChangeUserRole(
   actor: UserProfile,
   target: UserProfile,
-  nextRole: UserRole
-): Promise<AuditLogEntry> {
+  nextTier: PlatformRoleTier,
+  currentRoleDirectory?: Record<string, PlatformRoleTier>
+): Promise<{ auditLog: AuditLogEntry; nextRoleDirectory: Record<string, PlatformRoleTier> }> {
   requireConfigured();
+  const nowIso = new Date().toISOString();
+  const dbRole = mapTierToDbRole(nextTier);
+  const prevTier = resolveUserRoleTier(target, currentRoleDirectory);
+
   const { error } = await supabase
     .from('profiles')
     .update({
-      role: nextRole,
-      updated_at: new Date().toISOString(),
+      role: dbRole,
+      updated_at: nowIso,
     })
     .eq('id', target.uid);
   if (error) throw new Error(error.message);
 
-  return recordAdminAudit(
+  // Persist the exact 4-tier role assignment inside site_settings.branding.roleDirectory
+  // so Sovereign / Sutradhar / Sentinel / Voyager sync live across all devices without violating Postgres role checks.
+  const { data: settingsRow } = await supabase
+    .from('site_settings')
+    .select('branding')
+    .eq('id', 'main')
+    .maybeSingle();
+
+  const existingBranding =
+    settingsRow?.branding && typeof settingsRow.branding === 'object'
+      ? (settingsRow.branding as Record<string, unknown>)
+      : {};
+  const existingDirectory =
+    existingBranding.roleDirectory && typeof existingBranding.roleDirectory === 'object'
+      ? ({ ...(existingBranding.roleDirectory as Record<string, PlatformRoleTier>) })
+      : ({ ...(currentRoleDirectory ?? {}) });
+
+  if (nextTier === 'voyager') {
+    delete existingDirectory[target.uid];
+  } else {
+    existingDirectory[target.uid] = nextTier;
+  }
+
+  const { error: settingsErr } = await supabase.from('site_settings').upsert(
+    {
+      id: 'main',
+      branding: {
+        ...existingBranding,
+        roleDirectory: existingDirectory,
+      },
+      updated_by_uid: actor.uid,
+      updated_at: nowIso,
+    },
+    { onConflict: 'id' }
+  );
+  if (settingsErr) {
+    throw new Error(settingsErr.message);
+  }
+
+  const prevLabel = getRoleDefinition(prevTier).nameEn;
+  const nextLabel = getRoleDefinition(nextTier).nameEn;
+  const auditLog = await recordAdminAudit(
     actor,
     'user_role_change',
     'profiles',
     target.uid,
-    `Changed role for ${target.displayName} (${target.email || target.uid}) from ${target.role} to ${nextRole}`
+    `Changed role for ${target.displayName} (${target.email || target.uid}) from ${prevLabel} to ${nextLabel}`
   );
+
+  return {
+    auditLog,
+    nextRoleDirectory: existingDirectory,
+  };
 }
 
 export async function adminReviewCreatorRequest(

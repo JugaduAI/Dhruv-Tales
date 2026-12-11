@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { ArrowRight, Play, RefreshCw } from 'lucide-react';
+import { GenreCardGrid } from '../components/GenreCardGrid';
+import { GenreRollSliderModal } from '../components/GenreRollSliderModal';
 import { StoryArtwork } from '../components/StoryArtwork';
 import { StoryCarousel } from '../components/StoryCarousel';
 import { useAudioPlayer } from '../hooks/useAudioPlayer';
@@ -52,6 +54,7 @@ export const HomePage: React.FC = () => {
   const role = profile?.role ?? 'user';
   const { playEpisode } = useAudioPlayer();
   const [slideIndex, setSlideIndex] = useState(0);
+  const [activeGenreModal, setActiveGenreModal] = useState<Category | null>(null);
 
   const categoriesById = useMemo(() => {
     const map: Record<string, Category> = {};
@@ -365,38 +368,19 @@ export const HomePage: React.FC = () => {
         </section>
       )}
 
-      {/* Genres Row */}
+      {/* Genres Row (no See all link; clicking opens Roll-Transition Story Preview Slider) */}
       <section className="space-y-4">
         <div className="flex items-end justify-between gap-4">
           <h2 className="font-display text-xl sm:text-2xl font-semibold tracking-tight text-[#F5F3EE]">
             {t('home.browseGenres')}
           </h2>
-          <Link
-            to="/search"
-            className="min-h-[44px] inline-flex items-center px-2 text-xs font-medium text-[var(--accent-gold,#E5A93C)] hover:text-[var(--accent-gold-hover,#F3C669)] transition-colors whitespace-nowrap"
-          >
-            {t('common.seeAll')}
-          </Link>
         </div>
-        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2.5">
-          {categories.map((cat) => {
-            const count = stories.filter((s) => s.genreId === cat.id).length;
-            return (
-              <Link
-                key={cat.id}
-                to={`/search?genre=${cat.id}`}
-                className="group min-h-[68px] p-3.5 rounded-xl bg-[var(--bg-surface,#141418)] border border-white/[0.08] hover:border-[var(--accent-gold,#E5A93C)]/45 transition-colors flex flex-col justify-between"
-              >
-                <span className="text-sm font-medium text-[#F5F3EE] group-hover:text-[var(--accent-gold-hover,#F3C669)] transition-colors truncate">
-                  {lang === 'hi' ? cat.nameHi : cat.nameEn}
-                </span>
-                <span className="text-[11px] text-[#9B968B] tabular-nums mt-1">
-                  {count} {lang === 'hi' ? 'कहानियाँ' : 'series'}
-                </span>
-              </Link>
-            );
-          })}
-        </div>
+        <GenreCardGrid
+          categories={categories}
+          stories={stories}
+          lang={lang}
+          onSelectGenre={setActiveGenreModal}
+        />
       </section>
 
       {/* Dynamic Admin-Ordered Homepage Sections */}
@@ -481,6 +465,16 @@ export const HomePage: React.FC = () => {
           </div>
         </div>
       </footer>
+
+      {/* Circular 3D Roll-Transition Genre Story Preview Slider */}
+      {activeGenreModal && (
+        <GenreRollSliderModal
+          category={activeGenreModal}
+          stories={stories}
+          episodes={episodes}
+          onClose={() => setActiveGenreModal(null)}
+        />
+      )}
     </div>
   );
 };

@@ -230,6 +230,21 @@ export function sanitizeSiteSettings(raw: unknown): SiteSettings {
       typeof rawBrand.supportEmail === 'string' && rawBrand.supportEmail.trim()
         ? rawBrand.supportEmail.trim().slice(0, 160)
         : DEFAULT_SITE_SETTINGS.branding.supportEmail,
+    ...(rawBrand.roleDirectory && typeof rawBrand.roleDirectory === 'object'
+      ? {
+          roleDirectory: Object.fromEntries(
+            Object.entries(rawBrand.roleDirectory as Record<string, unknown>).filter(
+              ([uid, tier]) =>
+                typeof uid === 'string' &&
+                uid.trim().length > 0 &&
+                (tier === 'sovereign' ||
+                  tier === 'sutradhar' ||
+                  tier === 'sentinel' ||
+                  tier === 'voyager')
+            )
+          ) as Record<string, 'sovereign' | 'sutradhar' | 'sentinel' | 'voyager'>,
+        }
+      : {}),
   };
 
   const footer = {
