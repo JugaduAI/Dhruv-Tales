@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  computeConcaveRollTransform,
   computeCylinderMetrics,
   computeCylinderRotationDeg,
   computeShortestStepDelta,
+  easeOutQuart,
   getCylinderSlotOffset,
   getGenreThemeVisual,
   resolveCylinderSlotStoryIndex,
@@ -85,4 +87,31 @@ test('getGenreThemeVisual assigns dedicated background images and animation moti
   const custom = getGenreThemeVisual('custom-desert-tales', 'Desert Tales');
   assert.ok(custom.imageUrl.startsWith('https://'));
   assert.ok(custom.fallbackGradient.includes('linear-gradient'));
+});
+
+test('computeConcaveRollTransform produces flat centered card at rest and inward concave roll during motion', () => {
+  const rest = computeConcaveRollTransform(0, 380);
+  assert.equal(rest.translateX, 0);
+  assert.equal(rest.translateZ, 0);
+  assert.equal(rest.rotateYDeg, 0);
+  assert.equal(rest.scale, 1);
+  assert.equal(rest.opacity, 1);
+
+  // Rolling right (u = +0.5): card shifts right, curves inward (negative rotateY), recedes slightly in Z
+  const rightMid = computeConcaveRollTransform(0.5, 380);
+  assert.ok(rightMid.translateX > 0);
+  assert.ok(rightMid.rotateYDeg < 0);
+  assert.ok(rightMid.translateZ < 0);
+  assert.ok(rightMid.opacity > 0 && rightMid.opacity < 1);
+
+  // Rolling left (u = -0.5): symmetric concave inward curve (positive rotateY)
+  const leftMid = computeConcaveRollTransform(-0.5, 380);
+  assert.equal(leftMid.translateX, -rightMid.translateX);
+  assert.equal(leftMid.rotateYDeg, -rightMid.rotateYDeg);
+  assert.equal(leftMid.translateZ, rightMid.translateZ);
+
+  // Easing curve bounds
+  assert.equal(easeOutQuart(0), 0);
+  assert.equal(easeOutQuart(1), 1);
+  assert.ok(easeOutQuart(0.5) > 0.85);
 });

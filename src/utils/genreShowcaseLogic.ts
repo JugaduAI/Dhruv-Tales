@@ -295,3 +295,51 @@ export function getCylinderSlotOffset(
   if (diff < -slotCount / 2) diff += slotCount;
   return diff;
 }
+
+export interface ConcaveRollTransform {
+  translateX: number;
+  translateZ: number;
+  rotateYDeg: number;
+  scale: number;
+  opacity: number;
+  brightness: number;
+}
+
+export function easeOutQuart(t: number): number {
+  const clamped = Math.max(0, Math.min(1, t));
+  return 1 - Math.pow(1 - clamped, 4);
+}
+
+/**
+ * Computes unbroken 3D concave inner-cylinder ("Android Roll") transform
+ * for a single whole story card at normalized arc position `u` in [-1.2, +1.2]:
+ * - u = 0: dead center front, completely flat and full brightness
+ * - u > 0 (right side): rotates inward (negative rotateY) so the outer edge curves toward viewer
+ * - u < 0 (left side): rotates inward (positive rotateY) so the outer edge curves toward viewer
+ * Keeps each popup card 100% whole and unbroken (no mid-card split).
+ */
+export function computeConcaveRollTransform(
+  u: number,
+  cardWidthPx = 380
+): ConcaveRollTransform {
+  const clampedU = Math.max(-1.25, Math.min(1.25, Number.isFinite(u) ? u : 0));
+  const absU = Math.abs(clampedU);
+  const safeWidth = Math.max(240, cardWidthPx);
+
+  const rotateYDeg = -(clampedU * 56) || 0;
+  const translateX = clampedU * safeWidth * 0.92 || 0;
+  const arcRad = Math.min(Math.PI * 0.48, absU * Math.PI * 0.45);
+  const translateZ = -((1 - Math.cos(arcRad)) * 135) || 0;
+  const scale = Math.max(0.78, 1 - absU * 0.14);
+  const opacity = Math.max(0, Math.min(1, 1 - absU * 0.92));
+  const brightness = Math.max(0.55, 1 - absU * 0.34);
+
+  return {
+    translateX,
+    translateZ,
+    rotateYDeg,
+    scale,
+    opacity,
+    brightness,
+  };
+}

@@ -139,6 +139,31 @@ export interface AccountBannedState {
 }
 
 const DEFAULT_SUPPORT_CONTACT = 'support@dhruvtales.com';
+const CACHED_PROFILE_PREFIX = 'dhruv_tales_verified_profile_v1:';
+
+function loadCachedProfileForUser(uid: string): UserProfile | null {
+  if (typeof window === 'undefined' || !uid) return null;
+  try {
+    const raw = window.localStorage.getItem(`${CACHED_PROFILE_PREFIX}${uid}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as UserProfile;
+    if (parsed && parsed.uid === uid && parsed.role) {
+      return parsed;
+    }
+  } catch {
+    // Ignore corrupt cache
+  }
+  return null;
+}
+
+function saveCachedProfileForUser(profile: UserProfile | null): void {
+  if (typeof window === 'undefined' || !profile?.uid) return;
+  try {
+    window.localStorage.setItem(`${CACHED_PROFILE_PREFIX}${profile.uid}`, JSON.stringify(profile));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 interface AppDataContextValue {
   // Auth & Profile
@@ -702,6 +727,12 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
           if (serverProfile) {
             resolvedProfile = serverProfile;
             nextSyncError = null;
+          } else {
+            // Offline or transient network outage: preserve last verified cached profile so Admins/Creators are never downgraded to Listener
+            const cachedProfile = loadCachedProfileForUser(user.id);
+            if (cachedProfile) {
+              resolvedProfile = cachedProfile;
+            }
           }
         }
 
@@ -715,6 +746,10 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
           );
           setAuthReady(true);
           return;
+        }
+
+        if (!nextSyncError) {
+          saveCachedProfileForUser(resolvedProfile);
         }
 
         // Keep authUser and profile strictly synchronized in the same render batch
@@ -1544,6 +1579,11 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (regResult?.profile) {
         resolvedProfile = regResult.profile;
         nextSyncError = null;
+      } else {
+        const cachedProfile = loadCachedProfileForUser(current.id);
+        if (cachedProfile) {
+          resolvedProfile = cachedProfile;
+        }
       }
     }
 
@@ -1556,12 +1596,16 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
       return;
     }
 
+    if (!nextSyncError) {
+      saveCachedProfileForUser(resolvedProfile);
+    }
+
     setProfile(resolvedProfile);
     setProfileSyncError(nextSyncError);
     setCreatorRequest(req);
   }, [triggerBannedNotice]);
 
-  // Auto-refresh profile when the user returns to this tab (e.g. after updating role in Supabase Dashboard)
+  // Auto-refresh profile when the user returns to this tab or regains internet connectivity
   const lastFocusRefreshRef = useRef<number>(0);
   useEffect(() => {
     if (!authUser || !isSupabaseConfigured || typeof window === 'undefined') return;
@@ -1574,13 +1618,21 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
       void refreshProfileAndRequest();
     };
 
+    const handleBackOnline = () => {
+      lastFocusRefreshRef.current = Date.now();
+      void refreshProfileAndRequest();
+      void refreshCatalog();
+    };
+
     window.addEventListener('focus', handleReturnToTab);
+    window.addEventListener('online', handleBackOnline);
     document.addEventListener('visibilitychange', handleReturnToTab);
     return () => {
       window.removeEventListener('focus', handleReturnToTab);
+      window.removeEventListener('online', handleBackOnline);
       document.removeEventListener('visibilitychange', handleReturnToTab);
     };
-  }, [authUser, refreshProfileAndRequest]);
+  }, [authUser, refreshProfileAndRequest, refreshCatalog]);
 
   const dailyUnlocksRemaining = getRemainingDailyUnlocks(activity.dailyUnlocks, economySettings);
 
