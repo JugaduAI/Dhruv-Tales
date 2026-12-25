@@ -98,7 +98,7 @@
 }
 
 .mini-player-mobile-offset {
-  bottom: calc(3.75rem + env(safe-area-inset-bottom, 0px));
+  bottom: calc(4rem + env(safe-area-inset-bottom, 0px));
 }
 
 @media (min-width: 768px) {
@@ -829,24 +829,6 @@ input[type="range"].dt-trailer-slider:hover::-webkit-slider-thumb {
 .dt-idle-particle-c {
   animation: dtIdleParticleDriftC 9.5s ease-in-out infinite;
   will-change: transform, opacity;
-}
-
-/* Subtle diagonal hover shimmer sweep on Browse by Genre cards */
-.dt-genre-hover-gleam {
-  background: linear-gradient(
-    115deg,
-    transparent 20%,
-    rgba(243, 198, 105, 0.16) 45%,
-    rgba(255, 255, 255, 0.14) 50%,
-    transparent 65%
-  );
-  background-size: 220% 220%;
-  background-position: 0% 0%;
-  transition: background-position 650ms cubic-bezier(0.22, 1, 0.36, 1), opacity 350ms ease;
-}
-
-.group:hover .dt-genre-hover-gleam {
-  background-position: 100% 100%;
 }
 
 

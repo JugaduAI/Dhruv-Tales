@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   ArrowDownLeft,
@@ -12,21 +12,14 @@ import {
   ShieldCheck,
   Sparkles,
   Star,
-  Tv,
   X,
 } from 'lucide-react';
 import type { CoinPackage, CoinTransaction, CoinTransactionType } from '../types';
 import { useAppData } from '../hooks/useAuthAndActivity';
 import { useLanguage } from '../hooks/useLanguage';
-import {
-  getLocalAdWatchedCountToday,
-  REWARDED_AD_UPDATED_EVENT,
-} from '../services/ads/rewardedAdService';
 import { formatInr, type CoinCheckoutReceipt } from '../services/payments/PaymentProvider';
 import { RazorpayCheckoutCancelledError } from '../services/payments/razorpayClient';
-import { canWatchRewardedAd, sanitizeRewardedAdConfig } from '../utils/retentionLogic';
 import { MyCoinsAnalytics } from '../components/MyCoinsAnalytics';
-import { RewardedAdModal } from '../components/RewardedAdModal';
 
 type LedgerFilter = 'all' | 'purchase' | 'spend' | 'bonus' | 'other';
 
@@ -60,7 +53,6 @@ export const WalletPage: React.FC = () => {
     episodeUnlocks,
     coinPackages,
     economySettings,
-    siteSettings,
     buyCoinPackageWithRazorpay,
   } = useAppData();
 
@@ -69,21 +61,6 @@ export const WalletPage: React.FC = () => {
   const [purchaseError, setPurchaseError] = useState<string | null>(null);
   const [latestReceipt, setLatestReceipt] = useState<CoinCheckoutReceipt | null>(null);
   const [filter, setFilter] = useState<LedgerFilter>('all');
-  const [showAdModal, setShowAdModal] = useState(false);
-  const [adCountToday, setAdCountToday] = useState<number>(() =>
-    getLocalAdWatchedCountToday(firebaseUser?.id)
-  );
-  const [adSuccessBanner, setAdSuccessBanner] = useState<string | null>(null);
-
-  useEffect(() => {
-    setAdCountToday(getLocalAdWatchedCountToday(firebaseUser?.id));
-    const onAdUpdate = () => setAdCountToday(getLocalAdWatchedCountToday(firebaseUser?.id));
-    window.addEventListener(REWARDED_AD_UPDATED_EVENT, onAdUpdate);
-    return () => window.removeEventListener(REWARDED_AD_UPDATED_EVENT, onAdUpdate);
-  }, [firebaseUser?.id]);
-
-  const adConfig = sanitizeRewardedAdConfig(siteSettings.branding.rewardedAdConfig);
-  const adEligibility = canWatchRewardedAd(adConfig, adCountToday);
 
   const activePackages = useMemo(
     () =>
@@ -273,62 +250,6 @@ export const WalletPage: React.FC = () => {
           </div>
         )}
       </section>
-
-      {/* Separate Section: Earn Free Stars by Watching a Rewarded Ad */}
-      {adConfig.enabled && (
-        <section
-          aria-labelledby="earn-stars-ad-heading"
-          data-testid="wallet-earn-ad-section"
-          className="rounded-2xl bg-gradient-to-r from-[#111E1B] via-[#141818] to-[#141418] border border-emerald-400/30 p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
-        >
-          <div className="space-y-1.5 min-w-0">
-            <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-emerald-300 inline-flex items-center gap-1.5">
-              <Tv className="w-3.5 h-3.5" aria-hidden="true" />
-              {lang === 'hi' ? 'मुफ़्त स्टार्स कमाएँ' : 'Earn Free Stars'}
-            </p>
-            <h2
-              id="earn-stars-ad-heading"
-              className="font-display text-xl sm:text-2xl font-semibold text-[#F5F3EE]"
-            >
-              {lang === 'hi'
-                ? `विज्ञापन देखें और +${adConfig.rewardStars} स्टार्स पाएँ`
-                : `Watch a short ad for +${adConfig.rewardStars} Stars`}
-            </h2>
-            <p className="text-xs text-[#A39E93] tabular-nums">
-              {adEligibility.allowed
-                ? lang === 'hi'
-                  ? `आज शेष: ${adEligibility.remainingToday} / ${adConfig.dailyLimit} · पूरा देखने के बाद ही स्टार्स क्रेडिट होंगे।`
-                  : `Remaining today: ${adEligibility.remainingToday} / ${adConfig.dailyLimit} · Credited only after finishing the ad.`
-                : lang === 'hi'
-                  ? `आज की सीमा (${adConfig.dailyLimit}/${adConfig.dailyLimit}) पूरी हो चुकी है। कल फिर प्रयास करें।`
-                  : `Daily limit reached (${adConfig.dailyLimit}/${adConfig.dailyLimit}). Come back tomorrow.`}
-            </p>
-            {adSuccessBanner && (
-              <p className="text-xs font-medium text-emerald-300 pt-0.5">{adSuccessBanner}</p>
-            )}
-          </div>
-
-          <button
-            type="button"
-            data-testid="wallet-watch-ad-btn"
-            disabled={!adEligibility.allowed}
-            onClick={() => {
-              setAdSuccessBanner(null);
-              setShowAdModal(true);
-            }}
-            className="min-h-[46px] px-5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-[#07120E] text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0"
-          >
-            <Tv className="w-4 h-4" aria-hidden="true" />
-            {adEligibility.allowed
-              ? lang === 'hi'
-                ? `विज्ञापन देखें (+${adConfig.rewardStars} ★)`
-                : `Watch Ad & Earn (+${adConfig.rewardStars} ★)`
-              : lang === 'hi'
-                ? 'सीमा पूरी हुई'
-                : 'Limit Reached'}
-          </button>
-        </section>
-      )}
 
       {/* Buy Coins — Admin-Defined Packages */}
       <section aria-labelledby="buy-coins-heading" className="space-y-4">
@@ -635,18 +556,6 @@ export const WalletPage: React.FC = () => {
             </div>
           </div>
         </div>
-      )}
-      {showAdModal && (
-        <RewardedAdModal
-          onClose={() => setShowAdModal(false)}
-          onRewardClaimed={(stars) => {
-            setAdSuccessBanner(
-              lang === 'hi'
-                ? `बधाई हो! +${stars} स्टार्स आपके वॉलेट में जुड़ गए।`
-                : `Credited +${stars} Stars to your wallet!`
-            );
-          }}
-        />
       )}
     </div>
   );

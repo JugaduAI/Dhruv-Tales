@@ -386,12 +386,6 @@ export const GenreCardGrid: React.FC<GenreCardGridProps> = ({
             {/* Layered 2D atmospheric visual motion (no prototype icons) */}
             <GenreAtmosphericVisual kind={theme.key} />
 
-            {/* Subtle diagonal shimmer gleam on hover */}
-            <div
-              aria-hidden="true"
-              className="pointer-events-none absolute inset-0 opacity-0 group-hover:opacity-100 transition-opacity duration-500 dt-genre-hover-gleam"
-            />
-
             {/* Crisp foreground label + story count */}
             <span className="relative z-10 text-sm font-semibold text-[#F5F3EE] group-hover:text-[#F3C669] transition-colors truncate drop-shadow-sm">
               {label}
@@ -399,10 +393,6 @@ export const GenreCardGrid: React.FC<GenreCardGridProps> = ({
             <span className="relative z-10 text-[11px] text-[#D6D2C9]/90 tabular-nums mt-1 drop-shadow-sm">
               {count} {lang === 'hi' ? 'कहानियाँ' : 'series'}
             </span>
-            <span
-              aria-hidden="true"
-              className="pointer-events-none absolute bottom-0 left-3 right-3 h-[2px] rounded-full bg-gradient-to-r from-transparent via-[#E5A93C] to-transparent opacity-0 group-hover:opacity-90 transition-opacity duration-300"
-            />
           </button>
         );
       })}

@@ -1,23 +1,16 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Download, Play, Trash2, UserCheck } from 'lucide-react';
+import { Play, Trash2, UserCheck } from 'lucide-react';
 import { StoryArtwork } from '../components/StoryArtwork';
 import { StoryCard } from '../components/StoryCard';
 import { useAudioPlayer } from '../hooks/useAudioPlayer';
 import { useAppData } from '../hooks/useAuthAndActivity';
 import { useLanguage } from '../hooks/useLanguage';
 import { formatDuration } from '../services/access/episodeAccess';
-import {
-  loadOfflineEpisodes,
-  OFFLINE_CACHE_UPDATED_EVENT,
-  removeEpisodeFromOffline,
-  type OfflineEpisodeRecord,
-} from '../services/offline/offlineCacheService';
-import { formatBytesCompact } from '../utils/retentionLogic';
 import { extractEpisodeIdFromBookmarkTarget } from '../utils/shortsReelLogic';
 import type { Category } from '../types';
 
-type LibraryTab = 'history' | 'bookmarks' | 'favorites' | 'downloads' | 'following' | 'unlocks';
+type LibraryTab = 'history' | 'bookmarks' | 'favorites' | 'following' | 'unlocks';
 
 export const LibraryPage: React.FC = () => {
   const { lang, t } = useLanguage();
@@ -36,15 +29,6 @@ export const LibraryPage: React.FC = () => {
   const { playEpisode } = useAudioPlayer();
 
   const [activeTab, setActiveTab] = useState<LibraryTab>('history');
-  const [offlineRecords, setOfflineRecords] = useState<OfflineEpisodeRecord[]>(() =>
-    loadOfflineEpisodes()
-  );
-
-  useEffect(() => {
-    const onOfflineChange = () => setOfflineRecords(loadOfflineEpisodes());
-    window.addEventListener(OFFLINE_CACHE_UPDATED_EVENT, onOfflineChange);
-    return () => window.removeEventListener(OFFLINE_CACHE_UPDATED_EVENT, onOfflineChange);
-  }, []);
 
   const categoriesById = useMemo(() => {
     const map: Record<string, Category> = {};
@@ -106,11 +90,6 @@ export const LibraryPage: React.FC = () => {
       id: 'favorites',
       label: t('library.tabFavorites'),
       count: favoriteStories.length + likedEpisodes.length,
-    },
-    {
-      id: 'downloads',
-      label: lang === 'hi' ? 'डाउनलोड' : 'Downloads',
-      count: offlineRecords.length,
     },
     { id: 'following', label: t('library.tabFollowing'), count: followedCreators.length },
     {
@@ -324,69 +303,6 @@ export const LibraryPage: React.FC = () => {
                 ))}
               </div>
             )}
-          </div>
-        )
-      )}
-
-      {activeTab === 'downloads' && (
-        offlineRecords.length === 0 ? (
-          <EmptyState
-            message={
-              lang === 'hi'
-                ? 'अभी कोई ऑफ़लाइन एपिसोड सेव नहीं है। किसी भी एपिसोड के विवरण से ऑफ़लाइन सेव करें।'
-                : 'No offline episodes saved yet. Save unlocked episodes for offline listening from the player or story page.'
-            }
-            cta={t('library.browseCta')}
-          />
-        ) : (
-          <div className="space-y-3" data-testid="library-downloads-list">
-            {offlineRecords.map((rec) => {
-              const story = stories.find((s) => s.id === rec.storyId);
-              const ep = episodes.find((e) => e.id === rec.episodeId);
-              return (
-                <div
-                  key={rec.episodeId}
-                  className="rounded-xl bg-[#141418] border border-white/[0.08] p-4 flex flex-wrap items-center justify-between gap-4"
-                >
-                  <div className="flex items-center gap-3.5 min-w-0 flex-1">
-                    <span className="w-10 h-10 rounded-xl bg-emerald-500/15 border border-emerald-400/35 text-emerald-300 flex items-center justify-center shrink-0">
-                      <Download className="w-4 h-4" aria-hidden="true" />
-                    </span>
-                    <div className="min-w-0">
-                      <p className="text-sm font-semibold text-[#F5F3EE] truncate">
-                        {lang === 'hi' ? rec.storyTitleHi || rec.storyTitle : rec.storyTitle} — Ep{' '}
-                        {rec.episodeNumber}
-                      </p>
-                      <p className="text-xs text-[#A39E93] truncate tabular-nums">
-                        {lang === 'hi' ? rec.titleHi || rec.title : rec.title} ·{' '}
-                        {formatDuration(rec.durationSec)} ·{' '}
-                        {rec.mediaCached ? formatBytesCompact(rec.sizeBytes) : (lang === 'hi' ? 'मेटाडेटा सेव्ड' : 'Saved offline')}
-                      </p>
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    {story && ep && (
-                      <button
-                        type="button"
-                        onClick={() => void playEpisode(story, ep)}
-                        className="min-h-[40px] px-3.5 rounded-xl bg-[#E5A93C] text-[#0B0B0E] text-xs font-semibold hover:bg-[#F3C669] inline-flex items-center gap-1.5"
-                      >
-                        <Play className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
-                        {t('player.play')}
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => void removeEpisodeFromOffline(rec.episodeId)}
-                      aria-label={lang === 'hi' ? 'डाउनलोड हटाएँ' : 'Remove offline copy'}
-                      className="min-h-[40px] px-3 rounded-xl border border-rose-500/30 text-rose-300 hover:bg-rose-500/10 inline-flex items-center gap-1 text-xs"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
           </div>
         )
       )}

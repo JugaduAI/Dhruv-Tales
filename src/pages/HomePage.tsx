@@ -3,7 +3,6 @@ import { Link, useNavigate } from 'react-router-dom';
 import { ArrowRight, Play, RefreshCw } from 'lucide-react';
 import { GenreCardGrid } from '../components/GenreCardGrid';
 import { GenreRollSliderModal } from '../components/GenreRollSliderModal';
-import { HomePreviewReel } from '../components/HomePreviewReel';
 import { StoryArtwork } from '../components/StoryArtwork';
 import { StoryCarousel } from '../components/StoryCarousel';
 import { useAudioPlayer } from '../hooks/useAudioPlayer';
@@ -383,15 +382,6 @@ export const HomePage: React.FC = () => {
           onSelectGenre={setActiveGenreModal}
         />
       </section>
-
-      {/* Swipeable Preview Reel with quick Trailer Popup & Open Story actions */}
-      {stories.length > 0 && (
-        <HomePreviewReel
-          stories={stories}
-          episodes={episodes}
-          categoriesById={categoriesById}
-        />
-      )}
 
       {/* Dynamic Admin-Ordered Homepage Sections */}
       {orderedSections.map((section) => {

@@ -475,14 +475,6 @@ export interface LegalPageDocument {
   updatedAt?: string;
 }
 
-export interface RewardedAdConfig {
-  enabled: boolean;
-  rewardStars: number;
-  dailyLimit: number;
-  adDurationSec: number;
-  provider: 'preview_timer' | 'custom_adapter';
-}
-
 export interface SiteBrandingSettings {
   appNameEn: string;
   appNameHi: string;
@@ -496,8 +488,6 @@ export interface SiteBrandingSettings {
   supportEmail: string;
   /** Persisted uid -> PlatformRoleTier map for 4-tier RBAC without breaking Postgres role check constraints */
   roleDirectory?: Record<string, PlatformRoleTier>;
-  /** Admin-configurable rewarded ad settings stored safely inside branding jsonb */
-  rewardedAdConfig?: RewardedAdConfig;
 }
 
 export interface SiteFooterSettings {

@@ -245,25 +245,6 @@ export function sanitizeSiteSettings(raw: unknown): SiteSettings {
           ) as Record<string, 'sovereign' | 'sutradhar' | 'sentinel' | 'voyager'>,
         }
       : {}),
-    ...(rawBrand.rewardedAdConfig && typeof rawBrand.rewardedAdConfig === 'object'
-      ? (() => {
-          const adRaw = rawBrand.rewardedAdConfig as Record<string, unknown>;
-          const clampInt = (v: unknown, fallback: number, min: number, max: number) =>
-            typeof v === 'number' && Number.isFinite(v)
-              ? Math.max(min, Math.min(max, Math.floor(v)))
-              : fallback;
-          return {
-            rewardedAdConfig: {
-              enabled: typeof adRaw.enabled === 'boolean' ? adRaw.enabled : true,
-              rewardStars: clampInt(adRaw.rewardStars, 5, 1, 100),
-              dailyLimit: clampInt(adRaw.dailyLimit, 5, 0, 50),
-              adDurationSec: clampInt(adRaw.adDurationSec, 10, 3, 60),
-              provider:
-                adRaw.provider === 'custom_adapter' ? ('custom_adapter' as const) : ('preview_timer' as const),
-            },
-          };
-        })()
-      : {}),
   };
 
   const footer = {

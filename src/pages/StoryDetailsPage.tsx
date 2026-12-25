@@ -4,10 +4,8 @@ import {
   ArrowLeft,
   Bookmark,
   Check,
-  Download,
   Film,
   Heart,
-  MessageCircle,
   Pause,
   Play,
   Sparkles,
@@ -15,16 +13,9 @@ import {
   UserCheck,
   UserPlus,
 } from 'lucide-react';
-import { EpisodeEngagementSheet } from '../components/EpisodeEngagementSheet';
 import { EpisodeUnlockModal } from '../components/EpisodeUnlockModal';
 import { StoryArtwork } from '../components/StoryArtwork';
 import { StoryConstellation } from '../components/StoryConstellation';
-import {
-  loadOfflineEpisodes,
-  OFFLINE_CACHE_UPDATED_EVENT,
-  removeEpisodeFromOffline,
-  saveEpisodeForOffline,
-} from '../services/offline/offlineCacheService';
 import { useAudioPlayer } from '../hooks/useAudioPlayer';
 import { useAppData } from '../hooks/useAuthAndActivity';
 import { useLanguage } from '../hooks/useLanguage';
@@ -72,17 +63,6 @@ export const StoryDetailsPage: React.FC = () => {
     null
   );
   const [unlockModalEpisode, setUnlockModalEpisode] = useState<Episode | null>(null);
-  const [engagementEpisode, setEngagementEpisode] = useState<Episode | null>(null);
-  const [offlineIds, setOfflineIds] = useState<Set<string>>(
-    () => new Set(loadOfflineEpisodes().map((r) => r.episodeId))
-  );
-  const [savingOfflineId, setSavingOfflineId] = useState<string | null>(null);
-
-  useEffect(() => {
-    const syncOffline = () => setOfflineIds(new Set(loadOfflineEpisodes().map((r) => r.episodeId)));
-    window.addEventListener(OFFLINE_CACHE_UPDATED_EVENT, syncOffline);
-    return () => window.removeEventListener(OFFLINE_CACHE_UPDATED_EVENT, syncOffline);
-  }, []);
 
   const story = useMemo(() => stories.find((s) => s.id === storyId) ?? null, [stories, storyId]);
 
@@ -532,72 +512,7 @@ export const StoryDetailsPage: React.FC = () => {
                 </div>
 
                 {/* Action Button */}
-                <div className="shrink-0 pl-10 sm:pl-0 flex items-center gap-2">
-                  <button
-                    type="button"
-                    data-testid={`episode-discuss-btn-${ep.episodeNumber}`}
-                    onClick={() => setEngagementEpisode(ep)}
-                    aria-label={
-                      lang === 'hi'
-                        ? `एपिसोड ${ep.episodeNumber} टिप्पणी और प्रतिक्रियाएँ`
-                        : `Discuss Episode ${ep.episodeNumber}`
-                    }
-                    title={lang === 'hi' ? 'चर्चा और प्रतिक्रियाएँ' : 'Comments & Reactions'}
-                    className="min-w-[42px] min-h-[44px] rounded-xl bg-[#1C1C22] border border-white/10 text-[#A39E93] hover:text-[#F5F3EE] hover:border-[#E5A93C]/50 inline-flex items-center justify-center transition-colors"
-                  >
-                    <MessageCircle className="w-4 h-4" aria-hidden="true" />
-                  </button>
-
-                  {access.allowed && (
-                    <button
-                      type="button"
-                      disabled={savingOfflineId === ep.id}
-                      onClick={() => {
-                        void (async () => {
-                          if (offlineIds.has(ep.id)) {
-                            await removeEpisodeFromOffline(ep.id);
-                          } else {
-                            setSavingOfflineId(ep.id);
-                            try {
-                              await saveEpisodeForOffline(story, ep);
-                            } finally {
-                              setSavingOfflineId(null);
-                            }
-                          }
-                        })();
-                      }}
-                      aria-label={
-                        offlineIds.has(ep.id)
-                          ? lang === 'hi'
-                            ? 'ऑफ़लाइन कॉपी हटाएँ'
-                            : 'Remove offline copy'
-                          : lang === 'hi'
-                            ? 'ऑफ़लाइन सेव करें'
-                            : 'Save offline'
-                      }
-                      title={
-                        offlineIds.has(ep.id)
-                          ? lang === 'hi'
-                            ? 'ऑफ़लाइन सेव्ड'
-                            : 'Saved offline'
-                          : lang === 'hi'
-                            ? 'ऑफ़लाइन सेव करें'
-                            : 'Save for offline'
-                      }
-                      className={`min-w-[42px] min-h-[44px] rounded-xl border inline-flex items-center justify-center transition-colors ${
-                        offlineIds.has(ep.id)
-                          ? 'bg-emerald-500/15 border-emerald-400/45 text-emerald-300'
-                          : 'bg-[#1C1C22] border-white/10 text-[#A39E93] hover:text-[#F5F3EE] hover:border-white/25'
-                      }`}
-                    >
-                      {offlineIds.has(ep.id) ? (
-                        <Check className="w-4 h-4" aria-hidden="true" />
-                      ) : (
-                        <Download className="w-4 h-4" aria-hidden="true" />
-                      )}
-                    </button>
-                  )}
-
+                <div className="shrink-0 pl-10 sm:pl-0">
                   {access.allowed ? (
                     <button
                       type="button"
@@ -681,14 +596,6 @@ export const StoryDetailsPage: React.FC = () => {
             await playEpisode(story, target, undefined, unlockedEntry);
           }}
           onClose={() => setUnlockModalEpisode(null)}
-        />
-      )}
-
-      {/* Per-Episode Comments & Reactions Sheet */}
-      {engagementEpisode && (
-        <EpisodeEngagementSheet
-          episode={engagementEpisode}
-          onClose={() => setEngagementEpisode(null)}
         />
       )}
     </div>

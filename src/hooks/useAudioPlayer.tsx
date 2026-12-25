@@ -26,24 +26,9 @@ import {
   getMediaProvider,
   type MediaPlaybackResolution,
 } from '../services/media';
-import {
-  AUTOPLAY_COUNTDOWN_SEC,
-  shouldShowAutoPlayCountdown,
-} from '../utils/retentionLogic';
 import { useAppData } from './useAuthAndActivity';
 
 export const PLAYBACK_SPEEDS = [0.75, 1, 1.25, 1.5, 1.75, 2] as const;
-const AUTOPLAY_STORAGE_KEY = 'dhruv_tales_autoplay_next_v1';
-
-function readStoredAutoPlay(): boolean {
-  try {
-    const raw = window.localStorage.getItem(AUTOPLAY_STORAGE_KEY);
-    if (raw === '0' || raw === 'false') return false;
-    return true;
-  } catch {
-    return true;
-  }
-}
 
 interface PendingMediaHandoff {
   targetFormat: PlaybackFormat;
@@ -77,12 +62,6 @@ interface AudioPlayerContextValue {
   activeChoicePoint: EpisodeChoicePoint | null;
   hasPrevious: boolean;
   hasNext: boolean;
-  autoPlayEnabled: boolean;
-  autoPlayNextEpisode: Episode | null;
-  autoPlayRemainingSec: number;
-  setAutoPlayEnabled: (enabled: boolean) => void;
-  confirmAutoPlayNext: () => Promise<void>;
-  cancelAutoPlay: () => void;
   attachVideoElement: (el: HTMLVideoElement | null) => void;
   playEpisode: (
     story: Story,
@@ -163,9 +142,6 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [videoError, setVideoError] = useState<string | null>(null);
   const [activeChoicePoint, setActiveChoicePoint] = useState<EpisodeChoicePoint | null>(null);
-  const [autoPlayEnabled, setAutoPlayEnabledState] = useState<boolean>(readStoredAutoPlay);
-  const [autoPlayNextEpisode, setAutoPlayNextEpisode] = useState<Episode | null>(null);
-  const [autoPlayRemainingSec, setAutoPlayRemainingSec] = useState<number>(0);
 
   // Refs for synchronous reads inside event callbacks & beforeunload
   const activeFormatRef = useRef<PlaybackFormat>('audio');
@@ -178,8 +154,6 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
   const isPlayingRef = useRef<boolean>(false);
   const isExpandedRef = useRef<boolean>(false);
   const mediaResolutionRef = useRef<MediaPlaybackResolution | null>(null);
-  const autoPlayEnabledRef = useRef<boolean>(autoPlayEnabled);
-  const autoPlayTimerRef = useRef<number | null>(null);
 
   activeFormatRef.current = activeFormat;
   currentStoryRef.current = currentStory;
@@ -191,41 +165,6 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
   isPlayingRef.current = isPlaying;
   isExpandedRef.current = isExpanded;
   mediaResolutionRef.current = mediaResolution;
-  autoPlayEnabledRef.current = autoPlayEnabled;
-
-  const cancelAutoPlay = useCallback(() => {
-    if (autoPlayTimerRef.current !== null) {
-      window.clearInterval(autoPlayTimerRef.current);
-      autoPlayTimerRef.current = null;
-    }
-    setAutoPlayNextEpisode(null);
-    setAutoPlayRemainingSec(0);
-  }, []);
-
-  const setAutoPlayEnabled = useCallback(
-    (enabled: boolean) => {
-      setAutoPlayEnabledState(enabled);
-      autoPlayEnabledRef.current = enabled;
-      try {
-        window.localStorage.setItem(AUTOPLAY_STORAGE_KEY, enabled ? '1' : '0');
-      } catch {
-        // Ignore storage write errors
-      }
-      if (!enabled) {
-        cancelAutoPlay();
-      }
-    },
-    [cancelAutoPlay]
-  );
-
-  useEffect(() => {
-    return () => {
-      if (autoPlayTimerRef.current !== null) {
-        window.clearInterval(autoPlayTimerRef.current);
-        autoPlayTimerRef.current = null;
-      }
-    };
-  }, []);
 
   // Lazy-initialize single HTMLAudioElement instance
   if (!audioElRef.current && typeof Audio !== 'undefined') {
@@ -285,10 +224,6 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
     if (currentEpisode.choicePoint) return true;
     return currentIdx >= 0 && currentIdx < storyEpisodes.length - 1;
   }, [currentEpisode, currentIdx, storyEpisodes.length]);
-  const storyEpisodesRef = useRef<Episode[]>(storyEpisodes);
-  storyEpisodesRef.current = storyEpisodes;
-  const currentIdxRef = useRef<number>(currentIdx);
-  currentIdxRef.current = currentIdx;
 
   const persistProgress = useCallback(
     (posSec: number, durSec: number, completed = false) => {
@@ -622,7 +557,6 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
       if (episode.choicePoint) {
         triggeredChoicesRef.current.delete(episode.choicePoint.id);
       }
-      cancelAutoPlay();
 
       setCurrentStory(story);
       setCurrentEpisode(episode);
@@ -665,7 +599,6 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
       }
     },
     [
-      cancelAutoPlay,
       dailyUnlocks,
       episodeUnlocks,
       economySettings,
@@ -1042,49 +975,7 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
     }
   }, [currentStory, hasPrevious, storyEpisodes, currentIdx, playEpisode]);
 
-  const confirmAutoPlayNext = useCallback(async () => {
-    const targetEp = autoPlayNextEpisode;
-    const story = currentStoryRef.current;
-    cancelAutoPlay();
-    if (!story || !targetEp) return;
-    const keepFormat = activeFormatRef.current === 'video' ? 'video' : undefined;
-    await playEpisode(story, targetEp, 0, undefined, keepFormat, undefined, {
-      autoExpand: isExpandedRef.current,
-    });
-  }, [autoPlayNextEpisode, cancelAutoPlay, playEpisode]);
-
-  const startAutoPlayCountdown = useCallback(
-    (nextEp: Episode) => {
-      cancelAutoPlay();
-      setAutoPlayNextEpisode(nextEp);
-      setAutoPlayRemainingSec(AUTOPLAY_COUNTDOWN_SEC);
-
-      autoPlayTimerRef.current = window.setInterval(() => {
-        setAutoPlayRemainingSec((prev) => {
-          if (prev <= 1) {
-            if (autoPlayTimerRef.current !== null) {
-              window.clearInterval(autoPlayTimerRef.current);
-              autoPlayTimerRef.current = null;
-            }
-            const story = currentStoryRef.current;
-            setAutoPlayNextEpisode(null);
-            if (story) {
-              const keepFormat = activeFormatRef.current === 'video' ? 'video' : undefined;
-              void playEpisode(story, nextEp, 0, undefined, keepFormat, undefined, {
-                autoExpand: isExpandedRef.current,
-              });
-            }
-            return 0;
-          }
-          return prev - 1;
-        });
-      }, 1000);
-    },
-    [cancelAutoPlay, playEpisode]
-  );
-
   const closePlayer = useCallback(() => {
-    cancelAutoPlay();
     fallbackCandidatesRef.current = [];
     candidateIdxRef.current = 0;
     const el = getActiveMediaElement();
@@ -1102,7 +993,7 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
     setMediaResolution(null);
     setActiveVideoUrl(null);
     setVideoError(null);
-  }, [cancelAutoPlay, getActiveMediaElement, persistProgress]);
+  }, [getActiveMediaElement, persistProgress]);
 
   // Attach shared DOM event listeners to BOTH <audio> and <video>
   const bindMediaListeners = useCallback(
@@ -1172,22 +1063,8 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
 
         persistProgress(d, d, true);
 
-        const nextEp =
-          currentIdxRef.current >= 0
-            ? storyEpisodesRef.current[currentIdxRef.current + 1] ?? null
-            : null;
-        if (
-          shouldShowAutoPlayCountdown({
-            autoPlayEnabled: autoPlayEnabledRef.current,
-            hasNextEpisode: Boolean(nextEp),
-            hasChoicePoint: Boolean(ep?.choicePoint),
-            isEnding: Boolean(ep?.isEnding),
-            episodeEnded: true,
-            cancelledForEpisode: false,
-          }) &&
-          nextEp
-        ) {
-          startAutoPlayCountdown(nextEp);
+        if (ep && !ep.isEnding && !ep.choicePoint) {
+          void playNextEpisode();
         }
       };
 
@@ -1272,8 +1149,8 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
       applyPendingHandoff,
       isSignedUrlExpiringSoon,
       persistProgress,
+      playNextEpisode,
       refreshSignedStreamIfNeeded,
-      startAutoPlayCountdown,
       triggerChoiceOverlayForEpisode,
       tryNextMediaCandidate,
     ]
@@ -1378,12 +1255,6 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
         activeChoicePoint,
         hasPrevious,
         hasNext,
-        autoPlayEnabled,
-        autoPlayNextEpisode,
-        autoPlayRemainingSec,
-        setAutoPlayEnabled,
-        confirmAutoPlayNext,
-        cancelAutoPlay,
         attachVideoElement,
         playEpisode,
         pausePlayback,
