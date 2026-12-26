@@ -1,9 +1,16 @@
 import React, { useEffect, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { AlertCircle, CheckCircle2, Gift, Lock, Star, X } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Gift, Lock, Star, Tv, X } from 'lucide-react';
 import type { Episode, Story } from '../types';
+import { useAppData } from '../hooks/useAuthAndActivity';
 import { useLanguage } from '../hooks/useLanguage';
 import { resolveEffectiveEpisodePrice } from '../services/access/episodeAccess';
+import { getLocalAdWatchedCountToday, REWARDED_AD_UPDATED_EVENT } from '../services/ads/rewardedAdService';
+import {
+  canWatchRewardedAd,
+  sanitizeRewardedAdConfig,
+} from '../utils/retentionLogic';
+import { RewardedAdModal } from './RewardedAdModal';
 
 interface EpisodeUnlockModalProps {
   story: Story;
@@ -29,10 +36,24 @@ export const EpisodeUnlockModal: React.FC<EpisodeUnlockModalProps> = ({
   onClose,
 }) => {
   const { lang, t } = useLanguage();
+  const { authUser, siteSettings } = useAppData();
   const navigate = useNavigate();
   const location = useLocation();
   const [busy, setBusy] = useState<'coins' | 'daily' | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [showAdModal, setShowAdModal] = useState(false);
+  const [watchedToday, setWatchedToday] = useState<number>(() =>
+    getLocalAdWatchedCountToday(authUser?.id)
+  );
+
+  useEffect(() => {
+    setWatchedToday(getLocalAdWatchedCountToday(authUser?.id));
+    const onUpdated = () => setWatchedToday(getLocalAdWatchedCountToday(authUser?.id));
+    window.addEventListener(REWARDED_AD_UPDATED_EVENT, onUpdated);
+    return () => window.removeEventListener(REWARDED_AD_UPDATED_EVENT, onUpdated);
+  }, [authUser?.id]);
+  const adConfig = sanitizeRewardedAdConfig(siteSettings.branding.rewardedAdConfig);
+  const adEligibility = canWatchRewardedAd(adConfig, watchedToday);
 
   const effectivePrice = resolveEffectiveEpisodePrice(episode, story);
   const hasStoryOverride =
@@ -43,11 +64,11 @@ export const EpisodeUnlockModal: React.FC<EpisodeUnlockModalProps> = ({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !busy) onClose();
+      if (e.key === 'Escape' && !busy && !showAdModal) onClose();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [busy, onClose]);
+  }, [busy, showAdModal, onClose]);
 
   const handleConfirmCoinUnlock = async () => {
     setBusy('coins');
@@ -93,7 +114,7 @@ export const EpisodeUnlockModal: React.FC<EpisodeUnlockModalProps> = ({
       data-testid="episode-unlock-modal"
       className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
       onClick={(e) => {
-        if (e.target === e.currentTarget && !busy) onClose();
+        if (e.target === e.currentTarget && !busy && !showAdModal) onClose();
       }}
     >
       <div className="w-full max-w-md rounded-2xl bg-[#141418] border border-white/12 p-6 shadow-2xl space-y-5">
@@ -190,7 +211,7 @@ export const EpisodeUnlockModal: React.FC<EpisodeUnlockModalProps> = ({
           </p>
         )}
 
-        {/* Primary & Secondary Actions */}
+        {/* Primary & Secondary Actions — SEPARATE Buy Stars vs Watch Ad & Earn Stars buttons */}
         <div className="space-y-2.5">
           {hasEnoughCoins ? (
             <button
@@ -218,6 +239,26 @@ export const EpisodeUnlockModal: React.FC<EpisodeUnlockModalProps> = ({
             </button>
           )}
 
+          {/* Separate Rewarded Ad Button */}
+          {adConfig.enabled && (
+            <button
+              type="button"
+              data-testid="unlock-modal-watch-ad-btn"
+              disabled={busy !== null || !adEligibility.allowed}
+              onClick={() => setShowAdModal(true)}
+              className="w-full min-h-[44px] rounded-xl border border-emerald-400/45 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-50 text-sm font-semibold transition-colors inline-flex items-center justify-center gap-2"
+            >
+              <Tv className="w-4 h-4" aria-hidden="true" />
+              {adEligibility.allowed
+                ? lang === 'hi'
+                  ? `विज्ञापन देखें और +${adConfig.rewardStars} स्टार्स कमाएँ (${adEligibility.remainingToday} शेष)`
+                  : `Watch Ad & Earn +${adConfig.rewardStars} Stars (${adEligibility.remainingToday} left)`
+                : lang === 'hi'
+                  ? 'आज की विज्ञापन सीमा पूरी हो गई'
+                  : 'Daily ad reward limit reached'}
+            </button>
+          )}
+
           {dailyFreeEnabled && remainingDailyFree > 0 && (
             <button
               type="button"
@@ -237,6 +278,10 @@ export const EpisodeUnlockModal: React.FC<EpisodeUnlockModalProps> = ({
           )}
         </div>
       </div>
+
+      {showAdModal && (
+        <RewardedAdModal onClose={() => setShowAdModal(false)} />
+      )}
     </div>
   );
 };

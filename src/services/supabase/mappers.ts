@@ -251,7 +251,7 @@ function parseMediaRef(raw: unknown): MediaRef | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const r = raw as Record<string, unknown>;
   const provider =
-    r.provider === 'drive' || r.provider === 'youtube' || r.provider === 'gcs'
+    r.provider === 'drive' || r.provider === 'youtube' || r.provider === 'gcs' || r.provider === 's3'
       ? r.provider
       : 'demo';
   const id = typeof r.id === 'string' ? r.id.trim() : '';

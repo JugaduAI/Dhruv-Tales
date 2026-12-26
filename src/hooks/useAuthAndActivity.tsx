@@ -1292,7 +1292,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
         completedAt: Date.now(),
         message: result.alreadyProcessed
           ? 'This payment was already processed and credited to your wallet.'
-          : `Verified via Razorpay — credited ${totalCoins} Stars to your wallet.`,
+          : `Payment verified — credited ${totalCoins} Stars to your wallet.`,
       };
 
       return {

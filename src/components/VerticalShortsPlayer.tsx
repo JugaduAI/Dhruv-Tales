@@ -17,6 +17,7 @@ import {
   Loader2,
   Lock,
   Maximize2,
+  MessageCircle,
   Minimize2,
   Music2,
   Pause,
@@ -24,8 +25,10 @@ import {
   RefreshCw,
   RotateCcw,
   RotateCw,
+  SkipForward,
   Sparkles,
   Star,
+  Tv,
   Volume2,
   VolumeX,
   X,
@@ -39,8 +42,16 @@ import {
   getRemainingDailyUnlocks,
   resolveEffectiveEpisodePrice,
 } from '../services/access/episodeAccess';
+import {
+  getLocalAdWatchedCountToday,
+  REWARDED_AD_UPDATED_EVENT,
+} from '../services/ads/rewardedAdService';
 import { getEpisodeFormats } from '../services/interactive/storyGraph';
 import type { Episode } from '../types';
+import {
+  canWatchRewardedAd,
+  sanitizeRewardedAdConfig,
+} from '../utils/retentionLogic';
 import {
   computeVerticalCylinderRollTransform,
   formatCreatorHandle,
@@ -54,7 +65,9 @@ import {
 } from '../utils/shortsReelLogic';
 import { sanitizeSafeUrl } from '../utils/validation';
 import { ChoiceOverlay } from './ChoiceOverlay';
+import { EpisodeEngagementSheet } from './EpisodeEngagementSheet';
 import { IdleAmbientParticles } from './IdleAmbientParticles';
+import { RewardedAdModal } from './RewardedAdModal';
 import { StoryArtwork } from './StoryArtwork';
 
 interface VerticalShortsPlayerProps {
@@ -65,12 +78,14 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
   const { lang, t } = useLanguage();
   const navigate = useNavigate();
   const {
+    authUser,
     profile,
     creators,
     wallet,
     dailyUnlocks,
     episodeUnlocks,
     economySettings,
+    siteSettings,
     toggleBookmark,
     isBookmarked,
     claimDailyUnlock,
@@ -82,6 +97,7 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
     currentEpisode,
     storyEpisodes,
     currentEpisodeIndex,
+    mediaResolution,
     activeFormat,
     canSwitchFormat,
     activeVideoUrl,
@@ -94,6 +110,12 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
     errorMessage,
     videoError,
     activeChoicePoint,
+    autoPlayEnabled,
+    autoPlayNextEpisode,
+    autoPlayRemainingSec,
+    setAutoPlayEnabled,
+    confirmAutoPlayNext,
+    cancelAutoPlay,
     attachVideoElement,
     playEpisode,
     pausePlayback,
@@ -126,10 +148,31 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
   const [tapFeedback, setTapFeedback] = useState<'play' | 'pause' | null>(null);
   const [episodesDrawerOpen, setEpisodesDrawerOpen] = useState(false);
   const [detailsEpisode, setDetailsEpisode] = useState<Episode | null>(null);
+  const [engagementEpisode, setEngagementEpisode] = useState<Episode | null>(null);
+  const [showAdModal, setShowAdModal] = useState(false);
   const [isScrubbing, setIsScrubbing] = useState(false);
   const [isIdle, setIsIdle] = useState(false);
   const [unlockBusyEpId, setUnlockBusyEpId] = useState<string | null>(null);
   const [unlockError, setUnlockError] = useState<string | null>(null);
+  const [adWatchedToday, setAdWatchedToday] = useState<number>(() =>
+    getLocalAdWatchedCountToday(authUser?.id)
+  );
+
+  const adConfig = useMemo(
+    () => sanitizeRewardedAdConfig(siteSettings.branding.rewardedAdConfig),
+    [siteSettings.branding.rewardedAdConfig]
+  );
+  const adEligibility = useMemo(
+    () => canWatchRewardedAd(adConfig, adWatchedToday),
+    [adConfig, adWatchedToday]
+  );
+
+  useEffect(() => {
+    setAdWatchedToday(getLocalAdWatchedCountToday(authUser?.id));
+    const onAdUpdated = () => setAdWatchedToday(getLocalAdWatchedCountToday(authUser?.id));
+    window.addEventListener(REWARDED_AD_UPDATED_EVENT, onAdUpdated);
+    return () => window.removeEventListener(REWARDED_AD_UPDATED_EVENT, onAdUpdated);
+  }, [authUser?.id]);
 
   const slides = useMemo(() => {
     if (storyEpisodes.length > 0) return storyEpisodes;
@@ -165,7 +208,14 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
   const focusedAccessAllowed = activeFocusedEpisode
     ? checkEpisodeAccess(activeFocusedEpisode).allowed
     : false;
-  const hasOverlayOpen = Boolean(episodesDrawerOpen || detailsEpisode || activeChoicePoint);
+  const hasOverlayOpen = Boolean(
+    episodesDrawerOpen ||
+      detailsEpisode ||
+      engagementEpisode ||
+      showAdModal ||
+      activeChoicePoint ||
+      autoPlayNextEpisode
+  );
 
   // Schedule or reset the 12-second inactivity fade-out timer
   const resetIdleTimer = useCallback(() => {
@@ -229,6 +279,7 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
       setScrollFloatIndex(clamped);
       setUnlockError(null);
       setDetailsEpisode(null);
+      setEngagementEpisode(null);
 
       if (currentEpisode?.id === targetEp.id) return;
 
@@ -304,6 +355,8 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
       lastAlignedEpisodeIdRef.current = null;
       setEpisodesDrawerOpen(false);
       setDetailsEpisode(null);
+      setEngagementEpisode(null);
+      setShowAdModal(false);
       setIsIdle(false);
     }
   }, [isExpanded]);
@@ -383,7 +436,11 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
       resetIdleTimer();
 
       if (e.key === 'Escape') {
-        if (detailsEpisode) {
+        if (showAdModal) {
+          setShowAdModal(false);
+        } else if (engagementEpisode) {
+          setEngagementEpisode(null);
+        } else if (detailsEpisode) {
           setDetailsEpisode(null);
         } else if (episodesDrawerOpen) {
           setEpisodesDrawerOpen(false);
@@ -393,7 +450,7 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
         return;
       }
 
-      if (episodesDrawerOpen || detailsEpisode) return;
+      if (episodesDrawerOpen || detailsEpisode || engagementEpisode || showAdModal) return;
 
       if (e.key === 'ArrowDown' || e.key === 'PageDown') {
         e.preventDefault();
@@ -425,6 +482,8 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
     activeChoicePoint,
     episodesDrawerOpen,
     detailsEpisode,
+    engagementEpisode,
+    showAdModal,
     focusedIndex,
     slides.length,
     scrollToSlide,
@@ -612,7 +671,7 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
                     ref={attachVideoElement}
                     src={activeVideoUrl ?? undefined}
                     playsInline
-                    preload="auto"
+                    preload="metadata"
                     controlsList="nodownload noplaybackrate"
                     disablePictureInPicture={false}
                     className={`w-full h-full bg-black block ${
@@ -777,86 +836,109 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
                   </div>
                 </div>
 
-                {/* LOCKED EPISODE INLINE UNLOCK CARD (when user scrolls to a paid episode) */}
+                {/* LOCKED EPISODE INLINE UNLOCK CARD (SEPARATE Watch Ad & Buy Stars buttons) */}
                 {!access.allowed && (
-                  <div className="absolute inset-0 z-20 flex items-center justify-center pl-4 pr-16 sm:px-6">
-                    <div
-                      data-testid={`shorts-locked-card-${ep.episodeNumber}`}
-                      className="w-full max-w-[275px] sm:max-w-[300px] rounded-2xl bg-[#111116]/94 backdrop-blur-xl border border-[#E5A93C]/40 p-5 text-center space-y-4 shadow-2xl"
-                    >
-                      <div className="w-12 h-12 rounded-full bg-[#E5A93C]/15 border border-[#E5A93C]/40 flex items-center justify-center mx-auto text-[#F3C669]">
-                        <Lock className="w-5 h-5" aria-hidden="true" />
-                      </div>
-                      <div className="space-y-1">
-                        <p className="text-xs font-mono-tabular text-[#E5A93C]">
-                          {t('common.episode')} {ep.episodeNumber}
-                        </p>
-                        <h3 className="font-display text-lg font-semibold text-[#F5F3EE] leading-snug">
-                          {epTitle}
-                        </h3>
-                        <p className="text-xs text-[#A39E93] tabular-nums">
-                          {lang === 'hi'
-                            ? `अनलॉक करने के लिए ${effectivePrice} स्टार्स चाहिए · बैलेंस: ${wallet.balance} ★`
-                            : `Unlock for ${effectivePrice} Stars · Balance: ${wallet.balance} ★`}
-                        </p>
-                      </div>
-
-                      {unlockError && (
-                        <p
-                          role="alert"
-                          className="text-xs text-rose-300 bg-rose-950/50 border border-rose-500/25 rounded-lg px-3 py-2"
-                        >
-                          {unlockError}
-                        </p>
-                      )}
-
-                      <div className="space-y-2.5">
-                        {canUseDaily && (
-                          <button
-                            type="button"
-                            disabled={unlockBusyEpId === ep.id}
-                            onClick={() => void handleInlineDailyUnlock(ep)}
-                            className="w-full min-h-[44px] px-4 rounded-xl bg-emerald-500/20 border border-emerald-400/45 text-emerald-200 hover:bg-emerald-500/30 text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-50"
-                          >
-                            <Gift className="w-4 h-4" aria-hidden="true" />
+                    <div className="absolute inset-0 z-20 flex items-center justify-center pl-4 pr-16 sm:px-6">
+                      <div
+                        data-testid={`shorts-locked-card-${ep.episodeNumber}`}
+                        className="w-full max-w-[280px] sm:max-w-[308px] rounded-2xl bg-[#111116]/94 backdrop-blur-xl border border-[#E5A93C]/40 p-5 text-center space-y-3.5 shadow-2xl"
+                      >
+                        <div className="w-11 h-11 rounded-full bg-[#E5A93C]/15 border border-[#E5A93C]/40 flex items-center justify-center mx-auto text-[#F3C669]">
+                          <Lock className="w-5 h-5" aria-hidden="true" />
+                        </div>
+                        <div className="space-y-1">
+                          <p className="text-xs font-mono-tabular text-[#E5A93C]">
+                            {t('common.episode')} {ep.episodeNumber}
+                          </p>
+                          <h3 className="font-display text-lg font-semibold text-[#F5F3EE] leading-snug">
+                            {epTitle}
+                          </h3>
+                          <p className="text-xs text-[#A39E93] tabular-nums">
                             {lang === 'hi'
-                              ? `मुफ़्त डेली अनलॉक (${remainingDaily} शेष)`
-                              : `Use Daily Free Unlock (${remainingDaily} left)`}
-                          </button>
+                              ? `अनलॉक करने के लिए ${effectivePrice} स्टार्स चाहिए · बैलेंस: ${wallet.balance} ★`
+                              : `Unlock for ${effectivePrice} Stars · Balance: ${wallet.balance} ★`}
+                          </p>
+                        </div>
+
+                        {unlockError && (
+                          <p
+                            role="alert"
+                            className="text-xs text-rose-300 bg-rose-950/50 border border-rose-500/25 rounded-lg px-3 py-2"
+                          >
+                            {unlockError}
+                          </p>
                         )}
 
-                        {canAffordCoins ? (
-                          <button
-                            type="button"
-                            disabled={unlockBusyEpId === ep.id}
-                            onClick={() => void handleInlineCoinUnlock(ep)}
-                            className="w-full min-h-[44px] px-4 rounded-xl bg-[#E5A93C] text-[#0B0B0E] hover:bg-[#F3C669] text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-50"
-                          >
-                            {unlockBusyEpId === ep.id ? (
-                              <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
-                            ) : (
+                        <div className="space-y-2">
+                          {canUseDaily && (
+                            <button
+                              type="button"
+                              disabled={unlockBusyEpId === ep.id}
+                              onClick={() => void handleInlineDailyUnlock(ep)}
+                              className="w-full min-h-[42px] px-4 rounded-xl bg-[#1C1C22] border border-white/15 text-[#F5F3EE] hover:border-[#E5A93C]/50 text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-50"
+                            >
+                              <Gift className="w-4 h-4 text-[#E5A93C]" aria-hidden="true" />
+                              {lang === 'hi'
+                                ? `मुफ़्त डेली अनलॉक (${remainingDaily} शेष)`
+                                : `Use Daily Free Unlock (${remainingDaily} left)`}
+                            </button>
+                          )}
+
+                          {/* SEPARATE Rewarded Ad Button */}
+                          {adConfig.enabled && (
+                            <button
+                              type="button"
+                              data-testid={`shorts-watch-ad-btn-${ep.episodeNumber}`}
+                              disabled={!adEligibility.allowed}
+                              onClick={() => setShowAdModal(true)}
+                              className="w-full min-h-[44px] px-4 rounded-xl bg-emerald-500/20 border border-emerald-400/45 text-emerald-200 hover:bg-emerald-500/30 disabled:opacity-50 text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors"
+                            >
+                              <Tv className="w-4 h-4" aria-hidden="true" />
+                              {adEligibility.allowed
+                                ? lang === 'hi'
+                                  ? `विज्ञापन देखें और +${adConfig.rewardStars} स्टार्स कमाएँ`
+                                  : `Watch Ad & Earn +${adConfig.rewardStars} Stars`
+                                : lang === 'hi'
+                                  ? 'आज की विज्ञापन सीमा पूरी'
+                                  : 'Daily Ad Limit Reached'}
+                            </button>
+                          )}
+
+                          {/* SEPARATE Buy Stars / Unlock with Stars Button */}
+                          {canAffordCoins ? (
+                            <button
+                              type="button"
+                              data-testid={`shorts-buy-stars-btn-${ep.episodeNumber}`}
+                              disabled={unlockBusyEpId === ep.id}
+                              onClick={() => void handleInlineCoinUnlock(ep)}
+                              className="w-full min-h-[44px] px-4 rounded-xl bg-[#E5A93C] text-[#0B0B0E] hover:bg-[#F3C669] text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-50"
+                            >
+                              {unlockBusyEpId === ep.id ? (
+                                <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                              ) : (
+                                <Star className="w-4 h-4 fill-current" aria-hidden="true" />
+                              )}
+                              {lang === 'hi'
+                                ? `${effectivePrice} स्टार्स से अनलॉक करें`
+                                : `Unlock for ${effectivePrice} Stars`}
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              data-testid={`shorts-buy-stars-btn-${ep.episodeNumber}`}
+                              onClick={() => {
+                                setIsExpanded(false);
+                                navigate('/wallet');
+                              }}
+                              className="w-full min-h-[44px] px-4 rounded-xl bg-[#E5A93C] text-[#0B0B0E] hover:bg-[#F3C669] text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors"
+                            >
                               <Star className="w-4 h-4 fill-current" aria-hidden="true" />
-                            )}
-                            {lang === 'hi'
-                              ? `${effectivePrice} स्टार्स से अनलॉक करें`
-                              : `Unlock for ${effectivePrice} Stars`}
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setIsExpanded(false);
-                              navigate('/wallet');
-                            }}
-                            className="w-full min-h-[44px] px-4 rounded-xl bg-[#E5A93C] text-[#0B0B0E] hover:bg-[#F3C669] text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors"
-                          >
-                            <Star className="w-4 h-4 fill-current" aria-hidden="true" />
-                            {t('wallet.openWalletCta')}
-                          </button>
-                        )}
+                              {lang === 'hi' ? 'स्टार्स खरीदें' : 'Buy Stars'}
+                            </button>
+                          )}
+                        </div>
                       </div>
                     </div>
-                  </div>
                 )}
 
                 {/* VIDEO ERROR OVERLAY */}
@@ -1005,6 +1087,30 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
                         : lang === 'hi'
                           ? 'सेव'
                           : 'Save'}
+                    </span>
+                  </button>
+
+                  {/* Per-Episode Comments & Reactions (Sign-In Required to react/comment) */}
+                  <button
+                    type="button"
+                    data-testid={`shorts-comments-btn-${ep.episodeNumber}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      resetIdleTimer();
+                      setEngagementEpisode(ep);
+                    }}
+                    aria-label={
+                      lang === 'hi'
+                        ? `एपिसोड ${ep.episodeNumber} टिप्पणी और प्रतिक्रियाएँ`
+                        : `Episode ${ep.episodeNumber} comments and reactions`
+                    }
+                    className="min-w-[44px] min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-white group"
+                  >
+                    <span className="w-10 h-10 rounded-full bg-black/60 backdrop-blur-md border border-white/20 text-white group-hover:bg-black/80 group-hover:border-[#E5A93C]/65 flex items-center justify-center shadow-lg transition-colors">
+                      <MessageCircle className="w-4 h-4" aria-hidden="true" />
+                    </span>
+                    <span className="text-[10px] font-semibold text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]">
+                      {lang === 'hi' ? 'चर्चा' : 'Discuss'}
                     </span>
                   </button>
 
@@ -1290,7 +1396,7 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
                           if (isCurrentEp) skipBy(-10);
                         }}
                         aria-label={lang === 'hi' ? '10 सेकंड पीछे' : 'Rewind 10 seconds'}
-                        className="min-h-[40px] px-3 rounded-full bg-white/10 hover:bg-white/20 border border-white/15 text-white text-xs font-mono-tabular font-semibold inline-flex items-center gap-1.5 backdrop-blur-md transition-colors active:scale-95"
+                        className="min-h-[44px] px-3.5 rounded-full bg-white/10 hover:bg-white/20 border border-white/15 text-white text-xs font-mono-tabular font-semibold inline-flex items-center gap-1.5 backdrop-blur-md transition-colors active:scale-95"
                       >
                         <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
                         <span>-10s</span>
@@ -1310,7 +1416,7 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
                         aria-label={
                           isCurrentEp && isPlaying ? t('player.pause') : t('player.play')
                         }
-                        className="w-11 h-11 rounded-full bg-[#E5A93C] hover:bg-[#F3C669] text-[#0B0B0E] flex items-center justify-center shadow-[0_6px_20px_rgba(229,169,60,0.4)] transition-transform active:scale-95"
+                        className="w-12 h-12 rounded-full bg-[#E5A93C] hover:bg-[#F3C669] text-[#0B0B0E] flex items-center justify-center shadow-[0_6px_20px_rgba(229,169,60,0.4)] transition-transform active:scale-95"
                       >
                         {isCurrentEp && isPlaying ? (
                           <Pause className="w-5 h-5 fill-current" aria-hidden="true" />
@@ -1327,7 +1433,7 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
                           if (isCurrentEp) skipBy(10);
                         }}
                         aria-label={lang === 'hi' ? '10 सेकंड आगे' : 'Forward 10 seconds'}
-                        className="min-h-[40px] px-3 rounded-full bg-white/10 hover:bg-white/20 border border-white/15 text-white text-xs font-mono-tabular font-semibold inline-flex items-center gap-1.5 backdrop-blur-md transition-colors active:scale-95"
+                        className="min-h-[44px] px-3.5 rounded-full bg-white/10 hover:bg-white/20 border border-white/15 text-white text-xs font-mono-tabular font-semibold inline-flex items-center gap-1.5 backdrop-blur-md transition-colors active:scale-95"
                       >
                         <span>+10s</span>
                         <RotateCw className="w-3.5 h-3.5" aria-hidden="true" />
@@ -1476,6 +1582,22 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
                 )}
               </div>
 
+              {/* Playback Preferences: Auto-play Next */}
+              <div className="space-y-2.5">
+                <label className="w-full min-h-[48px] px-4 rounded-xl bg-[#181820] border border-white/[0.08] flex items-center justify-between gap-3 cursor-pointer">
+                  <span className="text-xs font-medium text-[#F5F3EE]">
+                    {lang === 'hi' ? 'अगला एपिसोड अपने-आप चलाएँ' : 'Auto-play next episode'}
+                  </span>
+                  <input
+                    type="checkbox"
+                    data-testid="shorts-autoplay-toggle"
+                    checked={autoPlayEnabled}
+                    onChange={(e) => setAutoPlayEnabled(e.target.checked)}
+                    className="w-4 h-4 accent-[#E5A93C]"
+                  />
+                </label>
+              </div>
+
               {/* Quick Link to Full Story Page */}
               <button
                 type="button"
@@ -1580,6 +1702,63 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
             </div>
           </div>
         </div>
+      )}
+      {/* AUTO-PLAY NEXT EPISODE COUNTDOWN BANNER */}
+      {isExpanded && autoPlayNextEpisode && (
+        <div
+          data-testid="autoplay-next-banner"
+          className="fixed bottom-24 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-2rem)] max-w-sm rounded-2xl bg-[#141418]/95 backdrop-blur-xl border border-[#E5A93C]/50 p-4 shadow-2xl space-y-3"
+        >
+          <div className="flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-[#E5A93C]">
+                {lang === 'hi'
+                  ? `अगला एपिसोड · ${autoPlayRemainingSec}s में शुरू`
+                  : `Up Next · Playing in ${autoPlayRemainingSec}s`}
+              </p>
+              <p className="text-sm font-semibold text-[#F5F3EE] truncate">
+                Ep {autoPlayNextEpisode.episodeNumber}:{' '}
+                {lang === 'hi' ? autoPlayNextEpisode.titleHi : autoPlayNextEpisode.title}
+              </p>
+            </div>
+            <span className="w-9 h-9 rounded-full border border-[#E5A93C]/60 bg-[#E5A93C]/15 text-[#F3C669] font-mono-tabular text-sm font-bold flex items-center justify-center shrink-0">
+              {autoPlayRemainingSec}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              data-testid="autoplay-cancel-btn"
+              onClick={cancelAutoPlay}
+              className="flex-1 min-h-[40px] px-3 rounded-xl border border-white/15 bg-white/5 text-xs font-semibold text-[#D6D2C9] hover:text-[#F5F3EE] transition-colors"
+            >
+              {lang === 'hi' ? 'रद्द करें' : 'Cancel'}
+            </button>
+            <button
+              type="button"
+              data-testid="autoplay-play-now-btn"
+              onClick={() => void confirmAutoPlayNext()}
+              className="flex-1 min-h-[40px] px-3 rounded-xl bg-[#E5A93C] text-[#0B0B0E] text-xs font-semibold hover:bg-[#F3C669] inline-flex items-center justify-center gap-1.5 transition-colors"
+            >
+              <SkipForward className="w-3.5 h-3.5" aria-hidden="true" />
+              {lang === 'hi' ? 'अभी चलाएँ' : 'Play Now'}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* PER-EPISODE COMMENTS & REACTIONS SHEET */}
+      {isExpanded && engagementEpisode && (
+        <EpisodeEngagementSheet
+          episode={engagementEpisode}
+          onClose={() => setEngagementEpisode(null)}
+        />
+      )}
+
+      {/* REWARDED AD MODAL (SEPARATE FROM BUY STARS) */}
+      {isExpanded && showAdModal && (
+        <RewardedAdModal onClose={() => setShowAdModal(false)} />
       )}
     </div>
   );

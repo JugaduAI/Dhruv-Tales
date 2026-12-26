@@ -642,4 +642,165 @@ test('edge /api/session/status validates UUID and returns only boolean banned st
   }
 });
 
+test('edge /api/coins/ad-reward enforces auth, completion, daily cap, disabled state, and credits Stars via admin_adjust_wallet RPC', async () => {
+  const origFetch = globalThis.fetch;
+  const uid = '44444444-4444-4444-4444-444444444444';
+  const env: UniversalEdgeEnv = {
+    SUPABASE_URL: 'https://demo.supabase.co',
+    SUPABASE_SERVICE_ROLE_KEY: 'service-role-secret',
+  };
 
+  let adEnabled = true;
+  let dailyLimit = 2;
+  let rewardStars = 7;
+  let existingAdTxs = 0;
+  let lastRpcBody: Record<string, unknown> | null = null;
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.endsWith('/auth/v1/user')) {
+      return new Response(
+        JSON.stringify({ id: uid, email: 'listener@example.com' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes(`/rest/v1/profiles?id=eq.${uid}`)) {
+      return new Response(
+        JSON.stringify([{ id: uid, role: 'listener', banned: false, is_disabled: false }]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/rest/v1/site_settings')) {
+      return new Response(
+        JSON.stringify([
+          {
+            branding: {
+              rewardedAdConfig: {
+                enabled: adEnabled,
+                rewardStars,
+                dailyLimit,
+                adDurationSec: 10,
+                provider: 'preview_timer',
+              },
+            },
+          },
+        ]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/rest/v1/transactions?select=id')) {
+      return new Response(
+        JSON.stringify(Array.from({ length: existingAdTxs }, (_, i) => ({ id: `tx_${i}` }))),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.endsWith('/rest/v1/rpc/admin_adjust_wallet')) {
+      lastRpcBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          wallet: { uid, balance: rewardStars, lifetimePurchased: 0, lifetimeSpent: 0 },
+          transaction: { id: 'tx_adm_1', type: 'bonus', amount: rewardStars },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response('Not Found', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    // 1. Method guard
+    const getRes = await handleUniversalEdgeApiRequest(
+      new Request('https://tales.example.com/api/coins/ad-reward', { method: 'GET' }),
+      env
+    );
+    assert.equal(getRes?.status, 405);
+
+    // 2. Auth guard
+    const noAuthRes = await handleUniversalEdgeApiRequest(
+      new Request('https://tales.example.com/api/coins/ad-reward', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ completed: true }),
+      }),
+      env
+    );
+    assert.equal(noAuthRes?.status, 401);
+
+    // 3. Reject incomplete ad
+    const incompleteRes = await handleUniversalEdgeApiRequest(
+      new Request('https://tales.example.com/api/coins/ad-reward', {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer test-jwt',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ completed: false }),
+      }),
+      env
+    );
+    assert.equal(incompleteRes?.status, 400);
+
+    // 4. Successful reward credit
+    const okRes = await handleUniversalEdgeApiRequest(
+      new Request('https://tales.example.com/api/coins/ad-reward', {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer test-jwt',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ completed: true, adapter: 'preview_timer' }),
+      }),
+      env
+    );
+    assert.equal(okRes?.status, 200);
+    const okBody = (await okRes?.json()) as Record<string, unknown>;
+    assert.equal(okBody.ok, true);
+    assert.equal(okBody.starsAwarded, 7);
+    assert.equal(okBody.watchedToday, 1);
+    assert.equal(okBody.dailyLimit, 2);
+    assert.ok(lastRpcBody);
+    const rpcBody = lastRpcBody as Record<string, unknown>;
+    assert.equal(rpcBody.p_user, uid);
+    assert.equal(rpcBody.p_type, 'bonus');
+    assert.equal(rpcBody.p_stars, 7);
+    assert.ok(String(rpcBody.p_note ?? '').startsWith('[Ad Reward]'));
+
+    // 5. Daily cap enforced
+    existingAdTxs = 2;
+    const capRes = await handleUniversalEdgeApiRequest(
+      new Request('https://tales.example.com/api/coins/ad-reward', {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer test-jwt',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ completed: true }),
+      }),
+      env
+    );
+    assert.equal(capRes?.status, 429);
+    const capBody = (await capRes?.json()) as Record<string, unknown>;
+    assert.equal(capBody.code, 'daily_limit_reached');
+
+    // 6. Disabled by admin
+    existingAdTxs = 0;
+    adEnabled = false;
+    const disabledRes = await handleUniversalEdgeApiRequest(
+      new Request('https://tales.example.com/api/coins/ad-reward', {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer test-jwt',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ completed: true }),
+      }),
+      env
+    );
+    assert.equal(disabledRes?.status, 429);
+    const disabledBody = (await disabledRes?.json()) as Record<string, unknown>;
+    assert.equal(disabledBody.code, 'disabled');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

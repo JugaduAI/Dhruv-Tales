@@ -9,6 +9,7 @@ import {
   FolderKanban,
   Gift,
   Globe,
+  HardDrive,
   Layers,
   LogOut,
   Minus,
@@ -23,6 +24,7 @@ import {
   ShieldCheck,
   Star,
   Trash2,
+  Tv,
   UserCheck,
   Users,
   Wallet,
@@ -37,6 +39,7 @@ import {
 } from '../components/admin/AdminContentManagers';
 import { AdminLaunchCleanupPanel } from '../components/admin/AdminLaunchCleanupPanel';
 import { AdminSiteSettingsPanel } from '../components/admin/AdminSiteSettingsPanel';
+import { AdminStorageDashboard } from '../components/admin/AdminStorageDashboard';
 import { useAudioPlayer } from '../hooks/useAudioPlayer';
 import { useAppData } from '../hooks/useAuthAndActivity';
 import { DEFAULT_SITE_SETTINGS } from '../services/siteSettings/siteSettingsPure';
@@ -46,9 +49,11 @@ import {
   adminDeleteCreatorCms,
   adminRestoreEpisode,
   adminRestoreStory,
+  adminSaveSiteSettings,
   adminSoftDeleteEpisode,
   adminSoftDeleteStory,
 } from '../services/supabase/adminCmsService';
+import { sanitizeRewardedAdConfig } from '../utils/retentionLogic';
 import {
   adminChangeUserRole,
   adminDeleteCategory,
@@ -111,6 +116,7 @@ type AdminTab =
   | 'creators'
   | 'categories'
   | 'site'
+  | 'storage'
   | 'audit';
 
 export const AdminDashboardPage: React.FC = () => {
@@ -176,6 +182,23 @@ export const AdminDashboardPage: React.FC = () => {
   // Daily free settings form
   const [dailyFreeEnabled, setDailyFreeEnabled] = useState(true);
   const [dailyFreeLimit, setDailyFreeLimit] = useState(2);
+
+  // Rewarded ads settings form (persisted inside site_settings.branding.rewardedAdConfig)
+  const initialAdCfg = useMemo(
+    () => sanitizeRewardedAdConfig(siteSettings.branding.rewardedAdConfig),
+    [siteSettings.branding.rewardedAdConfig]
+  );
+  const [adEnabled, setAdEnabled] = useState(initialAdCfg.enabled);
+  const [adRewardStars, setAdRewardStars] = useState(initialAdCfg.rewardStars);
+  const [adDailyLimit, setAdDailyLimit] = useState(initialAdCfg.dailyLimit);
+  const [adDurationSec, setAdDurationSec] = useState(initialAdCfg.adDurationSec);
+
+  useEffect(() => {
+    setAdEnabled(initialAdCfg.enabled);
+    setAdRewardStars(initialAdCfg.rewardStars);
+    setAdDailyLimit(initialAdCfg.dailyLimit);
+    setAdDurationSec(initialAdCfg.adDurationSec);
+  }, [initialAdCfg]);
 
   // Coin package modal state
   const [pkgModalOpen, setPkgModalOpen] = useState(false);
@@ -659,6 +682,41 @@ export const AdminDashboardPage: React.FC = () => {
     );
   };
 
+  const handleSaveRewardedAdSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!profile) return;
+    const nextConfig = sanitizeRewardedAdConfig({
+      enabled: adEnabled,
+      rewardStars: adRewardStars,
+      dailyLimit: adDailyLimit,
+      adDurationSec: adDurationSec,
+      provider: siteSettings.branding.rewardedAdConfig?.provider ?? 'preview_timer',
+    });
+    const nextSettings = {
+      ...siteSettings,
+      branding: {
+        ...siteSettings.branding,
+        rewardedAdConfig: nextConfig,
+      },
+    };
+    await runAdminMutation(
+      'rewarded-ad-settings',
+      async () => {
+        const { saved } = await adminSaveSiteSettings(
+          firebaseUser,
+          profile,
+          nextSettings,
+          `Updated rewarded ads: enabled=${nextConfig.enabled}, +${nextConfig.rewardStars}★, limit=${nextConfig.dailyLimit}/day`
+        );
+        applyLocalSiteSettings(saved);
+        return {
+          summary: `Saved Rewarded Ads (+${nextConfig.rewardStars} Stars, ${nextConfig.dailyLimit}/day, ${nextConfig.adDurationSec}s)`,
+        };
+      },
+      false
+    );
+  };
+
   const openAddPackage = () => {
     setEditingPkg(false);
     setPkgForm({
@@ -989,6 +1047,7 @@ export const AdminDashboardPage: React.FC = () => {
               },
               { id: 'creators', label: t('admin.tabCreators'), icon: BadgeCheck },
               { id: 'categories', label: t('admin.tabCategories'), icon: FolderKanban },
+              { id: 'storage', label: lang === 'hi' ? 'स्टोरेज व CDN' : 'Storage & CDN', icon: HardDrive },
               { id: 'audit', label: t('admin.tabAudit'), icon: ScrollText },
             ] as const
           )
@@ -1049,6 +1108,11 @@ export const AdminDashboardPage: React.FC = () => {
             await refreshCatalog();
           }}
         />
+      )}
+
+      {/* TAB 0C: STORAGE & CDN (Sovereign Admin Only) */}
+      {activeTab === 'storage' && (
+        <AdminStorageDashboard />
       )}
 
       {/* TAB 1: USERS */}
@@ -1910,6 +1974,104 @@ export const AdminDashboardPage: React.FC = () => {
                 className="min-h-[44px] px-5 rounded-xl bg-[#E5A93C] text-[#0B0B0E] text-xs font-semibold hover:bg-[#F3C669] disabled:opacity-50"
               >
                 {t('admin.saveEconomyBtn')}
+              </button>
+            </div>
+          </form>
+
+          {/* Rewarded Ads (Watch Ad & Earn Stars) Admin Controls */}
+          <form
+            onSubmit={handleSaveRewardedAdSettings}
+            data-testid="admin-rewarded-ads-form"
+            className="rounded-2xl bg-[#141418] border border-emerald-500/20 p-6 space-y-4"
+          >
+            <div className="space-y-1">
+              <h2 className="font-display text-xl font-semibold text-[#F5F3EE] flex items-center gap-2">
+                <Tv className="w-5 h-5 text-emerald-400" aria-hidden="true" />
+                {lang === 'hi' ? 'रिवॉर्डेड विज्ञापन (विज्ञापन देखें और स्टार्स कमाएँ)' : 'Rewarded Ads (Watch & Earn Stars)'}
+              </h2>
+              <p className="text-xs text-[#A39E93]">
+                {lang === 'hi'
+                  ? 'पूरा विज्ञापन देखने के बाद मिलने वाले स्टार्स, प्रति दिन सीमा और अवधि नियंत्रित करें। खरीदें (Buy Stars) बटन से अलग दिखता है।'
+                  : 'Control Stars earned after completing an ad, daily watch cap, and preview timer duration. Kept separate from Buy Stars.'}
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-end gap-4">
+              <label className="min-h-[44px] inline-flex items-center gap-2.5 text-sm text-[#F5F3EE] cursor-pointer">
+                <input
+                  type="checkbox"
+                  data-testid="admin-ad-enabled-checkbox"
+                  checked={adEnabled}
+                  onChange={(e) => setAdEnabled(e.target.checked)}
+                  className="w-4 h-4 accent-emerald-400"
+                />
+                {lang === 'hi' ? 'रिवॉर्डेड विज्ञापन चालू रखें' : 'Enable Rewarded Ads'}
+              </label>
+
+              <div className="space-y-1">
+                <label htmlFor="admin-ad-stars" className="text-xs text-[#A39E93] block">
+                  {lang === 'hi' ? 'प्रति विज्ञापन स्टार्स' : 'Stars per Ad'}
+                </label>
+                <input
+                  id="admin-ad-stars"
+                  data-testid="admin-ad-stars-input"
+                  type="number"
+                  min={1}
+                  max={100}
+                  disabled={!adEnabled}
+                  value={adRewardStars}
+                  onChange={(e) =>
+                    setAdRewardStars(Math.max(1, Math.min(100, Math.floor(Number(e.target.value) || 1))))
+                  }
+                  className="w-24 h-11 px-3 rounded-xl bg-[#0B0B0E] border border-white/10 text-sm text-[#F5F3EE] tabular-nums disabled:opacity-50"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label htmlFor="admin-ad-limit" className="text-xs text-[#A39E93] block">
+                  {lang === 'hi' ? 'दैनिक सीमा (UTC)' : 'Daily Limit (UTC)'}
+                </label>
+                <input
+                  id="admin-ad-limit"
+                  data-testid="admin-ad-limit-input"
+                  type="number"
+                  min={0}
+                  max={50}
+                  disabled={!adEnabled}
+                  value={adDailyLimit}
+                  onChange={(e) =>
+                    setAdDailyLimit(Math.max(0, Math.min(50, Math.floor(Number(e.target.value) || 0))))
+                  }
+                  className="w-24 h-11 px-3 rounded-xl bg-[#0B0B0E] border border-white/10 text-sm text-[#F5F3EE] tabular-nums disabled:opacity-50"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label htmlFor="admin-ad-duration" className="text-xs text-[#A39E93] block">
+                  {lang === 'hi' ? 'अवधि (सेकंड)' : 'Duration (sec)'}
+                </label>
+                <input
+                  id="admin-ad-duration"
+                  data-testid="admin-ad-duration-input"
+                  type="number"
+                  min={3}
+                  max={60}
+                  disabled={!adEnabled}
+                  value={adDurationSec}
+                  onChange={(e) =>
+                    setAdDurationSec(Math.max(3, Math.min(60, Math.floor(Number(e.target.value) || 3))))
+                  }
+                  className="w-24 h-11 px-3 rounded-xl bg-[#0B0B0E] border border-white/10 text-sm text-[#F5F3EE] tabular-nums disabled:opacity-50"
+                />
+              </div>
+
+              <button
+                type="submit"
+                data-testid="admin-ad-save-btn"
+                disabled={busyId === 'rewarded-ad-settings'}
+                className="min-h-[44px] px-5 rounded-xl bg-emerald-500 text-[#0B0B0E] text-xs font-semibold hover:bg-emerald-400 disabled:opacity-50"
+              >
+                {lang === 'hi' ? 'विज्ञापन सेटिंग्स सेव करें' : 'Save Ad Settings'}
               </button>
             </div>
           </form>

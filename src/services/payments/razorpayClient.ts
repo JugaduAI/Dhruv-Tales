@@ -189,7 +189,7 @@ export async function runRazorpayCheckout(
   if (!orderRes.ok || !orderRes.data) {
     return {
       ok: false,
-      error: orderRes.error || 'Could not initialize Razorpay order. Please try again.',
+      error: orderRes.error || 'Could not initialize payment order. Please try again.',
     };
   }
 
@@ -204,7 +204,7 @@ export async function runRazorpayCheckout(
     (viteEnv?.VITE_RAZORPAY_KEY_ID ?? '').trim();
 
   if (!orderId || !publicKeyId) {
-    return { ok: false, error: 'Server returned an incomplete Razorpay order response.' };
+    return { ok: false, error: 'Server returned an incomplete payment order response.' };
   }
 
   let RazorpayCtor: RazorpayConstructor;
@@ -213,7 +213,7 @@ export async function runRazorpayCheckout(
   } catch (err) {
     return {
       ok: false,
-      error: err instanceof Error ? err.message : 'Unable to load Razorpay Checkout.',
+      error: err instanceof Error ? err.message : 'Unable to load payment checkout.',
     };
   }
 
@@ -269,7 +269,7 @@ export async function runRazorpayCheckout(
         const reason =
           failedEvent?.error?.description ||
           failedEvent?.error?.reason ||
-          'Payment failed in Razorpay. Please try another payment method.';
+          'Payment failed. Please try another payment method.';
         reject(new Error(reason));
       });
 
@@ -282,7 +282,7 @@ export async function runRazorpayCheckout(
     return {
       ok: false,
       orderId,
-      error: err instanceof Error ? err.message : 'Razorpay checkout failed.',
+      error: err instanceof Error ? err.message : 'Payment checkout failed.',
     };
   }
 
@@ -333,7 +333,7 @@ export async function runRazorpayCheckout(
       error:
         verifyRes.error ||
         (verifyRes.data?.verified === true
-          ? `Payment ${paymentPayload.razorpay_payment_id} was verified by Razorpay, but the server did not credit Stars to your wallet. Check that SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are configured on your host and contact support with payment ID ${paymentPayload.razorpay_payment_id}.`
+          ? `Payment ${paymentPayload.razorpay_payment_id} was verified, but the server did not credit Stars to your wallet. Please contact support with payment ID ${paymentPayload.razorpay_payment_id}.`
           : `Payment verification failed. If money was deducted, contact support with payment ID ${paymentPayload.razorpay_payment_id}.`),
     };
   }
@@ -367,7 +367,7 @@ export async function startRazorpayCoinCheckout(params: {
     throw new RazorpayCheckoutCancelledError();
   }
   if (!res.ok || !res.orderId || !res.paymentId) {
-    throw new Error(res.error || 'Razorpay payment failed.');
+    throw new Error(res.error || 'Payment failed.');
   }
   return {
     verified: true,

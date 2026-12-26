@@ -68,6 +68,9 @@ function lazyWithRetry<T extends ComponentType<Record<string, never>>>(
 }
 
 // View-level code splitting for secondary workspaces with automatic stale-chunk recovery
+const DemoReelsPage = lazyWithRetry(() =>
+  import('./pages/DemoReelsPage').then((m) => ({ default: m.DemoReelsPage }))
+);
 const SearchPage = lazyWithRetry(() =>
   import('./pages/SearchPage').then((m) => ({ default: m.SearchPage }))
 );
@@ -221,6 +224,7 @@ export default function App() {
                 <Suspense fallback={<RouteLoadingFallback />}>
                   <Routes>
                     <Route path="/" element={<HomePage />} />
+                    <Route path="/reels" element={<DemoReelsPage />} />
                     <Route path="/search" element={<SearchPage />} />
                     <Route path="/story/:storyId" element={<StoryDetailsPage />} />
                     <Route path="/library" element={<LibraryPage />} />

@@ -32,6 +32,7 @@ import { AutoResizeTextarea } from '../components/AutoResizeTextarea';
 import { CoverImageUploader } from '../components/CoverImageUploader';
 import { PortraitVideoFrame } from '../components/PortraitVideoFrame';
 import { DriveFolderPicker } from '../components/studio/DriveFolderPicker';
+import { StorageUploadButton } from '../components/studio/StorageUploadButton';
 import { StoryTrailerSection } from '../components/studio/StoryTrailerSection';
 import { getStoryTrailer } from '../services/media/trailerStore';
 import { useAudioPlayer } from '../hooks/useAudioPlayer';
@@ -747,7 +748,10 @@ export const CreatorStudioPage: React.FC = () => {
         : 1);
 
     // If creator typed a Drive path without clicking Find first, resolve it now automatically via Service Account!
-    if (audioPathInput.trim() && audioProbe.status !== 'verified') {
+    const isAudioS3Path =
+      episodeForm.audioRef?.provider === 's3' &&
+      audioPathInput.trim() === episodeForm.audioRef.id;
+    if (audioPathInput.trim() && audioProbe.status !== 'verified' && !isAudioS3Path) {
       setBusy(true);
       const res = await resolveDriveSlot('audio', { path: audioPathInput.trim() });
       setBusy(false);
@@ -761,7 +765,10 @@ export const CreatorStudioPage: React.FC = () => {
       }
     }
 
-    if (videoPathInput.trim() && videoProbe.status !== 'verified') {
+    const isVideoS3Path =
+      episodeForm.videoMediaRef?.provider === 's3' &&
+      videoPathInput.trim() === episodeForm.videoMediaRef.id;
+    if (videoPathInput.trim() && videoProbe.status !== 'verified' && !isVideoS3Path) {
       setBusy(true);
       const res = await resolveDriveSlot('video', { path: videoPathInput.trim() });
       setBusy(false);
@@ -1022,7 +1029,7 @@ export const CreatorStudioPage: React.FC = () => {
             { id: 'stories', label: t('studio.tabStories'), icon: BookOpen },
             {
               id: 'trailer',
-              label: lang === 'hi' ? 'ट्रेलर / प्रीव्यू' : 'Trailer / Preview',
+              label: lang === 'hi' ? 'डेमो / इंट्रो रील्स' : 'Demo & Intro Reels',
               icon: Clapperboard,
             },
             { id: 'episodes', label: t('studio.tabEpisodes'), icon: Layers },
@@ -1961,19 +1968,41 @@ export const CreatorStudioPage: React.FC = () => {
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 rounded-xl bg-[#0B0B0E] border border-white/[0.08] p-4">
               {/* AUDIO SLOT */}
               <div className="space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <p className="text-xs font-medium text-[#F5F3EE]">Audio File Path (Google Drive)</p>
-                  <button
-                    type="button"
-                    data-testid="studio-browse-audio-drive-btn"
-                    onClick={() =>
-                      setDriveBrowserSlot((cur) => (cur === 'audio' ? null : 'audio'))
-                    }
-                    className="min-h-[30px] px-2.5 rounded-lg bg-[#141418] border border-[#E5A93C]/35 text-[11px] font-medium text-[#F3C669] hover:bg-[#E5A93C]/15 inline-flex items-center gap-1.5 transition-colors"
-                  >
-                    <FolderOpen className="w-3.5 h-3.5" aria-hidden="true" />
-                    Browse Drive
-                  </button>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-xs font-medium text-[#F5F3EE]">Audio File (Direct Upload or Drive)</p>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <StorageUploadButton
+                      storyId={selectedStory?.id ?? ''}
+                      episodeId={episodeForm.id || undefined}
+                      category="audio"
+                      purpose="episode"
+                      compact
+                      label="Upload MP3/M4A"
+                      testId="studio-upload-audio-storage-btn"
+                      onUploaded={(res) => {
+                        setAudioPathInput(res.objectPath);
+                        setEpisodeForm((prev) =>
+                          prev ? { ...prev, audioRef: res.mediaRef } : prev
+                        );
+                        setAudioProbe({
+                          status: 'verified',
+                          fileName: res.objectPath,
+                          message: `Uploaded & verified (${res.detectedFormat || 'audio'}): ${res.objectPath}`,
+                        });
+                      }}
+                    />
+                    <button
+                      type="button"
+                      data-testid="studio-browse-audio-drive-btn"
+                      onClick={() =>
+                        setDriveBrowserSlot((cur) => (cur === 'audio' ? null : 'audio'))
+                      }
+                      className="min-h-[30px] px-2.5 rounded-lg bg-[#141418] border border-[#E5A93C]/35 text-[11px] font-medium text-[#F3C669] hover:bg-[#E5A93C]/15 inline-flex items-center gap-1.5 transition-colors"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5" aria-hidden="true" />
+                      Browse Drive
+                    </button>
+                  </div>
                 </div>
 
                 <div className="space-y-1.5">
@@ -2083,21 +2112,43 @@ export const CreatorStudioPage: React.FC = () => {
 
               {/* VIDEO SLOT */}
               <div className="space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <p className="text-xs font-medium text-[#F5F3EE]">
-                    Video File Path (Optional — Audio ⇄ Video)
+                    Video File (Optional — Audio ⇄ Video)
                   </p>
-                  <button
-                    type="button"
-                    data-testid="studio-browse-video-drive-btn"
-                    onClick={() =>
-                      setDriveBrowserSlot((cur) => (cur === 'video' ? null : 'video'))
-                    }
-                    className="min-h-[30px] px-2.5 rounded-lg bg-[#141418] border border-[#E5A93C]/35 text-[11px] font-medium text-[#F3C669] hover:bg-[#E5A93C]/15 inline-flex items-center gap-1.5 transition-colors"
-                  >
-                    <FolderOpen className="w-3.5 h-3.5" aria-hidden="true" />
-                    Browse Drive
-                  </button>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <StorageUploadButton
+                      storyId={selectedStory?.id ?? ''}
+                      episodeId={episodeForm.id || undefined}
+                      category="video"
+                      purpose="episode"
+                      compact
+                      label="Upload MP4/WebM"
+                      testId="studio-upload-video-storage-btn"
+                      onUploaded={(res) => {
+                        setVideoPathInput(res.objectPath);
+                        setEpisodeForm((prev) =>
+                          prev ? { ...prev, videoMediaRef: res.mediaRef } : prev
+                        );
+                        setVideoProbe({
+                          status: 'verified',
+                          fileName: res.objectPath,
+                          message: `Uploaded & verified (${res.detectedFormat || 'video'}): ${res.objectPath}`,
+                        });
+                      }}
+                    />
+                    <button
+                      type="button"
+                      data-testid="studio-browse-video-drive-btn"
+                      onClick={() =>
+                        setDriveBrowserSlot((cur) => (cur === 'video' ? null : 'video'))
+                      }
+                      className="min-h-[30px] px-2.5 rounded-lg bg-[#141418] border border-[#E5A93C]/35 text-[11px] font-medium text-[#F3C669] hover:bg-[#E5A93C]/15 inline-flex items-center gap-1.5 transition-colors"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5" aria-hidden="true" />
+                      Browse Drive
+                    </button>
+                  </div>
                 </div>
 
                 <div className="space-y-1.5">

@@ -4,6 +4,8 @@ import {
   AlertTriangle,
   ArrowRight,
   CheckCircle2,
+  Eye,
+  EyeOff,
   LogOut,
   MailCheck,
   Mic,
@@ -58,6 +60,7 @@ export const ProfilePage: React.FC = () => {
   const [authMode, setAuthMode] = useState<'login' | 'signup'>('login');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [signupName, setSignupName] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
   const [authInfo, setAuthInfo] = useState<string | null>(null);
@@ -167,6 +170,7 @@ export const ProfilePage: React.FC = () => {
         }
       }
       setPassword('');
+      setShowPassword(false);
     } catch (err) {
       const raw = err instanceof Error ? err.message : '';
       if (raw.toLowerCase().includes('email logins are disabled') || raw.includes('operation-not-allowed')) {
@@ -250,12 +254,18 @@ export const ProfilePage: React.FC = () => {
   }
 
   return (
-    <div className="max-w-4xl mx-auto px-4 sm:px-6 py-6 sm:py-10 space-y-8">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <h1 className="font-display text-3xl sm:text-4xl font-semibold text-[#F5F3EE]">
-          {t('profile.title')}
-        </h1>
-        {identity.isSignedIn && (
+    <div
+      className={
+        identity.isSignedIn
+          ? 'max-w-4xl mx-auto px-4 sm:px-6 py-6 sm:py-10 space-y-8'
+          : 'min-h-[calc(100dvh-11rem)] max-w-4xl mx-auto px-4 sm:px-6 py-8 sm:py-12 flex flex-col items-center justify-center'
+      }
+    >
+      {identity.isSignedIn && (
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <h1 className="font-display text-3xl sm:text-4xl font-semibold text-[#F5F3EE]">
+            {t('profile.title')}
+          </h1>
           <div className="flex items-center gap-2">
             <button
               type="button"
@@ -285,16 +295,16 @@ export const ProfilePage: React.FC = () => {
               {t('profile.signOut')}
             </button>
           </div>
-        )}
-      </div>
+        </div>
+      )}
 
-      {/* Signed-Out Auth View */}
+      {/* Signed-Out Auth View (Centered) */}
       {!identity.isSignedIn ? (
-        <section className="rounded-2xl bg-[#141418] border border-white/[0.08] p-6 sm:p-8 space-y-6 max-w-xl">
-          <div className="space-y-1.5">
-            <h2 className="font-display text-2xl font-semibold text-[#F5F3EE]">
+        <section className="w-full max-w-md mx-auto rounded-2xl bg-[#141418] border border-white/[0.08] p-6 sm:p-8 space-y-6 shadow-[0_24px_80px_rgba(0,0,0,0.45)]">
+          <div className="space-y-1.5 text-center">
+            <h1 className="font-display text-2xl sm:text-3xl font-semibold text-[#F5F3EE]">
               {t('profile.signInHeading')}
-            </h2>
+            </h1>
             <p className="text-sm text-[#A39E93]">{t('profile.signInSub')}</p>
           </div>
 
@@ -322,6 +332,7 @@ export const ProfilePage: React.FC = () => {
                 setAuthMode('login');
                 setAuthError(null);
                 setAuthInfo(null);
+                setShowPassword(false);
               }}
               className={`min-h-[44px] rounded-lg text-xs font-semibold transition-colors ${
                 authMode === 'login' ? 'bg-[#1C1C22] text-[#F5F3EE]' : 'text-[#A39E93]'
@@ -336,6 +347,7 @@ export const ProfilePage: React.FC = () => {
                 setAuthMode('signup');
                 setAuthError(null);
                 setAuthInfo(null);
+                setShowPassword(false);
               }}
               className={`min-h-[44px] rounded-lg text-xs font-semibold transition-colors ${
                 authMode === 'signup' ? 'bg-[#1C1C22] text-[#F5F3EE]' : 'text-[#A39E93]'
@@ -382,15 +394,40 @@ export const ProfilePage: React.FC = () => {
               <label htmlFor="auth-password" className="text-xs font-medium text-[#A39E93] block">
                 {t('profile.passwordLabel')}
               </label>
-              <input
-                id="auth-password"
-                type="password"
-                autoComplete={authMode === 'login' ? 'current-password' : 'new-password'}
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                className="w-full h-11 px-3.5 rounded-xl bg-[#0B0B0E] border border-white/10 text-sm text-[#F5F3EE] focus:outline-none focus:border-[#E5A93C]"
-                required
-              />
+              <div className="relative">
+                <input
+                  id="auth-password"
+                  data-testid="auth-password-input"
+                  type={showPassword ? 'text' : 'password'}
+                  autoComplete={authMode === 'login' ? 'current-password' : 'new-password'}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  className="w-full h-11 pl-3.5 pr-12 rounded-xl bg-[#0B0B0E] border border-white/10 text-sm text-[#F5F3EE] focus:outline-none focus:border-[#E5A93C]"
+                  required
+                />
+                <button
+                  type="button"
+                  data-testid="toggle-password-visibility"
+                  aria-label={
+                    showPassword
+                      ? lang === 'hi'
+                        ? 'पासवर्ड छिपाएँ'
+                        : 'Hide password'
+                      : lang === 'hi'
+                        ? 'पासवर्ड देखें'
+                        : 'Show password'
+                  }
+                  aria-pressed={showPassword}
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  className="absolute right-0 top-0 h-11 w-11 inline-flex items-center justify-center rounded-r-xl text-[#A39E93] hover:text-[#F5F3EE] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E5A93C]"
+                >
+                  {showPassword ? (
+                    <EyeOff className="w-4 h-4" aria-hidden="true" />
+                  ) : (
+                    <Eye className="w-4 h-4" aria-hidden="true" />
+                  )}
+                </button>
+              </div>
             </div>
 
             {authInfo && (

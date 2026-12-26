@@ -252,7 +252,7 @@ function parseMediaRef(raw: unknown): MediaRef | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const r = raw as Record<string, unknown>;
   const provider =
-    r.provider === 'drive' || r.provider === 'youtube' || r.provider === 'gcs'
+    r.provider === 'drive' || r.provider === 'youtube' || r.provider === 'gcs' || r.provider === 's3'
       ? r.provider
       : 'demo';
   const id = typeof r.id === 'string' ? r.id.trim() : '';
@@ -507,6 +507,47 @@ export function resolveDriveRefForFormat(
     return { ref: episode.videoMediaRef, resolvedFormat: 'video' };
   }
   if (episode.mediaRef?.provider === 'drive' && episode.mediaRef.id) {
+    return {
+      ref: episode.mediaRef,
+      resolvedFormat: episode.mediaRef.type === 'video' ? 'video' : 'audio',
+    };
+  }
+  return { ref: null, resolvedFormat: 'audio' };
+}
+
+export function resolveS3RefForFormat(
+  episode: Episode,
+  format: 'audio' | 'video'
+): { ref: MediaRef | null; resolvedFormat: 'audio' | 'video' } {
+  if (format === 'video') {
+    if (episode.videoMediaRef?.provider === 's3' && episode.videoMediaRef.id) {
+      return { ref: episode.videoMediaRef, resolvedFormat: 'video' };
+    }
+    if (episode.mediaRef?.provider === 's3' && episode.mediaRef.type === 'video' && episode.mediaRef.id) {
+      return { ref: episode.mediaRef, resolvedFormat: 'video' };
+    }
+    if (episode.audioRef?.provider === 's3' && episode.audioRef.id) {
+      return { ref: episode.audioRef, resolvedFormat: 'audio' };
+    }
+    if (episode.mediaRef?.provider === 's3' && episode.mediaRef.id) {
+      return {
+        ref: episode.mediaRef,
+        resolvedFormat: episode.mediaRef.type === 'video' ? 'video' : 'audio',
+      };
+    }
+    return { ref: null, resolvedFormat: 'video' };
+  }
+
+  if (episode.audioRef?.provider === 's3' && episode.audioRef.id) {
+    return { ref: episode.audioRef, resolvedFormat: 'audio' };
+  }
+  if (episode.mediaRef?.provider === 's3' && episode.mediaRef.type === 'audio' && episode.mediaRef.id) {
+    return { ref: episode.mediaRef, resolvedFormat: 'audio' };
+  }
+  if (episode.videoMediaRef?.provider === 's3' && episode.videoMediaRef.id) {
+    return { ref: episode.videoMediaRef, resolvedFormat: 'video' };
+  }
+  if (episode.mediaRef?.provider === 's3' && episode.mediaRef.id) {
     return {
       ref: episode.mediaRef,
       resolvedFormat: episode.mediaRef.type === 'video' ? 'video' : 'audio',

@@ -7,12 +7,20 @@ import { useLanguage } from '../hooks/useLanguage';
 import { getMediaProvider } from '../services/media';
 import { getStoryTrailer, TRAILERS_UPDATED_EVENT } from '../services/media/trailerStore';
 import { resolveStoryTrailerMediaRef } from '../utils/shortsReelLogic';
-import type { Episode, Story } from '../types';
+import type { Episode, MediaRef, Story } from '../types';
 
 interface MinimalTrailerPopupProps {
   story: Story;
   episodes: Episode[];
   onClose: () => void;
+  /** Optional explicit reel MediaRef (used when playing a specific story/episode demo reel). */
+  mediaRefOverride?: MediaRef | null;
+  /** Optional episode context associated with mediaRefOverride. */
+  episodeOverride?: Episode;
+  /** Optional minimal caption label shown quietly at top-left. */
+  reelTitle?: string;
+  /** Optional short scope label (e.g. "Free Intro" or "Ep 2 Demo"). */
+  reelBadge?: string;
 }
 
 /**
@@ -25,6 +33,10 @@ export const MinimalTrailerPopup: React.FC<MinimalTrailerPopupProps> = ({
   story,
   episodes,
   onClose,
+  mediaRefOverride,
+  episodeOverride,
+  reelTitle,
+  reelBadge,
 }) => {
   const { lang } = useLanguage();
   const { profile } = useAppData();
@@ -78,11 +90,14 @@ export const MinimalTrailerPopup: React.FC<MinimalTrailerPopupProps> = ({
 
     const resolveTrailer = async () => {
       const savedTrailer = getStoryTrailer(story.id);
-      const { mediaRef: preferredRef, episode: firstEp } = resolveStoryTrailerMediaRef(
+      const resolvedFromStore = resolveStoryTrailerMediaRef(
         story,
         episodes,
         savedTrailer
       );
+      const preferredRef =
+        mediaRefOverride !== undefined ? mediaRefOverride : resolvedFromStore.mediaRef;
+      const targetEp = episodeOverride ?? resolvedFromStore.episode;
 
       const requiresAuthStream =
         preferredRef !== null &&
@@ -92,7 +107,7 @@ export const MinimalTrailerPopup: React.FC<MinimalTrailerPopupProps> = ({
       if (preferredRef && (profile || !requiresAuthStream)) {
         try {
           const provider = getMediaProvider(preferredRef.provider);
-          const resolved = await provider.getPlaybackUrl(preferredRef, profile, firstEp);
+          const resolved = await provider.getPlaybackUrl(preferredRef, profile, targetEp);
           if (!cancelled && resolved.url) {
             setMediaKind(preferredRef.type === 'video' ? 'video' : 'audio');
             setStreamUrl(resolved.url);
@@ -111,7 +126,7 @@ export const MinimalTrailerPopup: React.FC<MinimalTrailerPopupProps> = ({
         const fallback = await demoProvider.getPlaybackUrl(
           { provider: 'demo', id: `demo-synth:${synthPreset}`, type: 'audio' },
           profile,
-          firstEp
+          targetEp
         );
         if (!cancelled) {
           setMediaKind('audio');
@@ -129,7 +144,7 @@ export const MinimalTrailerPopup: React.FC<MinimalTrailerPopupProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [episodes, profile, story, trailerVersion]);
+  }, [episodeOverride, episodes, mediaRefOverride, profile, story, trailerVersion]);
 
   // Auto-start playback once streamUrl mounts
   useEffect(() => {
@@ -202,6 +217,22 @@ export const MinimalTrailerPopup: React.FC<MinimalTrailerPopupProps> = ({
         onClick={(e) => e.stopPropagation()}
         className="relative w-full max-w-[380px] sm:max-w-[440px] aspect-[4/5] sm:aspect-video rounded-[24px] overflow-hidden bg-black border border-white/15 shadow-[0_28px_70px_rgba(0,0,0,0.85)]"
       >
+        {/* Optional quiet reel caption when opened from Free Demo & Intro Reels */}
+        {(reelBadge || reelTitle) && (
+          <div className="absolute top-3 left-3 right-16 z-30 pointer-events-none space-y-0.5">
+            {reelBadge && (
+              <span className="inline-block text-[10px] font-semibold uppercase tracking-[0.12em] text-[#F3C669] bg-black/55 backdrop-blur-sm border border-[#E5A93C]/30 rounded-full px-2.5 py-0.5">
+                {reelBadge}
+              </span>
+            )}
+            {reelTitle && (
+              <p className="text-xs font-medium text-white/95 drop-shadow truncate">
+                {reelTitle}
+              </p>
+            )}
+          </div>
+        )}
+
         {/* Minimal close button */}
         <button
           type="button"
@@ -233,7 +264,7 @@ export const MinimalTrailerPopup: React.FC<MinimalTrailerPopupProps> = ({
               ref={videoRef}
               src={streamUrl}
               playsInline
-              preload="auto"
+              preload="metadata"
               onTimeUpdate={(e) => {
                 if (!seeking) setCurrentTime(e.currentTarget.currentTime);
               }}
@@ -257,7 +288,7 @@ export const MinimalTrailerPopup: React.FC<MinimalTrailerPopupProps> = ({
                 <audio
                   ref={audioRef}
                   src={streamUrl}
-                  preload="auto"
+                  preload="metadata"
                   onTimeUpdate={(e) => {
                     if (!seeking) setCurrentTime(e.currentTarget.currentTime);
                   }}

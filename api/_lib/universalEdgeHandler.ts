@@ -42,6 +42,13 @@ import {
   sanitizeSiteSettings,
 } from './siteSettingsPure.js';
 import {
+  buildRewardedAdNote,
+  canWatchRewardedAd,
+  getStartOfUtcDayIso,
+  REWARDED_AD_NOTE_PREFIX,
+  sanitizeRewardedAdConfig,
+} from './adRewardCore.js';
+import {
   checkSingleDeviceConflict,
   doesLogoutOwnSession,
   evaluateMultiDeviceStrike,
@@ -74,8 +81,10 @@ import {
   decodeBase64ImagePayload,
   uploadCoverToSupabaseStorage,
 } from './coverUploadCore.js';
+import { handleStorageApiRequest } from './storage/storageHandlers.js';
+import type { StorageEnv } from './storage/storageConfig.js';
 
-export interface UniversalEdgeEnv extends DriveServiceAccountEnv, RazorpayEnv {
+export interface UniversalEdgeEnv extends DriveServiceAccountEnv, RazorpayEnv, StorageEnv {
   MEDIA_SIGNING_SECRET?: SecretBindingValue;
   ALLOWED_ORIGINS?: string;
   SUPABASE_URL?: SecretBindingValue;
@@ -1230,6 +1239,164 @@ async function handleCoinsWalletEdge(
   } catch {
     return jsonResponse(
       { code: 'internal_error', error: 'Unable to load Star wallet right now.' },
+      500,
+      cors
+    );
+  }
+}
+
+async function handleCoinsAdRewardEdge(
+  request: Request,
+  env: UniversalEdgeEnv,
+  cors: Record<string, string>
+): Promise<Response> {
+  if (request.method !== 'POST') {
+    return jsonResponse(
+      { code: 'method_not_allowed', error: 'Use POST /api/coins/ad-reward.' },
+      405,
+      cors
+    );
+  }
+
+  const authCheck = await verifySupabaseJwtEdge(request.headers.get('authorization'), env, {
+    requireServiceRole: true,
+  });
+  if (!authCheck.ok) {
+    return jsonResponse(
+      {
+        code: authCheck.code,
+        error: authCheck.message,
+        ...(authCheck.banReason ? { banReason: authCheck.banReason } : {}),
+      },
+      authCheck.status,
+      cors
+    );
+  }
+
+  let body: Record<string, unknown>;
+  try {
+    body = (await request.json()) as Record<string, unknown>;
+  } catch {
+    return jsonResponse({ code: 'invalid_body', error: 'Invalid JSON request body.' }, 400, cors);
+  }
+
+  if (body.completed !== true) {
+    return jsonResponse(
+      {
+        code: 'ad_not_completed',
+        error: 'Stars are awarded only after finishing the rewarded ad.',
+      },
+      400,
+      cors
+    );
+  }
+
+  const { supabaseUrl, serviceRoleKey, uid } = authCheck;
+  const headers = supabaseServiceHeaders(serviceRoleKey);
+  const encUid = encodeURIComponent(uid);
+
+  try {
+    const settingsResp = await fetch(
+      `${supabaseUrl}/rest/v1/site_settings?id=eq.main&select=branding&limit=1`,
+      { headers }
+    );
+    const settingsRows = settingsResp.ok ? ((await settingsResp.json()) as DbRow[]) : [];
+    const settings = sanitizeSiteSettings(
+      settingsRows[0] ? { branding: settingsRows[0].branding } : null
+    );
+    const adConfig = sanitizeRewardedAdConfig(settings.branding.rewardedAdConfig);
+
+    const startOfDayUtc = encodeURIComponent(getStartOfUtcDayIso());
+    const notePrefix = encodeURIComponent(`${REWARDED_AD_NOTE_PREFIX}%`);
+    const quotaResp = await fetch(
+      `${supabaseUrl}/rest/v1/transactions?select=id&user_id=eq.${encUid}&type=eq.bonus&created_at=gte.${startOfDayUtc}&note=ilike.${notePrefix}&limit=51`,
+      { headers }
+    );
+
+    if (!quotaResp.ok) {
+      return jsonResponse(
+        { code: 'quota_check_failed', error: 'Unable to verify daily rewarded ad quota right now.' },
+        500,
+        cors
+      );
+    }
+
+    const quotaRows = (await quotaResp.json()) as DbRow[];
+    const watchedToday = Array.isArray(quotaRows) ? quotaRows.length : 0;
+    const eligibility = canWatchRewardedAd(adConfig, watchedToday);
+
+    if (!eligibility.allowed) {
+      return jsonResponse(
+        {
+          code: eligibility.reason ?? 'daily_limit_reached',
+          error:
+            eligibility.reason === 'disabled'
+              ? 'Rewarded ads are currently paused by an administrator.'
+              : `Daily rewarded ad limit reached (${adConfig.dailyLimit}/${adConfig.dailyLimit}). Try again tomorrow.`,
+        },
+        429,
+        cors
+      );
+    }
+
+    const note = buildRewardedAdNote(body.adapter, adConfig.rewardStars);
+    const rpcResp = await fetch(`${supabaseUrl}/rest/v1/rpc/admin_adjust_wallet`, {
+      method: 'POST',
+      headers: supabaseServiceHeaders(serviceRoleKey, {
+        'Content-Type': 'application/json',
+      }),
+      body: JSON.stringify({
+        p_user: uid,
+        p_type: 'bonus',
+        p_stars: adConfig.rewardStars,
+        p_note: note,
+        p_episode_id: null,
+        p_story_id: null,
+      }),
+    });
+
+    if (!rpcResp.ok) {
+      return jsonResponse(
+        { code: 'reward_credit_failed', error: 'Unable to credit rewarded ad Stars right now.' },
+        500,
+        cors
+      );
+    }
+
+    const result = (await rpcResp.json()) as {
+      ok?: boolean;
+      error?: string;
+      wallet?: Record<string, unknown>;
+      transaction?: Record<string, unknown>;
+    };
+
+    if (!result?.ok) {
+      return jsonResponse(
+        {
+          code: 'reward_credit_failed',
+          error: result?.error ?? 'Unable to credit rewarded ad Stars right now.',
+        },
+        400,
+        cors
+      );
+    }
+
+    return jsonResponse(
+      {
+        ok: true,
+        starsAwarded: adConfig.rewardStars,
+        watchedToday: watchedToday + 1,
+        dailyLimit: adConfig.dailyLimit,
+        wallet: result.wallet,
+        transaction: result.transaction,
+      },
+      200,
+      cors
+    );
+  } catch (err) {
+    console.error('[edge/api/coins/ad-reward] Unexpected error:', err);
+    return jsonResponse(
+      { code: 'internal_error', error: 'Unable to credit rewarded ad Stars right now.' },
       500,
       cors
     );
@@ -3149,6 +3316,9 @@ export async function handleUniversalEdgeApiRequest(
   if (path === '/api/coins/unlock') {
     return handleCoinsUnlockEdge(request, env, cors);
   }
+  if (path === '/api/coins/ad-reward') {
+    return handleCoinsAdRewardEdge(request, env, cors);
+  }
   if (path === '/api/coins/admin-adjust') {
     return handleCoinsAdminAdjustEdge(request, env, cors);
   }
@@ -3193,6 +3363,10 @@ export async function handleUniversalEdgeApiRequest(
   }
   if (path === '/api/media/proxy') {
     return handleProxyStream(request, url, env, cors);
+  }
+  if (path.startsWith('/api/storage/')) {
+    const action = path.slice('/api/storage/'.length).replace(/\/+$/, '').toLowerCase();
+    return handleStorageApiRequest(action, request, url, env, cors);
   }
   if (path === '/api/health') {
     const [{ diagnostic }, razorpayConfigured, supaCfg] = await Promise.all([

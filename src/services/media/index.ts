@@ -3,6 +3,7 @@ import { DemoMediaProvider } from './DemoMediaProvider';
 import { DriveProvider } from './DriveProvider';
 import { GcsProvider } from './GcsProvider';
 import type { MediaProvider } from './MediaProvider';
+import { S3MediaProvider } from './S3MediaProvider';
 import { YouTubeProvider } from './YouTubeProvider';
 
 const providerRegistry: Record<MediaProviderType, MediaProvider> = {
@@ -10,6 +11,7 @@ const providerRegistry: Record<MediaProviderType, MediaProvider> = {
   drive: new DriveProvider(),
   youtube: new YouTubeProvider(),
   gcs: new GcsProvider(),
+  s3: new S3MediaProvider(),
 };
 
 export function getMediaProvider(type: MediaProviderType): MediaProvider {

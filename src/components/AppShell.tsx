@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Link, NavLink } from 'react-router-dom';
-import { BookMarked, Download, Home, RefreshCw, Search, Star, User, WifiOff } from 'lucide-react';
+import { BookMarked, Clapperboard, Download, Home, RefreshCw, Search, Star, WifiOff } from 'lucide-react';
 import { useAudioPlayer } from '../hooks/useAudioPlayer';
 import { useAppData } from '../hooks/useAuthAndActivity';
 import { useLanguage } from '../hooks/useLanguage';
@@ -43,6 +43,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
 
   const desktopNavItems = [
     { to: '/', label: t('nav.home'), end: true },
+    { to: '/reels', label: t('nav.reels'), end: false },
     { to: '/search', label: t('nav.search'), end: false },
     { to: '/library', label: t('nav.library'), end: false },
     { to: '/wallet', label: t('nav.wallet'), end: false },
@@ -52,10 +53,10 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
 
   const mobileNavItems = [
     { to: '/', label: t('nav.home'), icon: Home, end: true },
+    { to: '/reels', label: t('nav.reels'), icon: Clapperboard, end: false },
     { to: '/search', label: t('nav.search'), icon: Search, end: false },
     { to: '/library', label: t('nav.library'), icon: BookMarked, end: false },
     { to: '/wallet', label: t('nav.wallet'), icon: Star, end: false },
-    { to: '/profile', label: t('nav.profile'), icon: User, end: false },
   ];
 
   // Ensure scrollable content clears fixed mobile nav + safe area + optional mini-player
@@ -224,12 +225,12 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
       {/* Persistent Audio Mini-Player & Full-Screen Player */}
       <AudioPlayerBar />
 
-      {/* Mobile Bottom Navigation Bar (5 destinations, 64px + safe-area inset) */}
+      {/* Mobile Bottom Navigation Bar (5 destinations, 60px + safe-area inset) */}
       <nav
         aria-label="Mobile navigation"
-        className="md:hidden fixed bottom-0 left-0 right-0 z-40 safe-bottom bg-[#0B0B0E]/95 backdrop-blur-md border-t border-white/10"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-40 safe-bottom bg-[#0B0B0E]/96 backdrop-blur-xl border-t border-white/[0.08] shadow-[0_-8px_24px_rgba(0,0,0,0.45)]"
       >
-        <div className="grid grid-cols-5 h-16">
+        <div className="grid grid-cols-5 h-[60px]">
           {mobileNavItems.map((item) => {
             const Icon = item.icon;
             return (
@@ -238,13 +239,23 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                 to={item.to}
                 end={item.end}
                 className={({ isActive }) =>
-                  `flex flex-col items-center justify-center min-h-[44px] text-[11px] font-medium transition-colors ${
+                  `relative flex flex-col items-center justify-center min-h-[44px] text-[10px] font-medium tracking-tight transition-all active:scale-95 ${
                     isActive ? 'text-[#E5A93C]' : 'text-[#A39E93] hover:text-[#F5F3EE]'
                   }`
                 }
               >
-                <Icon className="w-5 h-5 mb-1" aria-hidden="true" />
-                <span className="truncate max-w-[68px]">{item.label}</span>
+                {({ isActive }) => (
+                  <>
+                    <span
+                      aria-hidden="true"
+                      className={`absolute top-0 inset-x-4 h-[2px] rounded-b-full bg-[#E5A93C] transition-opacity duration-200 ${
+                        isActive ? 'opacity-100' : 'opacity-0'
+                      }`}
+                    />
+                    <Icon className="w-[19px] h-[19px] mb-0.5" aria-hidden="true" />
+                    <span className="truncate max-w-[68px] leading-tight">{item.label}</span>
+                  </>
+                )}
               </NavLink>
             );
           })}

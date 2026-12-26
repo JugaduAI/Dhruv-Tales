@@ -13,6 +13,7 @@ import driveActionHandler from './api/drive/[action]';
 import healthHandler from './api/health';
 import mediaActionHandler from './api/media/[action]';
 import sessionActionHandler from './api/session/[action]';
+import storageActionHandler from './api/storage/[action]';
 import translateHandler from './api/translate';
 import verifyPaymentHandler from './api/verify-payment';
 
@@ -36,6 +37,7 @@ const DOMAIN_API_ROUTES: Record<string, ApiHandler> = {
   drive: driveActionHandler,
   media: mediaActionHandler,
   session: sessionActionHandler,
+  storage: storageActionHandler,
 };
 
 function resolveLocalApiHandler(normalizedPath: string): {

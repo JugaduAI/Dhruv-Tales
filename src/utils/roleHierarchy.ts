@@ -9,6 +9,7 @@ export type AdminTabKey =
   | 'requests'
   | 'creators'
   | 'categories'
+  | 'storage'
   | 'audit';
 
 export interface RoleTierDefinition {
@@ -64,6 +65,7 @@ export const ROLE_HIERARCHY: Record<PlatformRoleTier, RoleTierDefinition> = {
       'requests',
       'creators',
       'categories',
+      'storage',
       'audit',
     ],
     canManageRoles: true,

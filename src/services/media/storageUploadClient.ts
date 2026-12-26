@@ -1,0 +1,347 @@
+import { fetchApiJson } from '../api/apiClient';
+import type { MediaRef } from '../../types';
+
+export type StorageUploadCategory = 'audio' | 'video' | 'thumbnail';
+export type StorageUploadPurpose = 'episode' | 'trailer' | 'demo' | 'cover';
+
+const ALLOWED_AUDIO_EXT = new Set(['mp3', 'aac', 'm4a']);
+const ALLOWED_VIDEO_EXT = new Set(['mp4', 'webm']);
+const ALLOWED_THUMB_EXT = new Set(['webp', 'jpg', 'jpeg', 'png']);
+
+const MAX_AUDIO_BYTES = 250 * 1024 * 1024;
+const MAX_VIDEO_BYTES = 1024 * 1024 * 1024;
+const MAX_THUMB_BYTES = 10 * 1024 * 1024;
+
+export interface UploadProgressEvent {
+  loadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  stage: 'requesting_url' | 'uploading' | 'verifying' | 'done';
+}
+
+export interface DirectStorageUploadResult {
+  objectPath: string;
+  mediaRef: MediaRef;
+  sizeBytes: number;
+  mimeType: string;
+  detectedFormat?: string;
+}
+
+export interface StorageConfigSummary {
+  storageProvider: string;
+  storageConfigured: boolean;
+  storageEndpointHost: string;
+  storageRegion: string;
+  storageBucket: string | null;
+  forcePathStyle: boolean;
+  cdnProvider: string;
+  cdnConfigured: boolean;
+  cdnSigningConfigured: boolean;
+  cdnHost: string;
+  originShieldEnabled: boolean;
+  originShieldLocation: string;
+  signedUrlTtlSec: number;
+  deliveryMode: 'cdn_signed_url' | 'authenticated_proxy_stream' | 'unconfigured';
+}
+
+export interface StorageUsageMetric {
+  key: string;
+  label: string;
+  used: number;
+  limit: number;
+  remaining: number;
+  percentUsed: number;
+  level: 'ok' | 'warning_70' | 'warning_85' | 'critical_95';
+  source: 'measured' | 'estimated' | 'unavailable';
+  unit: 'bytes' | 'count';
+}
+
+export interface AdminStorageLimits {
+  storageLimitBytes: number;
+  dailyOriginBandwidthLimitBytes: number;
+  monthlyCdnBandwidthLimitBytes: number;
+  dailyClassBLimit: number;
+  dailyClassCLimit: number;
+  monthlyCdnRequestsLimit: number;
+  enforceHardLimits: boolean;
+  hardStopPercent: number;
+}
+
+export interface AdminStorageUsageResponse {
+  ok: boolean;
+  config: StorageConfigSummary;
+  limits: AdminStorageLimits;
+  usage: {
+    metrics: StorageUsageMetric[];
+    warnings: Array<{
+      key: string;
+      label: string;
+      level: 'warning_70' | 'warning_85' | 'critical_95';
+      percentUsed: number;
+      message: string;
+    }>;
+    cacheHitRatioPercent: number | null;
+    originTrafficBytes: number;
+    cdnTrafficBytes: number;
+    estimatedRemainingDaysAtCurrentRate: number | null;
+    hardLimitBlocked: {
+      uploadsBlocked: boolean;
+      originEgressBlocked: boolean;
+      reasons: string[];
+    };
+  };
+  hasDatabaseTelemetry: boolean;
+  recentMigrations: Array<Record<string, unknown>>;
+  freePlanNotes: string[];
+}
+
+export function validateClientMediaFile(
+  file: File,
+  category: StorageUploadCategory
+): { ok: true; ext: string } | { ok: false; error: string } {
+  const dotIdx = file.name.lastIndexOf('.');
+  const ext = dotIdx >= 0 ? file.name.slice(dotIdx + 1).trim().toLowerCase() : '';
+
+  if (category === 'audio') {
+    if (!ALLOWED_AUDIO_EXT.has(ext)) {
+      return { ok: false, error: 'Audio uploads support MP3, AAC, and M4A files only.' };
+    }
+    if (file.size <= 0 || file.size > MAX_AUDIO_BYTES) {
+      return { ok: false, error: 'Audio file must be between 1 byte and 250 MB.' };
+    }
+    return { ok: true, ext };
+  }
+
+  if (category === 'video') {
+    if (!ALLOWED_VIDEO_EXT.has(ext)) {
+      return { ok: false, error: 'Video uploads support MP4 and WebM files only.' };
+    }
+    if (file.size <= 0 || file.size > MAX_VIDEO_BYTES) {
+      return { ok: false, error: 'Video file must be between 1 byte and 1 GB.' };
+    }
+    return { ok: true, ext };
+  }
+
+  if (!ALLOWED_THUMB_EXT.has(ext)) {
+    return { ok: false, error: 'Thumbnails support WebP, JPG, and PNG files only.' };
+  }
+  if (file.size <= 0 || file.size > MAX_THUMB_BYTES) {
+    return { ok: false, error: 'Thumbnail must be between 1 byte and 10 MB.' };
+  }
+  return { ok: true, ext };
+}
+
+function putFileWithProgress(
+  uploadUrl: string,
+  file: File,
+  headers: Record<string, string>,
+  onProgress?: (loaded: number, total: number) => void
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('PUT', uploadUrl, true);
+    for (const [k, v] of Object.entries(headers)) {
+      xhr.setRequestHeader(k, v);
+    }
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && onProgress) {
+        onProgress(ev.loaded, ev.total);
+      }
+    };
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve();
+      } else {
+        reject(new Error(`Direct storage upload failed (HTTP ${xhr.status}). Check bucket CORS settings.`));
+      }
+    };
+    xhr.onerror = () => {
+      reject(new Error('Network error during direct upload. Verify Backblaze B2 CORS allows PUT from this origin.'));
+    };
+    xhr.onabort = () => {
+      reject(new Error('Upload was cancelled.'));
+    };
+    xhr.send(file);
+  });
+}
+
+/**
+ * Direct browser-to-storage upload using temporary SigV4 presigned PUT URLs.
+ * Includes validation, real byte progress, automatic retries, and server-side
+ * magic-byte content verification before returning the relative object path.
+ */
+export async function uploadMediaDirectToStorage(input: {
+  file: File;
+  storyId: string;
+  episodeId?: string;
+  category: StorageUploadCategory;
+  purpose?: StorageUploadPurpose;
+  maxRetries?: number;
+  onProgress?: (ev: UploadProgressEvent) => void;
+}): Promise<DirectStorageUploadResult> {
+  const validation = validateClientMediaFile(input.file, input.category);
+  if (!validation.ok) {
+    throw new Error(validation.error);
+  }
+
+  input.onProgress?.({
+    loadedBytes: 0,
+    totalBytes: input.file.size,
+    percent: 2,
+    stage: 'requesting_url',
+  });
+
+  const grantRes = await fetchApiJson<{
+    ok?: boolean;
+    objectPath?: string;
+    uploadUrl?: string;
+    headers?: Record<string, string>;
+    contentType?: string;
+    error?: string;
+  }>('/api/storage/upload-url', {
+    method: 'POST',
+    body: JSON.stringify({
+      storyId: input.storyId,
+      episodeId: input.episodeId,
+      fileName: input.file.name,
+      contentType: input.file.type || undefined,
+      sizeBytes: input.file.size,
+      category: input.category,
+      purpose: input.purpose ?? 'episode',
+    }),
+  });
+
+  if (!grantRes.ok || !grantRes.data?.uploadUrl || !grantRes.data?.objectPath) {
+    throw new Error(grantRes.error || grantRes.data?.error || 'Could not obtain upload URL.');
+  }
+
+  const { uploadUrl, objectPath, headers = {} } = grantRes.data;
+  const maxRetries = Math.min(3, Math.max(1, input.maxRetries ?? 3));
+  let lastErr: Error | null = null;
+
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    try {
+      await putFileWithProgress(uploadUrl, input.file, headers, (loaded, total) => {
+        const pct = total > 0 ? Math.min(95, Math.max(5, Math.round((loaded / total) * 90) + 5)) : 50;
+        input.onProgress?.({
+          loadedBytes: loaded,
+          totalBytes: total,
+          percent: pct,
+          stage: 'uploading',
+        });
+      });
+      lastErr = null;
+      break;
+    } catch (err) {
+      lastErr = err instanceof Error ? err : new Error('Upload failed.');
+      if (attempt < maxRetries) {
+        await new Promise((r) => setTimeout(r, 800 * attempt));
+      }
+    }
+  }
+
+  if (lastErr) {
+    throw lastErr;
+  }
+
+  input.onProgress?.({
+    loadedBytes: input.file.size,
+    totalBytes: input.file.size,
+    percent: 96,
+    stage: 'verifying',
+  });
+
+  const confirmRes = await fetchApiJson<{
+    ok?: boolean;
+    mediaRef?: MediaRef;
+    objectPath?: string;
+    sizeBytes?: number;
+    mimeType?: string;
+    detectedFormat?: string;
+    error?: string;
+  }>('/api/storage/confirm-upload', {
+    method: 'POST',
+    body: JSON.stringify({
+      objectPath,
+      storyId: input.storyId,
+      episodeId: input.episodeId,
+    }),
+  });
+
+  if (!confirmRes.ok || !confirmRes.data?.mediaRef || !confirmRes.data?.objectPath) {
+    throw new Error(
+      confirmRes.error || confirmRes.data?.error || 'Uploaded media failed content verification.'
+    );
+  }
+
+  input.onProgress?.({
+    loadedBytes: input.file.size,
+    totalBytes: input.file.size,
+    percent: 100,
+    stage: 'done',
+  });
+
+  return {
+    objectPath: confirmRes.data.objectPath,
+    mediaRef: confirmRes.data.mediaRef,
+    sizeBytes: confirmRes.data.sizeBytes ?? input.file.size,
+    mimeType: confirmRes.data.mimeType ?? input.file.type,
+    detectedFormat: confirmRes.data.detectedFormat,
+  };
+}
+
+export async function getAdminStorageUsage(): Promise<AdminStorageUsageResponse> {
+  const res = await fetchApiJson<AdminStorageUsageResponse>('/api/storage/admin-usage', {
+    method: 'GET',
+  });
+  if (!res.ok || !res.data?.ok) {
+    throw new Error(res.error || 'Unable to load storage & bandwidth metrics.');
+  }
+  return res.data;
+}
+
+export async function updateAdminStorageLimits(
+  limits: Partial<AdminStorageLimits>
+): Promise<AdminStorageLimits> {
+  const res = await fetchApiJson<{ ok?: boolean; limits?: AdminStorageLimits; error?: string }>(
+    '/api/storage/admin-settings',
+    {
+      method: 'POST',
+      body: JSON.stringify(limits),
+    }
+  );
+  if (!res.ok || !res.data?.limits) {
+    throw new Error(res.error || res.data?.error || 'Failed to update storage limits.');
+  }
+  return res.data.limits;
+}
+
+export interface MigrationDestinationInput {
+  provider: 'backblaze' | 'r2' | 's3' | 'minio' | 'custom';
+  endpoint: string;
+  region: string;
+  bucket: string;
+  accessKey: string;
+  secretKey: string;
+  forcePathStyle?: boolean;
+}
+
+export async function runAdminStorageMigration(input: {
+  dryRun: boolean;
+  prefix?: string;
+  maxObjects?: number;
+  alreadyMigratedKeys?: string[];
+  destination: MigrationDestinationInput;
+}): Promise<Record<string, unknown>> {
+  const res = await fetchApiJson<{ ok?: boolean; result?: Record<string, unknown>; error?: string }>(
+    '/api/storage/admin-migrate',
+    {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }
+  );
+  if (!res.ok || !res.data?.result) {
+    throw new Error(res.error || res.data?.error || 'Storage migration request failed.');
+  }
+  return res.data.result;
+}

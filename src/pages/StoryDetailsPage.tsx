@@ -6,6 +6,7 @@ import {
   Check,
   Film,
   Heart,
+  MessageCircle,
   Pause,
   Play,
   Sparkles,
@@ -13,7 +14,9 @@ import {
   UserCheck,
   UserPlus,
 } from 'lucide-react';
+import { EpisodeEngagementSheet } from '../components/EpisodeEngagementSheet';
 import { EpisodeUnlockModal } from '../components/EpisodeUnlockModal';
+import { FreeDemoReelsSection } from '../components/FreeDemoReelsSection';
 import { StoryArtwork } from '../components/StoryArtwork';
 import { StoryConstellation } from '../components/StoryConstellation';
 import { useAudioPlayer } from '../hooks/useAudioPlayer';
@@ -63,6 +66,7 @@ export const StoryDetailsPage: React.FC = () => {
     null
   );
   const [unlockModalEpisode, setUnlockModalEpisode] = useState<Episode | null>(null);
+  const [engagementEpisode, setEngagementEpisode] = useState<Episode | null>(null);
 
   const story = useMemo(() => stories.find((s) => s.id === storyId) ?? null, [stories, storyId]);
 
@@ -368,6 +372,13 @@ export const StoryDetailsPage: React.FC = () => {
         </div>
       )}
 
+      {/* Free Demo & Intro Reels uploaded by creator for this story or its episodes */}
+      <FreeDemoReelsSection
+        stories={[story]}
+        episodes={storyEpisodes}
+        storyId={story.id}
+      />
+
       {/* Episode List */}
       <section className="space-y-4">
         <div className="flex flex-wrap items-end justify-between gap-4 border-b border-white/[0.08] pb-3">
@@ -512,7 +523,22 @@ export const StoryDetailsPage: React.FC = () => {
                 </div>
 
                 {/* Action Button */}
-                <div className="shrink-0 pl-10 sm:pl-0">
+                <div className="shrink-0 pl-10 sm:pl-0 flex items-center gap-2">
+                  <button
+                    type="button"
+                    data-testid={`episode-discuss-btn-${ep.episodeNumber}`}
+                    onClick={() => setEngagementEpisode(ep)}
+                    aria-label={
+                      lang === 'hi'
+                        ? `एपिसोड ${ep.episodeNumber} टिप्पणी और प्रतिक्रियाएँ`
+                        : `Discuss Episode ${ep.episodeNumber}`
+                    }
+                    title={lang === 'hi' ? 'चर्चा और प्रतिक्रियाएँ' : 'Comments & Reactions'}
+                    className="min-w-[42px] min-h-[44px] rounded-xl bg-[#1C1C22] border border-white/10 text-[#A39E93] hover:text-[#F5F3EE] hover:border-[#E5A93C]/50 inline-flex items-center justify-center transition-colors"
+                  >
+                    <MessageCircle className="w-4 h-4" aria-hidden="true" />
+                  </button>
+
                   {access.allowed ? (
                     <button
                       type="button"
@@ -596,6 +622,14 @@ export const StoryDetailsPage: React.FC = () => {
             await playEpisode(story, target, undefined, unlockedEntry);
           }}
           onClose={() => setUnlockModalEpisode(null)}
+        />
+      )}
+
+      {/* Per-Episode Comments & Reactions Sheet */}
+      {engagementEpisode && (
+        <EpisodeEngagementSheet
+          episode={engagementEpisode}
+          onClose={() => setEngagementEpisode(null)}
         />
       )}
     </div>
