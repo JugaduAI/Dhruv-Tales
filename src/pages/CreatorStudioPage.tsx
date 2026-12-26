@@ -35,6 +35,7 @@ import { getStoryTrailer } from '../services/media/trailerStore';
 import {
   hasAnyUnavailableEpisodeMedia,
   isMediaRefUnavailable,
+  isValidRelativeStoragePath,
   MEDIA_UNAVAILABLE_SHORT,
 } from '../utils/mediaAvailability';
 import { useAudioPlayer } from '../hooks/useAudioPlayer';
@@ -494,16 +495,6 @@ export const CreatorStudioPage: React.FC = () => {
     }
   };
 
-  // --- Episode Storage Object Path Helper (Backblaze B2 / S3-compatible) ---
-  const isValidRelativeStoragePath = (rawPath: string): boolean => {
-    const trimmed = rawPath.trim();
-    return (
-      /^(audio|video|trailers|demos|thumbnails)\/[a-zA-Z0-9._-]+\/[a-zA-Z0-9._/-]+$/.test(
-        trimmed
-      ) && !trimmed.includes('..')
-    );
-  };
-
   // --- Episode CRUD & Reorder Handlers ---
   const openCreateEpisode = () => {
     if (!selectedStory) return;
@@ -782,10 +773,18 @@ export const CreatorStudioPage: React.FC = () => {
       const remaining = selectedStoryEpisodes
         .filter((e) => e.id !== ep.id)
         .map((e, i) => ({ ...e, episodeNumber: i + 1 }));
-      await deleteCreatorEpisodeFromFirestore(selectedStory.id, ep.id, remaining);
+      await deleteCreatorEpisodeFromFirestore(
+        selectedStory.id,
+        ep.id,
+        remaining,
+        profile?.uid
+      );
       await refreshCatalog();
       await loadStudioData();
-      setBanner({ type: 'success', text: `Deleted Episode ${ep.episodeNumber}.` });
+      setBanner({
+        type: 'success',
+        text: `Episode ${ep.episodeNumber} removed from your studio and sent to Admin review (_dot).`,
+      });
     } catch (err) {
       setBanner({
         type: 'error',
@@ -1870,6 +1869,7 @@ export const CreatorStudioPage: React.FC = () => {
                     <StorageUploadButton
                       storyId={selectedStory?.id ?? ''}
                       episodeId={episodeForm.id || undefined}
+                      episodeNumber={episodeForm.episodeNumber}
                       category="audio"
                       purpose="episode"
                       compact
@@ -1934,7 +1934,7 @@ export const CreatorStudioPage: React.FC = () => {
                         setAudioProbe({ status: 'idle' });
                       }
                     }}
-                    placeholder="audio/story-id/episode-id.mp3"
+                    placeholder="Dhruv-Tales/creator_12345678901/story_id/ep-1/audio/ep-1-v1.mp3"
                     className="w-full h-10 px-3 rounded-lg bg-[#141418] border border-white/15 text-xs text-[#F5F3EE] placeholder:text-[#66625B] focus:outline-none focus:border-[#E5A93C]"
                   />
 
@@ -2002,6 +2002,7 @@ export const CreatorStudioPage: React.FC = () => {
                     <StorageUploadButton
                       storyId={selectedStory?.id ?? ''}
                       episodeId={episodeForm.id || undefined}
+                      episodeNumber={episodeForm.episodeNumber}
                       category="video"
                       purpose="episode"
                       compact
@@ -2065,7 +2066,7 @@ export const CreatorStudioPage: React.FC = () => {
                         setVideoProbe({ status: 'idle' });
                       }
                     }}
-                    placeholder="video/story-id/episode-id.mp4"
+                    placeholder="Dhruv-Tales/creator_12345678901/story_id/ep-1/video/ep-1-v1.mp4"
                     className="w-full h-10 px-3 rounded-lg bg-[#141418] border border-white/15 text-xs text-[#F5F3EE] placeholder:text-[#66625B] focus:outline-none focus:border-[#E5A93C]"
                   />
 

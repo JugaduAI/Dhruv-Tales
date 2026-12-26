@@ -10,8 +10,10 @@ import {
   Save,
   ShieldCheck,
   ShieldAlert,
+  Trash2,
 } from 'lucide-react';
 import {
+  deleteStorageObjectByPath,
   getAdminStorageUsage,
   runAdminStorageMigration,
   updateAdminStorageLimits,
@@ -94,6 +96,37 @@ export const AdminStorageDashboard: React.FC = () => {
   const [resumeKeys, setResumeKeys] = useState<string[]>([]);
   const [migrating, setMigrating] = useState(false);
   const [migrationResult, setMigrationResult] = useState<Record<string, unknown> | null>(null);
+  const [deletingPath, setDeletingPath] = useState<string | null>(null);
+
+  const handleDeleteSuperseded = async (objectPath: string) => {
+    setDeletingPath(objectPath);
+    setNotice(null);
+    try {
+      await deleteStorageObjectByPath(objectPath);
+      setData((prev) =>
+        prev
+          ? {
+              ...prev,
+              supersededObjects: (prev.supersededObjects ?? []).filter(
+                (item) => item.objectPath !== objectPath
+              ),
+            }
+          : prev
+      );
+      setNotice({
+        type: 'success',
+        text: `Manually deleted old version: ${objectPath}`,
+      });
+      void loadUsage();
+    } catch (err) {
+      setNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to delete old version.',
+      });
+    } finally {
+      setDeletingPath(null);
+    }
+  };
 
   const loadUsage = useCallback(async () => {
     setLoading(true);
@@ -671,6 +704,61 @@ export const AdminStorageDashboard: React.FC = () => {
               </div>
             )}
           </div>
+
+          {/* Superseded / Old Versions (Manual Admin Cleanup Only — Never Auto-Deleted) */}
+          {(data.supersededObjects?.length ?? 0) > 0 && (
+            <div className="rounded-2xl bg-[#141418] border border-amber-400/25 p-5 space-y-3">
+              <div className="flex flex-wrap items-start justify-between gap-2 border-b border-white/[0.07] pb-3">
+                <div className="space-y-0.5">
+                  <h3 className="text-sm font-semibold text-amber-200 inline-flex items-center gap-2">
+                    <AlertTriangle className="w-4 h-4 text-amber-400" aria-hidden="true" />
+                    {lang === 'hi'
+                      ? 'पुराने संस्करण (मैन्युअल क्लीनअप)'
+                      : 'Old Replaced Versions (Manual Cleanup)'}
+                  </h3>
+                  <p className="text-[11px] text-[#A39E93]">
+                    {lang === 'hi'
+                      ? 'जब क्रिएटर कोई एपिसोड बदलता है तो पुराना v1/v2 सुरक्षित रहता है। 10 GB फ़्री लिमिट बचाने के लिए केवल ज़रूरत होने पर मैन्युअल हटाएँ।'
+                      : 'Replaced v1/v2 files stay safely in Backblaze B2 (never auto-deleted). Delete manually only when freeing space within your 10 GB tier.'}
+                  </p>
+                </div>
+                <span className="text-[11px] font-mono-tabular text-amber-300">
+                  {data.supersededObjects?.length ?? 0} file(s)
+                </span>
+              </div>
+
+              <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
+                {(data.supersededObjects ?? []).map((obj) => (
+                  <div
+                    key={obj.objectPath}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[#0B0B0E] border border-white/[0.06] px-3.5 py-2.5 text-xs"
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      <p className="font-mono text-[11px] text-[#E8E4DB] break-all">
+                        {obj.objectPath}
+                      </p>
+                      <p className="text-[10px] text-[#8A857B] tabular-nums">
+                        v{obj.version} · {formatBytes(obj.sizeBytes)} · {obj.category}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={deletingPath === obj.objectPath}
+                      onClick={() => void handleDeleteSuperseded(obj.objectPath)}
+                      className="min-h-[32px] px-2.5 rounded-lg border border-rose-500/35 text-rose-300 hover:bg-rose-500/15 disabled:opacity-50 text-[11px] font-medium inline-flex items-center gap-1 shrink-0"
+                    >
+                      {deletingPath === obj.objectPath ? (
+                        <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <Trash2 className="w-3 h-3" aria-hidden="true" />
+                      )}
+                      Delete
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           {/* Free-Plan Operational Notes */}
           <div className="rounded-2xl bg-[#141418] border border-white/[0.08] p-5 space-y-2">

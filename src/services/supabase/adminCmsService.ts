@@ -750,6 +750,7 @@ export async function adminRestoreEpisode(
     .from('episodes')
     .update({
       is_deleted: false,
+      soft_delete_tag: null,
       deleted_at: null,
       deleted_by_uid: null,
     })

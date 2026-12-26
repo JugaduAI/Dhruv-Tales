@@ -16,6 +16,15 @@ import type {
 } from '../../types';
 import { slugify } from '../studio/studioAnalytics';
 import {
+  DUPLICATE_CREATOR_ERROR,
+  formatCreatorHandle,
+  generateStoryFolderId,
+  normalizeCreatorIdentity,
+  normalizeHandleForCompare,
+  SOFT_DELETE_TAG,
+  validateNoEmoji,
+} from '../../utils/identityRules';
+import {
   mapCreatorRequestRow,
   mapEpisodeRow,
   mapListeningHistoryRow,
@@ -57,10 +66,57 @@ export async function submitCreatorRequest(
   requireConfigured();
   const nowIso = new Date().toISOString();
   const cleanStudio = form.studioName.trim().slice(0, 100);
-  const rawHandle = form.handle.trim();
-  const cleanHandle = (
-    rawHandle.startsWith('@') ? rawHandle : `@${rawHandle || slugify(cleanStudio)}`
-  ).slice(0, 60);
+  if (!cleanStudio) {
+    throw new Error('Studio name is required.');
+  }
+  const studioEmojiCheck = validateNoEmoji(cleanStudio, 'Studio Name');
+  if (!studioEmojiCheck.valid) {
+    throw new Error(studioEmojiCheck.error);
+  }
+
+  const rawHandleInput = form.handle.trim() || cleanStudio;
+  const handleEmojiCheck = validateNoEmoji(rawHandleInput, 'Creator Handle');
+  if (!handleEmojiCheck.valid) {
+    throw new Error(handleEmojiCheck.error);
+  }
+  const cleanHandle = formatCreatorHandle(rawHandleInput, cleanStudio).slice(0, 60);
+
+  // Case-insensitive uniqueness check against approved creators + pending/approved requests
+  // (Rejected requests release their name and handle automatically.)
+  const targetNameKey = normalizeCreatorIdentity(cleanStudio);
+  const targetHandleKey = normalizeHandleForCompare(cleanHandle);
+
+  const [existingCreatorsRes, existingRequestsRes] = await Promise.all([
+    supabase.from('creators').select('id, owner_uid, name, handle'),
+    supabase
+      .from('creator_requests')
+      .select('id, user_id, studio_name, handle, status')
+      .in('status', ['pending', 'approved']),
+  ]);
+
+  const conflictCreator = (existingCreatorsRes.data ?? []).find((row) => {
+    const c = row as { owner_uid?: string; name?: string; handle?: string };
+    if (c.owner_uid === profile.uid) return false;
+    return (
+      normalizeCreatorIdentity(c.name ?? '') === targetNameKey ||
+      normalizeHandleForCompare(c.handle ?? '') === targetHandleKey
+    );
+  });
+  if (conflictCreator) {
+    throw new Error(DUPLICATE_CREATOR_ERROR);
+  }
+
+  const conflictRequest = (existingRequestsRes.data ?? []).find((row) => {
+    const r = row as { user_id?: string; studio_name?: string; handle?: string };
+    if (r.user_id === profile.uid) return false;
+    return (
+      normalizeCreatorIdentity(r.studio_name ?? '') === targetNameKey ||
+      normalizeHandleForCompare(r.handle ?? '') === targetHandleKey
+    );
+  });
+  if (conflictRequest) {
+    throw new Error(DUPLICATE_CREATOR_ERROR);
+  }
 
   const row = {
     id: profile.uid,
@@ -85,7 +141,12 @@ export async function submitCreatorRequest(
     .select('*')
     .maybeSingle();
   if (error || !data) {
-    throw new Error(error?.message || 'Could not submit creator application.');
+    const errCode = (error as { code?: string } | null)?.code;
+    const errMsg = error?.message || '';
+    if (errCode === '23505' || errMsg.toLowerCase().includes('duplicate key') || errMsg.toLowerCase().includes('unique')) {
+      throw new Error(DUPLICATE_CREATOR_ERROR);
+    }
+    throw new Error(errMsg || 'Could not submit creator application.');
   }
   return mapCreatorRequestRow(data as DbRow);
 }
@@ -227,6 +288,14 @@ export async function saveCreatorStoryToFirestore(
   const nowIso = new Date().toISOString();
   const title = (form.title.trim() || form.titleHi.trim()).slice(0, 140);
   const titleHi = (form.titleHi.trim() || title).slice(0, 140);
+  const titleEmojiCheck = validateNoEmoji(title, 'Story Title');
+  if (!titleEmojiCheck.valid) {
+    throw new Error(titleEmojiCheck.error);
+  }
+  const titleHiEmojiCheck = validateNoEmoji(titleHi, 'Story Title (Hindi)');
+  if (!titleHiEmojiCheck.valid) {
+    throw new Error(titleHiEmojiCheck.error);
+  }
   const synopsis = (form.synopsis.trim() || form.synopsisHi.trim()).slice(0, 1200);
   const synopsisHi = (form.synopsisHi.trim() || synopsis).slice(0, 1200);
   const isEdit = Boolean(form.id);
@@ -268,10 +337,12 @@ export async function saveCreatorStoryToFirestore(
     return mapStoryRow(data as DbRow);
   }
 
+  const folderId = generateStoryFolderId();
   const { data, error } = await supabase
     .from('stories')
     .insert({
       id,
+      folder_id: folderId,
       slug: slugify(title),
       title,
       title_hi: titleHi,
@@ -497,11 +568,38 @@ export async function persistReorderedEpisodesToFirestore(
 export async function deleteCreatorEpisodeFromFirestore(
   storyId: string,
   episodeId: string,
-  remainingEpisodes: Episode[]
+  remainingEpisodes: Episode[],
+  actorUid?: string
 ): Promise<void> {
   requireConfigured();
-  const { error } = await supabase.from('episodes').delete().eq('id', episodeId);
-  if (error) throw new Error(error.message);
+
+  // Preferred path: SECURITY DEFINER RPC marks is_deleted=true, soft_delete_tag='_dot',
+  // renumbers active episodes, and writes an Admin notification into audit_logs.
+  // Backblaze B2 file is NEVER renamed or deleted automatically.
+  const rpcRes = await supabase.rpc('creator_soft_delete_episode', {
+    p_episode_id: episodeId,
+  });
+
+  if (!rpcRes.error) {
+    return;
+  }
+
+  // Fallback if SQL migration hasn't been applied yet: perform soft-delete directly
+  // so the episode disappears from both listeners and Creator Studio.
+  const nowIso = new Date().toISOString();
+  const { error } = await supabase
+    .from('episodes')
+    .update({
+      is_deleted: true,
+      soft_delete_tag: SOFT_DELETE_TAG,
+      deleted_at: nowIso,
+      ...(actorUid && UUID_REGEX.test(actorUid) ? { deleted_by_uid: actorUid } : {}),
+      updated_at: nowIso,
+    })
+    .eq('id', episodeId);
+  if (error) {
+    throw new Error(error.message);
+  }
 
   const renumbered = remainingEpisodes.map((ep, idx) => ({
     ...ep,
@@ -514,7 +612,7 @@ export async function deleteCreatorEpisodeFromFirestore(
     .from('stories')
     .update({
       episode_count: renumbered.length,
-      updated_at: new Date().toISOString(),
+      updated_at: nowIso,
     })
     .eq('id', storyId);
 }

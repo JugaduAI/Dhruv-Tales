@@ -22,6 +22,14 @@ import {
 import { DEFAULT_ECONOMY_SETTINGS } from '../access/episodeAccess';
 import { DEFAULT_COIN_PACKAGES } from '../payments/PaymentProvider';
 import { slugify } from '../studio/studioAnalytics';
+import {
+  buildCreatorFolderName,
+  DUPLICATE_CREATOR_ERROR,
+  generateUserCode,
+  isValidUserCode,
+  parseStructuredStoragePath,
+} from '../../utils/identityRules';
+import { deleteStorageObjectByPath } from '../media/storageUploadClient';
 import { DEFAULT_CATEGORIES } from './defaultCategories';
 import {
   mapAuditLogRow,
@@ -262,6 +270,58 @@ export async function adminReviewCreatorRequest(
   requireConfigured();
   const nowIso = new Date().toISOString();
 
+  if (decision === 'approved') {
+    // Ensure creator studio profile exists with an immutable <slug>_<11digitUserCode> folder_slug
+    const { data: existingCreator } = await supabase
+      .from('creators')
+      .select('id')
+      .eq('owner_uid', req.userId)
+      .maybeSingle();
+
+    if (!existingCreator) {
+      const { data: applicantProfile } = await supabase
+        .from('profiles')
+        .select('user_code')
+        .eq('id', req.userId)
+        .maybeSingle();
+      const rawCode = (applicantProfile as { user_code?: string | null } | null)?.user_code;
+      const userCode = isValidUserCode(rawCode) ? rawCode.trim() : generateUserCode();
+      const folderSlug = buildCreatorFolderName(req.studioName, userCode);
+
+      const { error: insertErr } = await supabase.from('creators').insert({
+        id: `creator-${slugify(req.studioName)}-${Date.now().toString(36)}`,
+        owner_uid: req.userId,
+        name: req.studioName.slice(0, 100),
+        handle: req.handle.slice(0, 60),
+        folder_slug: folderSlug,
+        bio_en: req.pitch.slice(0, 400),
+        bio_hi: req.pitch.slice(0, 400),
+        language: req.language,
+        followers_count: 0,
+        stories_count: 0,
+        verified: true,
+        accent_palette: '#E5A93C',
+      });
+      if (insertErr) {
+        const msg = insertErr.message || '';
+        if (insertErr.code === '23505' || msg.toLowerCase().includes('unique') || msg.toLowerCase().includes('duplicate')) {
+          throw new Error(DUPLICATE_CREATOR_ERROR);
+        }
+        throw new Error(msg || 'Failed to create studio profile.');
+      }
+    }
+
+    const { error: roleErr } = await supabase
+      .from('profiles')
+      .update({
+        role: 'creator',
+        updated_at: nowIso,
+      })
+      .eq('id', req.userId)
+      .neq('role', 'admin');
+    if (roleErr) throw new Error(roleErr.message);
+  }
+
   const { error: reqErr } = await supabase
     .from('creator_requests')
     .update({
@@ -272,41 +332,6 @@ export async function adminReviewCreatorRequest(
     })
     .eq('id', req.id);
   if (reqErr) throw new Error(reqErr.message);
-
-  if (decision === 'approved') {
-    const { error: roleErr } = await supabase
-      .from('profiles')
-      .update({
-        role: 'creator',
-        updated_at: nowIso,
-      })
-      .eq('id', req.userId)
-      .neq('role', 'admin');
-    if (roleErr) throw new Error(roleErr.message);
-
-    // Ensure creator studio profile exists
-    const { data: existingCreator } = await supabase
-      .from('creators')
-      .select('id')
-      .eq('owner_uid', req.userId)
-      .maybeSingle();
-
-    if (!existingCreator) {
-      await supabase.from('creators').insert({
-        id: `creator-${slugify(req.studioName)}-${Date.now().toString(36)}`,
-        owner_uid: req.userId,
-        name: req.studioName.slice(0, 100),
-        handle: req.handle.slice(0, 60),
-        bio_en: req.pitch.slice(0, 400),
-        bio_hi: req.pitch.slice(0, 400),
-        language: req.language,
-        followers_count: 0,
-        stories_count: 0,
-        verified: true,
-        accent_palette: '#E5A93C',
-      });
-    }
-  }
 
   return recordAdminAudit(
     actor,
@@ -542,6 +567,18 @@ export async function adminDeleteEpisode(
   episode: Episode
 ): Promise<AuditLogEntry> {
   requireConfigured();
+
+  // Best-effort cleanup of linked Backblaze B2 objects when Admin permanently deletes an episode
+  const pathsToDelete = new Set<string>();
+  for (const ref of [episode.mediaRef, episode.audioRef, episode.videoMediaRef]) {
+    if (ref?.provider === 's3' && ref.id && parseStructuredStoragePath(ref.id)) {
+      pathsToDelete.add(ref.id.trim());
+    }
+  }
+  await Promise.allSettled(
+    Array.from(pathsToDelete).map((p) => deleteStorageObjectByPath(p))
+  );
+
   const { error } = await supabase.from('episodes').delete().eq('id', episode.id);
   if (error) throw new Error(error.message);
 
@@ -550,7 +587,9 @@ export async function adminDeleteEpisode(
     'episode_delete',
     'episodes',
     episode.id,
-    `Permanently deleted Episode ${episode.episodeNumber} "${episode.title}"`
+    `Permanently deleted Episode ${episode.episodeNumber} "${episode.title}"${
+      pathsToDelete.size > 0 ? ` and removed ${pathsToDelete.size} B2 file(s)` : ''
+    }`
   );
 }
 

@@ -91,15 +91,30 @@ test('sanitizeDisplayImageUrl blocks Drive thumbnail URLs and preserves valid HT
   assert.equal(sanitizeDisplayImageUrl('/covers/mythology.webp'), '/covers/mythology.webp');
 });
 
-test('isValidRelativeStoragePath accepts provider-independent relative paths and rejects traversal/URLs', () => {
-  assert.equal(isValidRelativeStoragePath('audio/story-1/ep-1.mp3'), true);
-  assert.equal(isValidRelativeStoragePath('video/story-1/ep-1.mp4'), true);
-  assert.equal(isValidRelativeStoragePath('trailers/story-1/teaser.webm'), true);
-  assert.equal(isValidRelativeStoragePath('demos/story-1/ep-1-demo.m4a'), true);
-  assert.equal(isValidRelativeStoragePath('thumbnails/story-1/cover.webp'), true);
+test('isValidRelativeStoragePath accepts exact Dhruv-Tales structured paths and rejects legacy/traversal/URLs', () => {
+  assert.equal(
+    isValidRelativeStoragePath('Dhruv-Tales/creator_48291037564/story-one_k7m4p9q2/ep-1/audio/ep-1-v1.mp3'),
+    true
+  );
+  assert.equal(
+    isValidRelativeStoragePath('Dhruv-Tales/admin_48291037564/story-one_k7m4p9q2/ep-1/video/ep-1-v2.mp4'),
+    true
+  );
+  assert.equal(
+    isValidRelativeStoragePath('Dhruv-Tales/creator_48291037564/story-one_k7m4p9q2/k7m4p9q2_trailer/trailer-v1.webm'),
+    true
+  );
+  assert.equal(
+    isValidRelativeStoragePath('Dhruv-Tales/creator_48291037564/story-one_k7m4p9q2/ep-1/demo/ep-1-demo-v1.m4a'),
+    true
+  );
+  assert.equal(
+    isValidRelativeStoragePath('Dhruv-Tales/creator_48291037564/story-one_k7m4p9q2/cover/cover-v1.webp'),
+    true
+  );
 
+  assert.equal(isValidRelativeStoragePath('audio/story-1/ep-1.mp3'), false);
   assert.equal(isValidRelativeStoragePath('../secret/file.mp3'), false);
-  assert.equal(isValidRelativeStoragePath('audio/../secret/file.mp3'), false);
   assert.equal(isValidRelativeStoragePath('https://cdn.example.com/audio/s1/ep1.mp3'), false);
   assert.equal(isValidRelativeStoragePath('unknown/story-1/ep-1.mp3'), false);
 });

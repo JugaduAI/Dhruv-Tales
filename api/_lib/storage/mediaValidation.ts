@@ -3,6 +3,13 @@
  * upload size limits, versioned object key generation, and binary magic-byte checks.
  */
 
+import {
+  buildStructuredStoragePath,
+  isFreePreviewStoragePath,
+  parseStructuredStoragePath,
+  type StructuredMediaPurpose,
+} from '../../../src/utils/identityRules.js';
+
 export type MediaCategory = 'audio' | 'video' | 'thumbnail';
 
 export interface AllowedMediaFormat {
@@ -76,87 +83,57 @@ export function resolveAllowedMediaFormat(input: {
 }
 
 /**
- * Validates that a database object key is strictly a safe relative path
- * (never a full URL, never absolute, never containing `..`, backslashes, or query strings).
+ * Validates that a database object key strictly matches the approved Dhruv-Tales
+ * structured Backblaze B2 folder hierarchy (no full URLs, no `..`, no backslashes, no query strings).
  */
 export function isValidRelativeObjectPath(raw: unknown): raw is string {
   if (typeof raw !== 'string') return false;
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 512) return false;
-  if (trimmed.startsWith('/') || trimmed.endsWith('/')) return false;
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) return false; // reject http:, https:, javascript:, data:, etc.
-  if (trimmed.includes('\\') || trimmed.includes('?') || trimmed.includes('#') || trimmed.includes('\0')) {
-    return false;
-  }
-  const segments = trimmed.split('/');
-  if (segments.length < 2) return false;
-  for (const seg of segments) {
-    if (!seg || seg === '.' || seg === '..') return false;
-    if (!/^[a-zA-Z0-9._-]+$/.test(seg)) return false;
-  }
-  const root = segments[0];
-  return (
-    root === 'audio' ||
-    root === 'video' ||
-    root === 'thumbnails' ||
-    root === 'trailers' ||
-    root === 'demos'
-  );
+  return parseStructuredStoragePath(raw) !== null;
 }
 
-function sanitizeSlugSegment(raw: string, fallback: string): string {
-  const cleaned = raw
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 64);
-  return cleaned || fallback;
-}
-
-function randomShortToken(): string {
-  const bytes = new Uint8Array(6);
-  crypto.getRandomValues(bytes);
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
-}
+export { isFreePreviewStoragePath, parseStructuredStoragePath };
 
 /**
- * Generates a unique, immutable, versioned relative object path.
- * Never embeds provider names or domains so the object path migrates cleanly between
- * Backblaze B2, Cloudflare R2, AWS S3, or any other S3-compatible provider.
+ * Generates the exact approved versioned Backblaze B2 relative object path:
+ *   Dhruv-Tales/<creatorSlug>_<11digitUserId>/<storySlug>_<storyFolderId>/
+ *     cover/cover-v<N>.<ext>
+ *     <storyFolderId>_trailer/trailer-v<N>.<ext>
+ *     ep-<epNum>/audio/ep-<epNum>-v<N>.<ext>
+ *     ep-<epNum>/video/ep-<epNum>-v<N>.<ext>
+ *     ep-<epNum>/demo/ep-<epNum>-demo-v<N>.<ext>
  */
 export function generateVersionedObjectPath(input: {
+  creatorFolder: string;
+  storyTitleOrSlug: string;
+  storyFolderId: string;
   category: MediaCategory;
-  storyId: string;
-  episodeId?: string;
-  ext: string;
   purpose?: 'episode' | 'trailer' | 'demo' | 'cover';
-  nowMs?: number;
-  suffix?: string;
+  episodeNumber?: number;
+  version?: number;
+  ext: string;
 }): string {
-  const storySeg = sanitizeSlugSegment(input.storyId, 'story');
-  const ext = input.ext.trim().toLowerCase().replace(/[^a-z0-9]/g, '') || 'bin';
-  const versionStamp = Math.floor((input.nowMs ?? Date.now()) / 1000).toString(36);
-  const rand = input.suffix ? sanitizeSlugSegment(input.suffix, randomShortToken()) : randomShortToken();
-
+  let structuredPurpose: StructuredMediaPurpose;
   if (input.category === 'thumbnail' || input.purpose === 'cover') {
-    return `thumbnails/${storySeg}/cover-v${versionStamp}-${rand}.${ext}`;
+    structuredPurpose = 'cover';
+  } else if (input.purpose === 'trailer') {
+    structuredPurpose = 'trailer';
+  } else if (input.purpose === 'demo') {
+    structuredPurpose = 'demo';
+  } else if (input.category === 'video') {
+    structuredPurpose = 'video';
+  } else {
+    structuredPurpose = 'audio';
   }
 
-  const root =
-    input.purpose === 'trailer'
-      ? 'trailers'
-      : input.purpose === 'demo'
-        ? 'demos'
-        : input.category;
-
-  const epSeg = input.episodeId
-    ? sanitizeSlugSegment(input.episodeId, 'ep')
-    : input.purpose === 'trailer'
-      ? 'intro'
-      : 'asset';
-
-  return `${root}/${storySeg}/${epSeg}-v${versionStamp}-${rand}.${ext}`;
+  return buildStructuredStoragePath({
+    creatorFolder: input.creatorFolder,
+    storyTitleOrSlug: input.storyTitleOrSlug,
+    storyFolderId: input.storyFolderId,
+    purpose: structuredPurpose,
+    episodeNumber: input.episodeNumber,
+    version: input.version ?? 1,
+    ext: input.ext,
+  });
 }
 
 export function inferMimeFromObjectPath(objectPath: string): string {
@@ -166,8 +143,9 @@ export function inferMimeFromObjectPath(objectPath: string): string {
 }
 
 export function inferCategoryFromObjectPath(objectPath: string): MediaCategory {
-  if (objectPath.startsWith('video/')) return 'video';
-  if (objectPath.startsWith('thumbnails/')) return 'thumbnail';
+  const parsed = parseStructuredStoragePath(objectPath);
+  if (parsed?.purpose === 'cover') return 'thumbnail';
+  if (parsed?.purpose === 'video') return 'video';
   const ext = extractFileExtension(objectPath);
   if (ext === 'mp4' || ext === 'webm') return 'video';
   if (ext === 'webp' || ext === 'jpg' || ext === 'jpeg' || ext === 'png') return 'thumbnail';

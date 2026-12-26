@@ -45,36 +45,35 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
       return;
     }
 
-    // Load admin-configurable rewardedAdConfig from site_settings.branding
-    const { data: settingsRow, error: settingsErr } = await supabase
-      .from('site_settings')
-      .select('branding')
-      .eq('id', 'main')
-      .maybeSingle();
+    const startOfDayUtc = getStartOfUtcDayIso();
+    const [settingsOutcome, quotaOutcome] = await Promise.all([
+      supabase
+        .from('site_settings')
+        .select('branding')
+        .eq('id', 'main')
+        .maybeSingle(),
+      supabase
+        .from('transactions')
+        .select('id', { count: 'exact', head: true })
+        .eq('user_id', uid)
+        .eq('type', 'bonus')
+        .gte('created_at', startOfDayUtc)
+        .ilike('note', `${REWARDED_AD_NOTE_PREFIX}%`),
+    ]);
 
-    if (settingsErr) {
-      console.warn('[api/coins/ad-reward] Failed to load site_settings; using defaults:', settingsErr.message);
+    if (settingsOutcome.error) {
+      console.warn('[api/coins/ad-reward] Failed to load site_settings; using defaults:', settingsOutcome.error.message);
+    }
+    if (quotaOutcome.error) {
+      throw new Error(`Unable to verify daily rewarded ad quota: ${quotaOutcome.error.message}`);
     }
 
-    const settings = sanitizeSiteSettings(settingsRow ? { branding: settingsRow.branding } : null);
+    const settings = sanitizeSiteSettings(
+      settingsOutcome.data ? { branding: settingsOutcome.data.branding } : null
+    );
     const adConfig = sanitizeRewardedAdConfig(settings.branding.rewardedAdConfig);
 
-    // Count rewarded ad claims made by this user today (UTC day boundary)
-    const startOfDayUtc = getStartOfUtcDayIso();
-
-    const { count, error: countErr } = await supabase
-      .from('transactions')
-      .select('id', { count: 'exact', head: true })
-      .eq('user_id', uid)
-      .eq('type', 'bonus')
-      .gte('created_at', startOfDayUtc)
-      .ilike('note', `${REWARDED_AD_NOTE_PREFIX}%`);
-
-    if (countErr) {
-      throw new Error(`Unable to verify daily rewarded ad quota: ${countErr.message}`);
-    }
-
-    const watchedToday = count ?? 0;
+    const watchedToday = quotaOutcome.count ?? 0;
     const eligibility = canWatchRewardedAd(adConfig, watchedToday);
     if (!eligibility.allowed) {
       res.status(429).json({

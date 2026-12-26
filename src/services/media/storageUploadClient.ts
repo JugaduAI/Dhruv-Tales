@@ -92,6 +92,18 @@ export interface AdminStorageUsageResponse {
   };
   hasDatabaseTelemetry: boolean;
   recentMigrations: Array<Record<string, unknown>>;
+  supersededObjects?: Array<{
+    objectPath: string;
+    storyId: string;
+    episodeId: string | null;
+    category: string;
+    mimeType: string;
+    sizeBytes: number;
+    version: number;
+    status: string;
+    createdAt: string;
+    updatedAt: string;
+  }>;
   freePlanNotes: string[];
 }
 
@@ -206,6 +218,7 @@ export async function uploadMediaDirectToStorage(input: {
   file: File;
   storyId: string;
   episodeId?: string;
+  episodeNumber?: number;
   category: StorageUploadCategory;
   purpose?: StorageUploadPurpose;
   maxRetries?: number;
@@ -249,6 +262,7 @@ export async function uploadMediaDirectToStorage(input: {
       body: JSON.stringify({
         storyId: input.storyId,
         episodeId: input.episodeId,
+        episodeNumber: input.episodeNumber,
         fileName: input.file.name,
         contentType: input.file.type || undefined,
         sizeBytes: input.file.size,
@@ -413,4 +427,14 @@ export async function runAdminStorageMigration(input: {
     throw new Error(res.error || res.data?.error || 'Storage migration request failed.');
   }
   return res.data.result;
+}
+
+export async function deleteStorageObjectByPath(objectPath: string): Promise<void> {
+  const res = await fetchApiJson<{ ok?: boolean; error?: string }>('/api/storage/delete', {
+    method: 'POST',
+    body: JSON.stringify({ objectPath }),
+  });
+  if (!res.ok || !res.data?.ok) {
+    throw new Error(res.error || res.data?.error || 'Unable to delete file from storage.');
+  }
 }

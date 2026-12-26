@@ -363,8 +363,8 @@ test('edge /api/verify-payment credits Stars via Supabase credit_stars RPC and b
 
 test('edge /api/media/authorize delegates to Backblaze B2/Gcore storage playback authorization and blocks unpaid guests', async () => {
   const origFetch = globalThis.fetch;
-  const objectPathAudio = 'audio/story-1/ep-1.mp3';
-  const objectPathVideo = 'video/story-1/ep-1.mp4';
+  const objectPathAudio = 'Dhruv-Tales/dhruv-studio_48291037564/real-story_k7m4p9q2/ep-1/audio/ep-1-v1.mp3';
+  const objectPathVideo = 'Dhruv-Tales/dhruv-studio_48291037564/real-story_k7m4p9q2/ep-1/video/ep-1-v1.mp4';
   const env = {
     SUPABASE_URL: 'https://demo.supabase.co',
     SUPABASE_SERVICE_ROLE_KEY: 'service-role-secret',
@@ -413,8 +413,8 @@ test('edge /api/media/authorize delegates to Backblaze B2/Gcore storage playback
             title_hi: 'एपिसोड 2',
             duration_sec: 240,
             price_stars: 20,
-            media_ref: { provider: 's3', id: 'audio/story-1/ep-2.mp3', type: 'audio' },
-            audio_ref: { provider: 's3', id: 'audio/story-1/ep-2.mp3', type: 'audio' },
+            media_ref: { provider: 's3', id: 'Dhruv-Tales/dhruv-studio_48291037564/real-story_k7m4p9q2/ep-2/audio/ep-2-v1.mp3', type: 'audio' },
+            audio_ref: { provider: 's3', id: 'Dhruv-Tales/dhruv-studio_48291037564/real-story_k7m4p9q2/ep-2/audio/ep-2-v1.mp3', type: 'audio' },
             is_deleted: false,
           },
         ]),

@@ -12,6 +12,7 @@ import {
 interface StorageUploadButtonProps {
   storyId: string;
   episodeId?: string;
+  episodeNumber?: number;
   category: StorageUploadCategory;
   purpose?: StorageUploadPurpose;
   label?: string;
@@ -42,6 +43,7 @@ function formatMb(bytes: number): string {
 export const StorageUploadButton: React.FC<StorageUploadButtonProps> = ({
   storyId,
   episodeId,
+  episodeNumber,
   category,
   purpose = 'episode',
   label,
@@ -86,6 +88,7 @@ export const StorageUploadButton: React.FC<StorageUploadButtonProps> = ({
         file,
         storyId,
         episodeId,
+        episodeNumber,
         category,
         purpose,
         maxRetries: 3,

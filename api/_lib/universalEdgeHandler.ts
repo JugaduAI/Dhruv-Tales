@@ -799,11 +799,14 @@ async function handleVerifyPayment(
         );
       }
 
-      const authCheck = await verifySupabaseJwtEdge(
-        request.headers.get('authorization'),
-        env,
-        { requireServiceRole: true }
-      );
+      const [authCheck, coinPackage] = await Promise.all([
+        verifySupabaseJwtEdge(
+          request.headers.get('authorization'),
+          env,
+          { requireServiceRole: true }
+        ),
+        lookupEdgeCoinPackage(packageId, env),
+      ]);
       if (!authCheck.ok) {
         return jsonResponse(
           {
@@ -822,7 +825,6 @@ async function handleVerifyPayment(
         );
       }
 
-      const coinPackage = await lookupEdgeCoinPackage(packageId, env);
       if (!coinPackage) {
         return jsonResponse(
           {
@@ -1090,22 +1092,20 @@ async function handleCoinsAdRewardEdge(
   const encUid = encodeURIComponent(uid);
 
   try {
-    const settingsResp = await fetch(
-      `${supabaseUrl}/rest/v1/site_settings?id=eq.main&select=branding&limit=1`,
-      { headers }
-    );
+    const startOfDayUtc = encodeURIComponent(getStartOfUtcDayIso());
+    const notePrefix = encodeURIComponent(`${REWARDED_AD_NOTE_PREFIX}%`);
+    const [settingsResp, quotaResp] = await Promise.all([
+      fetch(`${supabaseUrl}/rest/v1/site_settings?id=eq.main&select=branding&limit=1`, { headers }),
+      fetch(
+        `${supabaseUrl}/rest/v1/transactions?select=id&user_id=eq.${encUid}&type=eq.bonus&created_at=gte.${startOfDayUtc}&note=ilike.${notePrefix}&limit=51`,
+        { headers }
+      ),
+    ]);
     const settingsRows = settingsResp.ok ? ((await settingsResp.json()) as DbRow[]) : [];
     const settings = sanitizeSiteSettings(
       settingsRows[0] ? { branding: settingsRows[0].branding } : null
     );
     const adConfig = sanitizeRewardedAdConfig(settings.branding.rewardedAdConfig);
-
-    const startOfDayUtc = encodeURIComponent(getStartOfUtcDayIso());
-    const notePrefix = encodeURIComponent(`${REWARDED_AD_NOTE_PREFIX}%`);
-    const quotaResp = await fetch(
-      `${supabaseUrl}/rest/v1/transactions?select=id&user_id=eq.${encUid}&type=eq.bonus&created_at=gte.${startOfDayUtc}&note=ilike.${notePrefix}&limit=51`,
-      { headers }
-    );
 
     if (!quotaResp.ok) {
       return jsonResponse(

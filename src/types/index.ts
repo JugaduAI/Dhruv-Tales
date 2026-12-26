@@ -76,6 +76,8 @@ export interface UserProfile {
   email: string;
   phoneNumber?: string;
   displayName: string;
+  /** Random unique 11-digit user ID (never starts with 0, not all identical digits). */
+  userCode?: string;
   bio?: string;
   preferredLanguage: LanguageCode;
   preferredFormat?: PlaybackFormat;
@@ -113,6 +115,8 @@ export interface Creator {
   ownerUid: string;
   name: string;
   handle: string;
+  /** Immutable B2 creator folder name: <creator_slug>_<11digitUserCode>. */
+  folderSlug?: string;
   bioEn?: string;
   bioHi?: string;
   language: ContentLanguage;
@@ -138,6 +142,8 @@ export type CoverTheme =
 
 export interface Story {
   id: string;
+  /** Immutable short alphanumeric story folder ID used in Backblaze B2 paths. */
+  folderId?: string;
   slug: string;
   title: string;
   titleHi: string;
@@ -229,8 +235,10 @@ export interface Episode {
   videoMediaRef?: MediaRef;
   choicePoint?: EpisodeChoicePoint;
   isEnding?: boolean;
-  /** Safe soft-delete flag (hidden from listeners, restorable by Admin). */
+  /** Safe soft-delete flag (hidden from listeners & creator studio, restorable by Admin). */
   isDeleted?: boolean;
+  /** App-level soft-delete marker (e.g. '_dot' when deleted by creator; B2 file is NOT renamed). */
+  softDeleteTag?: string | null;
   deletedAt?: string | number | null;
   deletedByUid?: string | null;
   publishedAt: string;

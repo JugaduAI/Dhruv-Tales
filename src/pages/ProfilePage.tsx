@@ -3,7 +3,9 @@ import { Link } from 'react-router-dom';
 import {
   AlertTriangle,
   ArrowRight,
+  Check,
   CheckCircle2,
+  Copy,
   Eye,
   EyeOff,
   LogOut,
@@ -29,6 +31,7 @@ import {
   resolveUserRoleTier,
 } from '../utils/roleHierarchy';
 import { getSafeErrorMessage } from '../utils/validation';
+import { validateNoEmoji } from '../utils/identityRules';
 import type { ContentLanguage, LanguageCode, PlaybackFormat } from '../types';
 
 export const ProfilePage: React.FC = () => {
@@ -77,6 +80,7 @@ export const ProfilePage: React.FC = () => {
   // Verification & account sync status
   const [verifyMessage, setVerifyMessage] = useState<string | null>(null);
   const [refreshingProfile, setRefreshingProfile] = useState(false);
+  const [copiedUserId, setCopiedUserId] = useState(false);
 
   // Become a Creator form state
   const [studioName, setStudioName] = useState('');
@@ -207,8 +211,18 @@ export const ProfilePage: React.FC = () => {
 
   const handleSubmitCreatorRequest = async (e: React.FormEvent) => {
     e.preventDefault();
-    setCreatorReqBusy(true);
     setCreatorReqMessage(null);
+    const nameCheck = validateNoEmoji(studioName, 'Studio Name');
+    if (!nameCheck.valid) {
+      setCreatorReqMessage(nameCheck.error ?? 'Emojis are not allowed in Studio Name.');
+      return;
+    }
+    const handleCheck = validateNoEmoji(creatorHandle, 'Creator Handle');
+    if (!handleCheck.valid) {
+      setCreatorReqMessage(handleCheck.error ?? 'Emojis are not allowed in Creator Handle.');
+      return;
+    }
+    setCreatorReqBusy(true);
     try {
       await submitCreatorRequest({
         studioName,
@@ -539,9 +553,45 @@ export const ProfilePage: React.FC = () => {
                   <h2 className="font-display text-xl font-semibold text-[#F5F3EE] truncate">
                     {identity.displayName}
                   </h2>
-                  <p className="text-xs text-[#A39E93] truncate">
-                    {identity.email || profile?.phoneNumber || firebaseUser?.phone}
-                  </p>
+                  <div className="flex items-center gap-2 mt-0.5 flex-wrap">
+                    <span
+                      data-testid="profile-user-code"
+                      className="text-xs font-mono-tabular text-[#D6D2C9] tracking-wide"
+                    >
+                      ID: {profile?.userCode || 'Pending'}
+                    </span>
+                    {profile?.userCode && (
+                      <button
+                        type="button"
+                        data-testid="copy-user-code-btn"
+                        aria-label={lang === 'hi' ? 'यूज़र आईडी कॉपी करें' : 'Copy User ID'}
+                        onClick={async () => {
+                          try {
+                            await navigator.clipboard.writeText(profile.userCode!);
+                            setCopiedUserId(true);
+                            window.setTimeout(() => setCopiedUserId(false), 1800);
+                          } catch {
+                            // Ignore clipboard permission errors on restricted contexts
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/[0.06] border border-white/10 text-[11px] font-medium text-[#E5A93C] hover:bg-white/[0.12] transition-colors"
+                      >
+                        {copiedUserId ? (
+                          <>
+                            <Check className="w-3 h-3 text-emerald-400" aria-hidden="true" />
+                            <span className="text-emerald-400">
+                              {lang === 'hi' ? 'कॉपी हुआ' : 'Copied'}
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3 h-3" aria-hidden="true" />
+                            <span>{lang === 'hi' ? 'कॉपी' : 'Copy'}</span>
+                          </>
+                        )}
+                      </button>
+                    )}
+                  </div>
                   <p className="text-xs text-[#E5A93C] mt-0.5 tabular-nums">
                     {t('profile.roleLabel')}:{' '}
                     <span className="font-semibold">
@@ -812,6 +862,11 @@ export const ProfilePage: React.FC = () => {
                       </select>
                     </div>
                   </div>
+                  <p className="text-[11px] text-[#8A857B]">
+                    {lang === 'hi'
+                      ? 'स्टूडियो नाम और हैंडल अद्वितीय होने चाहिए (इमोजी की अनुमति नहीं)। स्वीकृति के बाद इन्हें बदला नहीं जा सकता।'
+                      : 'Studio name and handle must be unique (no emojis). Once approved, they are permanently locked.'}
+                  </p>
 
                   <div className="space-y-1.5">
                     <label htmlFor="creator-pitch" className="text-xs text-[#A39E93] block">

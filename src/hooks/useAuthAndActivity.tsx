@@ -233,6 +233,7 @@ interface AppDataContextValue {
   walletLoading: boolean;
   walletMode: CoinRuntimeMode;
   refreshWallet: () => Promise<void>;
+  applyWalletUpdate: (nextWallet: CoinWallet, nextTransaction?: CoinTransaction) => void;
   buyCoinPackageWithRazorpay: (
     pkg: CoinPackage
   ) => Promise<{
@@ -617,6 +618,19 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const refreshWallet = useCallback(async () => {
     await loadWalletForUser(authUserRef.current);
   }, [loadWalletForUser]);
+
+  const applyWalletUpdate = useCallback(
+    (nextWallet: CoinWallet, nextTransaction?: CoinTransaction) => {
+      setWallet(nextWallet);
+      if (nextTransaction) {
+        setCoinTransactions((prev) => [
+          nextTransaction,
+          ...prev.filter((t) => t.id !== nextTransaction.id),
+        ]);
+      }
+    },
+    []
+  );
 
   const syncGuest = useCallback(
     (updater: Partial<UserActivityState>) => {
@@ -1683,6 +1697,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
         walletLoading,
         walletMode,
         refreshWallet,
+        applyWalletUpdate,
         buyCoinPackageWithRazorpay,
         unlockEpisodeWithCoins,
         isEpisodeCoinUnlocked,

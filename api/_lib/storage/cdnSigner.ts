@@ -3,7 +3,7 @@
  *
  * Implements Gcore's standard MD5 Secure Token format (compatible with Nginx
  * secure_link / Gcore CDN Secure Token option):
- *   md5 = URL-safe Base64 (no padding) of MD5("<expires><path><secret>")
+ *   md5 = URL-safe Base64 (no padding) of MD5("<expires><path> <secret>")
  *   https://<cdn-host>/<objectPath>?md5=<token>&expires=<unix_seconds>
  *
  * Pure JS MD5 implementation (zero Node built-ins) so it runs identically on
@@ -135,8 +135,9 @@ export function signGcoreCdnUrl(input: {
     .map((seg, i) => (i === 0 ? '' : encodeURIComponent(seg)))
     .join('/');
 
-  // Gcore Secure Token formula (path-based, so cache key is identical for all users)
-  const token = toBase64UrlNoPad(md5Bytes(`${expiresSec}${encodedPath}${input.cdn.signingSecret}`));
+  // Official Gcore Secure Token formula (Plain Token / no IP binding):
+  // MD5("<expires><path> <secret>") — space before secret is mandatory!
+  const token = toBase64UrlNoPad(md5Bytes(`${expiresSec}${encodedPath} ${input.cdn.signingSecret}`));
   const base = input.cdn.baseUrl.replace(/\/+$/, '');
   const signedUrl = `${base}${encodedPath}?md5=${encodeURIComponent(token)}&expires=${expiresSec}`;
 
@@ -161,7 +162,7 @@ export function verifyGcoreSecureToken(input: {
   if (!Number.isFinite(input.expiresSec) || input.expiresSec < nowSec) {
     return { valid: false, reason: 'expired' };
   }
-  const expected = toBase64UrlNoPad(md5Bytes(`${input.expiresSec}${input.encodedPath}${input.secret}`));
+  const expected = toBase64UrlNoPad(md5Bytes(`${input.expiresSec}${input.encodedPath} ${input.secret}`));
   if (expected.length !== input.md5.length) {
     return { valid: false, reason: 'invalid_signature' };
   }

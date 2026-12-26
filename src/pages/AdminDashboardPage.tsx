@@ -6,6 +6,7 @@ import {
   BookOpen,
   CheckCircle2,
   ClipboardList,
+  Copy,
   FolderKanban,
   Gift,
   Globe,
@@ -378,6 +379,7 @@ export const AdminDashboardPage: React.FC = () => {
         u.displayName.toLowerCase().includes(q) ||
         u.email.toLowerCase().includes(q) ||
         (u.phoneNumber ?? '').toLowerCase().includes(q) ||
+        (u.userCode ?? '').toLowerCase().includes(q) ||
         u.uid.toLowerCase().includes(q) ||
         u.role.toLowerCase().includes(q)
     );
@@ -1207,6 +1209,24 @@ export const AdminDashboardPage: React.FC = () => {
                     <tr key={u.uid} className="hover:bg-white/[0.02]">
                       <td className="py-3.5 px-5">
                         <p className="font-medium text-[#F5F3EE]">{u.displayName}</p>
+                        <div className="flex items-center gap-1.5 mt-0.5 flex-wrap">
+                          <span className="text-[11px] font-mono-tabular text-[#D6D2C9]">
+                            ID: {u.userCode || 'Pending'}
+                          </span>
+                          {u.userCode && (
+                            <button
+                              type="button"
+                              aria-label={`Copy ID for ${u.displayName}`}
+                              title="Copy 11-digit User ID"
+                              onClick={() => {
+                                void navigator.clipboard?.writeText(u.userCode!);
+                              }}
+                              className="p-0.5 rounded text-[#E5A93C] hover:bg-white/10"
+                            >
+                              <Copy className="w-3 h-3" aria-hidden="true" />
+                            </button>
+                          )}
+                        </div>
                         <p className="text-xs text-[#8A857B]">
                           {u.email || u.phoneNumber || u.uid}
                         </p>
@@ -1856,9 +1876,23 @@ export const AdminDashboardPage: React.FC = () => {
                               key={ep.id}
                               className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-rose-950/20 border border-rose-500/25 px-4 py-2 text-xs"
                             >
-                              <span className="text-[#D6D2C9] truncate">
-                                Ep {ep.episodeNumber}: {lang === 'hi' ? ep.titleHi : ep.title}
-                              </span>
+                              <div className="min-w-0 space-y-0.5">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="text-[#D6D2C9] truncate">
+                                    Ep {ep.episodeNumber}: {lang === 'hi' ? ep.titleHi : ep.title}
+                                  </span>
+                                  {(ep.softDeleteTag || ep.isDeleted) && (
+                                    <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-400/35 text-amber-200 font-mono text-[10px] font-semibold">
+                                      {ep.softDeleteTag || '_dot'}
+                                    </span>
+                                  )}
+                                </div>
+                                {ep.audioRef?.id && (
+                                  <p className="text-[10px] text-[#8A857B] font-mono break-all">
+                                    {ep.audioRef.id}
+                                  </p>
+                                )}
+                              </div>
                               <div className="flex items-center gap-2">
                                 <button
                                   type="button"
@@ -1904,12 +1938,27 @@ export const AdminDashboardPage: React.FC = () => {
                       key={ep.id}
                       className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[#0B0B0E] border border-white/[0.06] px-4 py-2.5 text-xs"
                     >
-                      <div className="min-w-0">
-                        <p className="text-[#F5F3EE] font-medium truncate">
-                          Ep {ep.episodeNumber}: {lang === 'hi' ? ep.titleHi : ep.title}
-                        </p>
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p className="text-[#F5F3EE] font-medium truncate">
+                            Ep {ep.episodeNumber}: {lang === 'hi' ? ep.titleHi : ep.title}
+                          </p>
+                          <span
+                            data-testid={`admin-ep-dot-badge-${ep.id}`}
+                            className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-400/35 text-amber-200 font-mono text-[10px] font-semibold"
+                          >
+                            {ep.softDeleteTag || '_dot'}
+                          </span>
+                        </div>
                         {parent && (
-                          <p className="text-[11px] text-[#8A857B] truncate">{parent.title}</p>
+                          <p className="text-[11px] text-[#8A857B] truncate">
+                            {parent.title} · B2 file kept untouched (app tag only)
+                          </p>
+                        )}
+                        {(ep.audioRef?.id || ep.videoMediaRef?.id) && (
+                          <p className="text-[10px] text-[#7E7970] font-mono break-all">
+                            {ep.audioRef?.id || ep.videoMediaRef?.id}
+                          </p>
                         )}
                       </div>
                       <div className="flex items-center gap-2">
@@ -2431,6 +2480,11 @@ export const AdminDashboardPage: React.FC = () => {
                     {creator.handle} · {creator.storiesCount} stories · {creator.followersCount}{' '}
                     followers
                   </p>
+                  {creator.folderSlug && (
+                    <p className="text-[11px] font-mono text-[#7E7970] break-all">
+                      B2 Folder: Dhruv-Tales/{creator.folderSlug}/
+                    </p>
+                  )}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 shrink-0">

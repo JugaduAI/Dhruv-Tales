@@ -19,7 +19,7 @@ export const RewardedAdModal: React.FC<RewardedAdModalProps> = ({
   onRewardClaimed,
 }) => {
   const { lang } = useLanguage();
-  const { authUser, siteSettings, refreshWallet } = useAppData();
+  const { authUser, siteSettings, refreshWallet, applyWalletUpdate } = useAppData();
   const adConfig = sanitizeRewardedAdConfig(siteSettings.branding.rewardedAdConfig);
   const adapter = getActiveRewardedAdAdapter();
 
@@ -86,11 +86,15 @@ export const RewardedAdModal: React.FC<RewardedAdModalProps> = ({
       const result = await claimRewardedAdCompletion(authUser, adConfig);
       if (result.ok) {
         const stars = result.starsAwarded ?? adConfig.rewardStars;
+        if (result.wallet) {
+          applyWalletUpdate(result.wallet, result.transaction);
+        } else {
+          await refreshWallet().catch((err) => {
+            console.warn('[RewardedAdModal] Wallet refresh after reward failed:', err);
+          });
+        }
         setAwardedStars(stars);
         setPhase('completed');
-        await refreshWallet().catch((err) => {
-          console.warn('[RewardedAdModal] Wallet refresh after reward failed:', err);
-        });
         onRewardClaimed?.(stars);
       } else if (result.requiresSignIn) {
         setPhase('signin_required');

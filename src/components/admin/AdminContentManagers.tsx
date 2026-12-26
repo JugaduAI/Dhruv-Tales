@@ -644,6 +644,7 @@ export const AdminEpisodeEditorModal: React.FC<EpisodeModalProps> = ({
               <StorageUploadButton
                 storyId={storyId}
                 episodeId={episode?.id || undefined}
+                episodeNumber={Math.max(1, Math.floor(Number(episodeNumber) || 1))}
                 category={mediaType}
                 purpose="episode"
                 compact
@@ -673,7 +674,7 @@ export const AdminEpisodeEditorModal: React.FC<EpisodeModalProps> = ({
                 setProvider('s3');
                 setMediaId(e.target.value);
               }}
-              placeholder="audio/story-id/episode-id.mp3"
+              placeholder="Dhruv-Tales/admin_12345678901/story_abcd/ep-1/audio/ep-1-v1.mp3"
               className="w-full min-h-[38px] px-3 rounded-lg bg-[#141418] border border-white/12 text-[#F5F3EE]"
             />
           </label>
@@ -684,6 +685,7 @@ export const AdminEpisodeEditorModal: React.FC<EpisodeModalProps> = ({
               <StorageUploadButton
                 storyId={storyId}
                 episodeId={episode?.id || undefined}
+                episodeNumber={Math.max(1, Math.floor(Number(episodeNumber) || 1))}
                 category="video"
                 purpose="episode"
                 compact
@@ -697,7 +699,7 @@ export const AdminEpisodeEditorModal: React.FC<EpisodeModalProps> = ({
             <input
               value={videoObjectPath}
               onChange={(e) => setVideoObjectPath(e.target.value)}
-              placeholder="video/story-id/episode-id.mp4 (leave blank if audio-only)"
+              placeholder="Dhruv-Tales/admin_12345678901/story_abcd/ep-1/video/ep-1-v1.mp4 (leave blank if audio-only)"
               className="w-full min-h-[38px] px-3 rounded-lg bg-[#141418] border border-white/12 text-[#F5F3EE]"
             />
           </div>

@@ -9,16 +9,17 @@ import {
   Clock,
   ExternalLink,
   Film,
+  Gauge,
   Gift,
   Headphones,
   Heart,
   Info,
-  ListVideo,
   Loader2,
   Lock,
   Maximize2,
   MessageCircle,
   Minimize2,
+  MoreHorizontal,
   Music2,
   Pause,
   Play,
@@ -33,7 +34,7 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
-import { useAudioPlayer } from '../hooks/useAudioPlayer';
+import { PLAYBACK_SPEEDS, useAudioPlayer } from '../hooks/useAudioPlayer';
 import { useAppData } from '../hooks/useAuthAndActivity';
 import { useLanguage } from '../hooks/useLanguage';
 import {
@@ -124,7 +125,7 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
     togglePlayPause,
     seekTo,
     skipBy,
-    cyclePlaybackRate,
+    setPlaybackRate,
     toggleMute,
     chooseBranchOption,
     dismissChoiceAndRewind,
@@ -148,6 +149,7 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
   const [tapFeedback, setTapFeedback] = useState<'play' | 'pause' | null>(null);
   const [episodesDrawerOpen, setEpisodesDrawerOpen] = useState(false);
   const [detailsEpisode, setDetailsEpisode] = useState<Episode | null>(null);
+  const [moreMenuEpisode, setMoreMenuEpisode] = useState<Episode | null>(null);
   const [engagementEpisode, setEngagementEpisode] = useState<Episode | null>(null);
   const [showAdModal, setShowAdModal] = useState(false);
   const [isScrubbing, setIsScrubbing] = useState(false);
@@ -211,6 +213,7 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
   const hasOverlayOpen = Boolean(
     episodesDrawerOpen ||
       detailsEpisode ||
+      moreMenuEpisode ||
       engagementEpisode ||
       showAdModal ||
       activeChoicePoint ||
@@ -279,6 +282,7 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
       setScrollFloatIndex(clamped);
       setUnlockError(null);
       setDetailsEpisode(null);
+      setMoreMenuEpisode(null);
       setEngagementEpisode(null);
 
       if (currentEpisode?.id === targetEp.id) return;
@@ -355,6 +359,7 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
       lastAlignedEpisodeIdRef.current = null;
       setEpisodesDrawerOpen(false);
       setDetailsEpisode(null);
+      setMoreMenuEpisode(null);
       setEngagementEpisode(null);
       setShowAdModal(false);
       setIsIdle(false);
@@ -442,6 +447,8 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
           setEngagementEpisode(null);
         } else if (detailsEpisode) {
           setDetailsEpisode(null);
+        } else if (moreMenuEpisode) {
+          setMoreMenuEpisode(null);
         } else if (episodesDrawerOpen) {
           setEpisodesDrawerOpen(false);
         } else {
@@ -450,7 +457,7 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
         return;
       }
 
-      if (episodesDrawerOpen || detailsEpisode || engagementEpisode || showAdModal) return;
+      if (episodesDrawerOpen || moreMenuEpisode || detailsEpisode || engagementEpisode || showAdModal) return;
 
       if (e.key === 'ArrowDown' || e.key === 'PageDown') {
         e.preventDefault();
@@ -481,6 +488,7 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
     isExpanded,
     activeChoicePoint,
     episodesDrawerOpen,
+    moreMenuEpisode,
     detailsEpisode,
     engagementEpisode,
     showAdModal,
@@ -984,34 +992,10 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
                   </div>
                 )}
 
-                {/* RIGHT-HAND VERTICAL SHORTS ACTION RAIL (fades out after 12s idle playback) */}
+                {/* RIGHT-HAND VERTICAL SHORTS ACTION RAIL (compact; Save, Speed & Details live inside More) */}
                 <div
                   className={`absolute right-2.5 bottom-[114px] z-20 flex flex-col items-center gap-2 ${chromeFadeClass}`}
                 >
-                  {/* Episode Details (i) Button — Directly ABOVE the Like button */}
-                  <button
-                    type="button"
-                    data-testid={`shorts-info-btn-${ep.episodeNumber}`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      resetIdleTimer();
-                      setDetailsEpisode(ep);
-                    }}
-                    aria-label={
-                      lang === 'hi'
-                        ? `एपिसोड ${ep.episodeNumber} विवरण`
-                        : `Episode ${ep.episodeNumber} details`
-                    }
-                    className="min-w-[44px] min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-white group"
-                  >
-                    <span className="w-10 h-10 rounded-full bg-black/60 backdrop-blur-md border border-white/20 text-white group-hover:bg-black/80 group-hover:border-[#E5A93C]/65 flex items-center justify-center shadow-lg transition-colors">
-                      <Info className="w-4 h-4" aria-hidden="true" />
-                    </span>
-                    <span className="text-[10px] font-semibold text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]">
-                      {lang === 'hi' ? 'विवरण' : 'Details'}
-                    </span>
-                  </button>
-
                   {/* Per-Episode Favorite / Like (scoped strictly to THIS episode) */}
                   <button
                     type="button"
@@ -1049,46 +1033,6 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
                         : lang === 'hi'
                           ? 'लाइक'
                           : 'Like'}
-                    </span>
-                  </button>
-
-                  {/* Per-Episode Save / Bookmark (scoped strictly to THIS episode) */}
-                  <button
-                    type="button"
-                    data-testid={`shorts-save-btn-${ep.episodeNumber}`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      resetIdleTimer();
-                      void toggleBookmark('story_bookmark', epTargetId);
-                    }}
-                    aria-pressed={epSaved}
-                    aria-label={
-                      epSaved
-                        ? `${t('story.bookmarked')} Ep ${ep.episodeNumber}`
-                        : `${t('story.bookmark')} Ep ${ep.episodeNumber}`
-                    }
-                    className="min-w-[44px] min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-white group"
-                  >
-                    <span
-                      className={`w-10 h-10 rounded-full backdrop-blur-md border flex items-center justify-center shadow-lg transition-colors ${
-                        epSaved
-                          ? 'bg-[#E5A93C]/35 border-[#E5A93C]/80 text-[#F3C669]'
-                          : 'bg-black/60 border-white/20 text-white group-hover:bg-black/80'
-                      }`}
-                    >
-                      <Bookmark
-                        className={`w-4 h-4 ${epSaved ? 'fill-current' : ''}`}
-                        aria-hidden="true"
-                      />
-                    </span>
-                    <span className="text-[10px] font-semibold text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]">
-                      {epSaved
-                        ? lang === 'hi'
-                          ? 'सेव्ड'
-                          : 'Saved'
-                        : lang === 'hi'
-                          ? 'सेव'
-                          : 'Save'}
                     </span>
                   </button>
 
@@ -1179,44 +1123,30 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
                     </button>
                   )}
 
-                  {/* Playback Speed (shown on unlocked slides) */}
-                  {access.allowed && (
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        resetIdleTimer();
-                        cyclePlaybackRate();
-                      }}
-                      aria-label={`${t('player.speed')} ${playbackRate}x`}
-                      className="min-w-[44px] min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-white group"
-                    >
-                      <span className="w-10 h-10 rounded-full bg-black/60 backdrop-blur-md border border-white/20 text-white group-hover:bg-black/80 flex items-center justify-center text-[11px] font-mono-tabular font-semibold shadow-lg transition-colors">
-                        {playbackRate}x
-                      </span>
-                      <span className="text-[10px] font-semibold text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]">
-                        {lang === 'hi' ? 'स्पीड' : 'Speed'}
-                      </span>
-                    </button>
-                  )}
-
-                  {/* Episodes Queue Sheet */}
+                  {/* More Menu (houses Save, Playback Speed & Episode Details) */}
                   <button
                     type="button"
-                    data-testid={isCurrentEp ? 'shorts-episodes-btn' : undefined}
+                    data-testid={isCurrentEp ? 'shorts-more-btn' : `shorts-more-btn-${ep.episodeNumber}`}
+                    aria-expanded={moreMenuEpisode?.id === ep.id}
+                    aria-label={lang === 'hi' ? 'और विकल्प' : 'More options'}
                     onClick={(e) => {
                       e.stopPropagation();
                       resetIdleTimer();
-                      setEpisodesDrawerOpen(true);
+                      setMoreMenuEpisode(ep);
                     }}
-                    aria-label={t('story.episodesHeading')}
                     className="min-w-[44px] min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-white group"
                   >
-                    <span className="w-10 h-10 rounded-full bg-black/60 backdrop-blur-md border border-white/20 text-white group-hover:bg-black/80 flex items-center justify-center shadow-lg transition-colors">
-                      <ListVideo className="w-4 h-4" aria-hidden="true" />
+                    <span
+                      className={`w-10 h-10 rounded-full backdrop-blur-md border flex items-center justify-center shadow-lg transition-colors ${
+                        epSaved
+                          ? 'bg-black/60 border-[#E5A93C]/70 text-[#F3C669] group-hover:bg-black/80'
+                          : 'bg-black/60 border-white/20 text-white group-hover:bg-black/80 group-hover:border-[#E5A93C]/65'
+                      }`}
+                    >
+                      <MoreHorizontal className="w-4 h-4" aria-hidden="true" />
                     </span>
-                    <span className="text-[10px] font-semibold text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)] tabular-nums">
-                      {lang === 'hi' ? 'एपिसोड' : 'Episodes'}
+                    <span className="text-[10px] font-semibold text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]">
+                      {lang === 'hi' ? 'और' : 'More'}
                     </span>
                   </button>
                 </div>
@@ -1291,9 +1221,20 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
                       )}
                     </div>
 
-                    {/* Series Strip + Next Episode Quick Pill */}
+                    {/* Episodes Pill (replaces story title pill with identical shape & icon) + Next Episode Quick Pill */}
                     <div className="pointer-events-auto flex items-center justify-between gap-2 flex-wrap">
-                      <div className="inline-flex items-center gap-1.5 max-w-full px-2.5 py-1 rounded-full bg-black/50 backdrop-blur-md border border-white/12 text-[11px] text-white/90">
+                      <button
+                        type="button"
+                        data-testid={isCurrentEp ? 'shorts-episodes-btn' : `shorts-episodes-btn-${ep.episodeNumber}`}
+                        aria-expanded={episodesDrawerOpen}
+                        aria-label={t('story.episodesHeading')}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          resetIdleTimer();
+                          setEpisodesDrawerOpen(true);
+                        }}
+                        className="inline-flex items-center gap-1.5 max-w-full px-2.5 py-1 rounded-full bg-black/50 hover:bg-black/70 backdrop-blur-md border border-white/12 hover:border-[#E5A93C]/50 text-[11px] text-white/95 active:scale-[0.98] transition-all cursor-pointer"
+                      >
                         {isActiveVideoSlide ? (
                           <Film className="w-3.5 h-3.5 text-[#E5A93C] shrink-0" aria-hidden="true" />
                         ) : (
@@ -1302,8 +1243,8 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
                             aria-hidden="true"
                           />
                         )}
-                        <span className="truncate max-w-[140px] sm:max-w-[180px]">
-                          {storyTitle}
+                        <span className="truncate max-w-[140px] sm:max-w-[180px] font-medium">
+                          {lang === 'hi' ? 'एपिसोड' : 'Episodes'}
                         </span>
                         {isCurrentEp && isPlaying && (
                           <span
@@ -1315,7 +1256,7 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
                             <span className="w-[2px] h-3 bg-[#E5A93C] rounded-full dt-eq-bar dt-eq-bar-delay-2" />
                           </span>
                         )}
-                      </div>
+                      </button>
 
                       {nextEpInSeries && (
                         <button
@@ -1618,36 +1559,189 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
         </div>
       )}
 
-      {/* EPISODES QUICK DRAWER SHEET */}
+      {/* MORE OPTIONS BOTTOM SHEET (Save, Playback Speed & Episode Details) */}
+      {isExpanded && moreMenuEpisode && (() => {
+        const moreTargetId = getEpisodeBookmarkTargetId(moreMenuEpisode.id);
+        const moreEpSaved = isBookmarked('story_bookmark', moreTargetId);
+        const moreEpAccess = checkEpisodeAccess(moreMenuEpisode);
+        const moreEpTitle = lang === 'hi' ? moreMenuEpisode.titleHi : moreMenuEpisode.title;
+
+        return (
+          <div
+            data-testid="shorts-more-backdrop"
+            className="fixed inset-0 z-40 bg-black/45 backdrop-blur-[3px] flex items-end justify-center dt-backdrop-fade-in"
+            onClick={() => setMoreMenuEpisode(null)}
+          >
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label={lang === 'hi' ? 'और विकल्प' : 'More options'}
+              data-testid="shorts-more-sheet"
+              onClick={(e) => e.stopPropagation()}
+              className="w-full md:w-[440px] md:max-w-[92vw] max-h-[50dvh] bg-gradient-to-t from-[#0D0D12]/95 via-[#121218]/90 to-[#16161F]/80 backdrop-blur-xl border-t md:border-x border-white/15 rounded-t-3xl flex flex-col overflow-hidden shadow-[0_-20px_60px_rgba(0,0,0,0.65)] dt-sheet-slide-up"
+            >
+              <div className="pt-2.5 pb-1 flex justify-center shrink-0" aria-hidden="true">
+                <span className="w-10 h-1 rounded-full bg-white/25" />
+              </div>
+
+              <div className="px-5 py-2.5 border-b border-white/[0.08] flex items-center justify-between gap-3 shrink-0">
+                <div className="min-w-0">
+                  <p className="text-[10px] uppercase tracking-[0.14em] text-[#E5A93C] font-semibold">
+                    {t('common.episode')} {moreMenuEpisode.episodeNumber}
+                  </p>
+                  <h3 className="font-display text-sm font-semibold text-[#F5F3EE] truncate">
+                    {moreEpTitle}
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  data-testid="shorts-more-close"
+                  onClick={() => setMoreMenuEpisode(null)}
+                  aria-label={lang === 'hi' ? 'बंद करें' : 'Close more options'}
+                  className="min-w-[40px] min-h-[40px] rounded-full bg-white/5 hover:bg-white/10 text-[#F5F3EE] flex items-center justify-center transition-colors shrink-0"
+                >
+                  <X className="w-4 h-4" aria-hidden="true" />
+                </button>
+              </div>
+
+              <div className="flex-1 min-h-0 overflow-y-auto px-3 pt-2.5 pb-[calc(1.5rem+env(safe-area-inset-bottom,0px))] space-y-1.5">
+                {/* Save / Bookmark */}
+                <button
+                  type="button"
+                  data-testid="shorts-more-save-btn"
+                  aria-pressed={moreEpSaved}
+                  onClick={() => {
+                    resetIdleTimer();
+                    void toggleBookmark('story_bookmark', moreTargetId);
+                  }}
+                  className={`w-full min-h-[48px] px-4 rounded-xl flex items-center justify-between gap-3 transition-colors ${
+                    moreEpSaved
+                      ? 'bg-[#E5A93C]/15 border border-[#E5A93C]/40 text-[#F3C669]'
+                      : 'bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.06] text-[#F5F3EE]'
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-3 text-sm font-medium">
+                    <Bookmark
+                      className={`w-4 h-4 ${moreEpSaved ? 'fill-current text-[#F3C669]' : 'text-[#E5A93C]'}`}
+                      aria-hidden="true"
+                    />
+                    {moreEpSaved
+                      ? lang === 'hi'
+                        ? 'सेव्ड'
+                        : 'Saved'
+                      : lang === 'hi'
+                        ? 'एपिसोड सेव करें'
+                        : 'Save Episode'}
+                  </span>
+                  {moreEpSaved && <Check className="w-4 h-4 text-[#E5A93C]" aria-hidden="true" />}
+                </button>
+
+                {/* Episode Details */}
+                <button
+                  type="button"
+                  data-testid="shorts-more-details-btn"
+                  onClick={() => {
+                    const target = moreMenuEpisode;
+                    setMoreMenuEpisode(null);
+                    setDetailsEpisode(target);
+                  }}
+                  className="w-full min-h-[48px] px-4 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.06] text-[#F5F3EE] flex items-center justify-between gap-3 transition-colors"
+                >
+                  <span className="inline-flex items-center gap-3 text-sm font-medium">
+                    <Info className="w-4 h-4 text-[#E5A93C]" aria-hidden="true" />
+                    {lang === 'hi' ? 'एपिसोड विवरण' : 'Details'}
+                  </span>
+                  <ChevronUp className="w-4 h-4 rotate-90 text-[#A39E93]" aria-hidden="true" />
+                </button>
+
+                {/* Playback Speed Selector */}
+                {moreEpAccess.allowed && (
+                  <div
+                    data-testid="shorts-more-speed-section"
+                    className="rounded-xl bg-white/[0.04] border border-white/[0.06] px-4 py-3 space-y-2.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-3 text-sm font-medium text-[#F5F3EE]">
+                        <Gauge className="w-4 h-4 text-[#E5A93C]" aria-hidden="true" />
+                        {lang === 'hi' ? 'प्लेबैक स्पीड' : 'Speed'}
+                      </span>
+                      <span className="text-xs font-mono-tabular font-semibold text-[#F3C669]">
+                        {playbackRate}x
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-6 gap-1.5">
+                      {PLAYBACK_SPEEDS.map((rate) => {
+                        const active = playbackRate === rate;
+                        return (
+                          <button
+                            key={rate}
+                            type="button"
+                            data-testid={`shorts-speed-option-${rate}`}
+                            aria-pressed={active}
+                            onClick={() => {
+                              resetIdleTimer();
+                              setPlaybackRate(rate);
+                            }}
+                            className={`min-h-[36px] rounded-lg text-[11px] font-mono-tabular font-semibold transition-colors ${
+                              active
+                                ? 'bg-[#E5A93C] text-[#0B0B0E]'
+                                : 'bg-white/[0.06] hover:bg-white/[0.12] text-[#E4E0D8]'
+                            }`}
+                          >
+                            {rate}x
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* EPISODES QUICK HALF-SCREEN DRAWER SHEET (Faded bottom-to-up slide, scrollable to end) */}
       {isExpanded && episodesDrawerOpen && (
         <div
-          className="fixed inset-0 z-40 bg-black/65 backdrop-blur-sm flex items-end md:items-center md:justify-end"
+          data-testid="shorts-episodes-backdrop"
+          className="fixed inset-0 z-40 bg-black/45 backdrop-blur-[3px] flex items-end justify-center dt-backdrop-fade-in"
           onClick={() => setEpisodesDrawerOpen(false)}
         >
           <div
-            role="region"
+            role="dialog"
+            aria-modal="true"
             aria-label={t('story.episodesHeading')}
+            data-testid="shorts-episodes-sheet"
             onClick={(e) => e.stopPropagation()}
-            className="w-full md:w-[380px] max-h-[75dvh] md:h-full md:max-h-full bg-[#121217] border-t md:border-t-0 md:border-l border-white/12 rounded-t-3xl md:rounded-none flex flex-col overflow-hidden shadow-2xl"
+            className="w-full md:w-[440px] md:max-w-[92vw] h-[50dvh] max-h-[50dvh] bg-gradient-to-t from-[#0D0D12]/94 via-[#121218]/86 to-[#16161F]/76 backdrop-blur-xl border-t md:border-x border-white/15 rounded-t-3xl flex flex-col overflow-hidden shadow-[0_-20px_60px_rgba(0,0,0,0.65)] dt-sheet-slide-up"
           >
-            <div className="px-5 py-4 border-b border-white/[0.08] flex items-center justify-between gap-3 shrink-0">
+            <div className="pt-2.5 pb-1 flex justify-center shrink-0" aria-hidden="true">
+              <span className="w-10 h-1 rounded-full bg-white/25" />
+            </div>
+
+            <div className="px-5 py-3 border-b border-white/[0.08] flex items-center justify-between gap-3 shrink-0">
               <div className="min-w-0">
                 <p className="text-[11px] text-[#E5A93C] truncate">{storyTitle}</p>
-                <h3 className="font-display text-lg font-semibold text-[#F5F3EE]">
+                <h3 className="font-display text-base sm:text-lg font-semibold text-[#F5F3EE]">
                   {t('story.episodesHeading')} ({slides.length})
                 </h3>
               </div>
               <button
                 type="button"
+                data-testid="shorts-episodes-close"
                 onClick={() => setEpisodesDrawerOpen(false)}
                 aria-label="Close episodes list"
-                className="min-w-[44px] min-h-[44px] rounded-full bg-white/5 hover:bg-white/10 text-[#F5F3EE] flex items-center justify-center transition-colors"
+                className="min-w-[40px] min-h-[40px] rounded-full bg-white/5 hover:bg-white/10 text-[#F5F3EE] flex items-center justify-center transition-colors shrink-0"
               >
                 <X className="w-5 h-5" aria-hidden="true" />
               </button>
             </div>
 
-            <div className="flex-1 overflow-y-auto divide-y divide-white/[0.06] p-2">
+            <div
+              data-testid="shorts-episodes-list"
+              className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain divide-y divide-white/[0.06] px-2 pt-2 pb-[calc(2rem+env(safe-area-inset-bottom,0px))]"
+            >
               {slides.map((ep, idx) => {
                 const epTitle = lang === 'hi' ? ep.titleHi : ep.title;
                 const access = checkEpisodeAccess(ep);
@@ -1658,6 +1752,7 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
                   <button
                     key={ep.id}
                     type="button"
+                    data-testid={`shorts-episodes-item-${ep.episodeNumber}`}
                     onClick={() => {
                       setEpisodesDrawerOpen(false);
                       scrollToSlide(idx, 'smooth', true);
@@ -1665,7 +1760,7 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
                     className={`w-full min-h-[56px] px-3.5 py-3 rounded-xl text-left flex items-center justify-between gap-3 transition-colors ${
                       isSelected
                         ? 'bg-[#E5A93C]/15 border border-[#E5A93C]/40'
-                        : 'hover:bg-white/[0.04]'
+                        : 'hover:bg-white/[0.05]'
                     }`}
                   >
                     <div className="flex items-center gap-3 min-w-0">

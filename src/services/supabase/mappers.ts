@@ -134,6 +134,7 @@ export function mapProfileRow(row: DbRow, sessionRow?: DbRow | null): UserProfil
     email: typeof row.email === 'string' ? row.email : '',
     phoneNumber: typeof row.phone_number === 'string' ? row.phone_number : undefined,
     displayName,
+    userCode: typeof row.user_code === 'string' && row.user_code.trim() ? row.user_code.trim() : undefined,
     bio: typeof row.bio === 'string' ? row.bio : '',
     preferredLanguage:
       typeof row.preferred_language === 'string' && row.preferred_language.trim()
@@ -186,6 +187,10 @@ export function mapCreatorRow(row: DbRow): Creator {
     ownerUid: typeof row.owner_uid === 'string' ? row.owner_uid : '',
     name: String(row.name ?? ''),
     handle: String(row.handle ?? ''),
+    folderSlug:
+      typeof row.folder_slug === 'string' && row.folder_slug.trim()
+        ? row.folder_slug.trim()
+        : undefined,
     bioEn: typeof row.bio_en === 'string' ? row.bio_en : '',
     bioHi: typeof row.bio_hi === 'string' ? row.bio_hi : '',
     language,
@@ -212,6 +217,10 @@ export function mapStoryRow(row: DbRow): Story {
 
   return {
     id: String(row.id ?? ''),
+    folderId:
+      typeof row.folder_id === 'string' && row.folder_id.trim()
+        ? row.folder_id.trim()
+        : undefined,
     slug: String(row.slug ?? row.id ?? ''),
     title: String(row.title ?? ''),
     titleHi: String(row.title_hi ?? row.title ?? ''),
@@ -299,6 +308,10 @@ export function mapEpisodeRow(row: DbRow): Episode {
       : {}),
     isEnding: Boolean(row.is_ending),
     isDeleted: Boolean(row.is_deleted),
+    softDeleteTag:
+      typeof row.soft_delete_tag === 'string' && row.soft_delete_tag.trim()
+        ? row.soft_delete_tag.trim()
+        : null,
     deletedAt: row.deleted_at ? toMillis(row.deleted_at, 0) || null : null,
     deletedByUid: typeof row.deleted_by_uid === 'string' ? row.deleted_by_uid : null,
     publishedAt: toIsoString(row.published_at),

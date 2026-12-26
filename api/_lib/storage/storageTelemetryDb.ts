@@ -166,7 +166,8 @@ export async function recordStorageObjectInDb(
     sizeBytes: number;
     etag?: string | null;
     sha256?: string | null;
-    status?: 'active' | 'deleted' | 'migrated';
+    version?: number;
+    status?: 'active' | 'superseded' | 'deleted' | 'migrated';
   }
 ): Promise<void> {
   if (!target?.url || !target?.serviceRoleKey) return;
@@ -185,6 +186,7 @@ export async function recordStorageObjectInDb(
         size_bytes: Math.max(0, Math.floor(record.sizeBytes)),
         etag: record.etag ?? null,
         sha256: record.sha256 ?? null,
+        version: Math.max(1, Math.floor(record.version ?? 1)),
         status: record.status ?? 'active',
         updated_at: new Date().toISOString(),
       }),
@@ -249,7 +251,7 @@ export async function loadMeasuredStorageUsage(
 
   try {
     const [objectsRes, dailyRes] = await Promise.all([
-      restFetch(target, 'storage_objects?status=eq.active&select=size_bytes'),
+      restFetch(target, 'storage_objects?status=in.(active,superseded)&select=size_bytes'),
       restFetch(target, `storage_usage_daily?usage_date=gte.${monthStart}&select=*`),
     ]);
 
@@ -365,3 +367,110 @@ export async function listRecentMigrationRuns(
     return [];
   }
 }
+
+export interface StorageObjectSummary {
+  objectPath: string;
+  storyId: string;
+  episodeId: string | null;
+  category: string;
+  mimeType: string;
+  sizeBytes: number;
+  version: number;
+  status: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/**
+ * Returns existing object versions matching a slot folder prefix (e.g.
+ * `Dhruv-Tales/creator_12345678901/story_abcd1234/ep-1/audio/`).
+ */
+export async function listExistingVersionsForSlotPrefix(
+  target: SupabaseRestTarget | null,
+  slotPrefix: string
+): Promise<number[]> {
+  if (!target?.url || !target?.serviceRoleKey || !slotPrefix) return [];
+  try {
+    const encoded = encodeURIComponent(`${slotPrefix}%`);
+    const res = await restFetch(
+      target,
+      `storage_objects?object_path=like.${encoded}&select=object_path,version`
+    );
+    if (!res.ok) return [];
+    const rows = (await res.json()) as Array<{ object_path?: string; version?: number }>;
+    const versions: number[] = [];
+    for (const r of rows) {
+      if (typeof r.version === 'number' && r.version >= 1) versions.push(r.version);
+      if (typeof r.object_path === 'string') {
+        const m = /-v([1-9][0-9]*)\.[a-z0-9]+$/i.exec(r.object_path);
+        if (m) versions.push(Number(m[1]));
+      }
+    }
+    return versions;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Marks older active versions in the same slot folder as 'superseded' once the
+ * newer version is 100% uploaded and verified. Never deletes from Backblaze B2.
+ */
+export async function markPreviousSlotVersionsSuperseded(
+  target: SupabaseRestTarget | null,
+  slotPrefix: string,
+  activeObjectPath: string
+): Promise<void> {
+  if (!target?.url || !target?.serviceRoleKey || !slotPrefix) return;
+  try {
+    const encodedPrefix = encodeURIComponent(`${slotPrefix}%`);
+    const encodedActive = encodeURIComponent(activeObjectPath);
+    await restFetch(
+      target,
+      `storage_objects?object_path=like.${encodedPrefix}&object_path=neq.${encodedActive}&status=eq.active`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({
+          status: 'superseded',
+          updated_at: new Date().toISOString(),
+        }),
+      }
+    );
+  } catch {
+    // Non-fatal fallback if schema migration hasn't added 'superseded' yet
+  }
+}
+
+/**
+ * Lists old superseded versions so Admin can inspect & manually delete them
+ * to stay within Backblaze B2's 10 GB free tier.
+ */
+export async function listSupersededStorageObjects(
+  target: SupabaseRestTarget | null,
+  limit = 100
+): Promise<StorageObjectSummary[]> {
+  if (!target?.url || !target?.serviceRoleKey) return [];
+  try {
+    const res = await restFetch(
+      target,
+      `storage_objects?status=eq.superseded&order=updated_at.desc&limit=${Math.min(200, Math.max(1, limit))}&select=object_path,story_id,episode_id,category,mime_type,size_bytes,version,status,created_at,updated_at`
+    );
+    if (!res.ok) return [];
+    const rows = (await res.json()) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      objectPath: String(r.object_path ?? ''),
+      storyId: String(r.story_id ?? ''),
+      episodeId: typeof r.episode_id === 'string' ? r.episode_id : null,
+      category: String(r.category ?? 'audio'),
+      mimeType: String(r.mime_type ?? 'application/octet-stream'),
+      sizeBytes: Number(r.size_bytes ?? 0) || 0,
+      version: Number(r.version ?? 1) || 1,
+      status: String(r.status ?? 'superseded'),
+      createdAt: String(r.created_at ?? ''),
+      updatedAt: String(r.updated_at ?? ''),
+    }));
+  } catch {
+    return [];
+  }
+}
+

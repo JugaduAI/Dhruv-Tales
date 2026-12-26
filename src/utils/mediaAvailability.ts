@@ -1,4 +1,5 @@
 import type { Episode, MediaRef } from '../types/index.js';
+import { parseStructuredStoragePath } from './identityRules.js';
 
 export const MEDIA_UNAVAILABLE_MESSAGE =
   'Media unavailable. Please check back later or re-upload this file in Creator Studio.';
@@ -94,12 +95,9 @@ export function sanitizeDisplayImageUrl(rawUrl: string | null | undefined): stri
 }
 
 /**
- * Validates that a relative object path uses a safe storage prefix with no traversal.
+ * Validates that a relative object path strictly matches the approved Dhruv-Tales
+ * structured Backblaze B2 folder hierarchy with no traversal or full URLs.
  */
 export function isValidRelativeStoragePath(value: string): boolean {
-  const trimmed = value.trim();
-  if (!trimmed || trimmed.includes('..') || trimmed.includes('\\')) return false;
-  return /^(audio|video|trailers|demos|thumbnails)\/[a-zA-Z0-9._-]+\/[a-zA-Z0-9._/-]+$/.test(
-    trimmed
-  );
+  return parseStructuredStoragePath(value) !== null;
 }

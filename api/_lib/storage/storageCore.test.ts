@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { signGcoreCdnUrl, verifyGcoreSecureToken } from './cdnSigner.js';
 import {
   generateVersionedObjectPath,
@@ -52,18 +53,41 @@ describe('storageConfig', () => {
 });
 
 describe('mediaValidation', () => {
-  it('accepts valid relative paths and rejects URLs, traversal, and unknown roots', () => {
-    assert.equal(isValidRelativeObjectPath('audio/story-1/ep-1-v123.mp3'), true);
-    assert.equal(isValidRelativeObjectPath('video/story-1/ep-2.mp4'), true);
-    assert.equal(isValidRelativeObjectPath('thumbnails/story-1/cover.webp'), true);
-    assert.equal(isValidRelativeObjectPath('trailers/story-1/intro.mp4'), true);
-    assert.equal(isValidRelativeObjectPath('demos/story-1/ep1.mp3'), true);
+  it('accepts exact Dhruv-Tales structured paths and rejects legacy/traversal/URLs', () => {
+    assert.equal(
+      isValidRelativeObjectPath('Dhruv-Tales/dhruv-studio_48291037564/mahabharat_k7m4p9q2/ep-1/audio/ep-1-v1.mp3'),
+      true
+    );
+    assert.equal(
+      isValidRelativeObjectPath('Dhruv-Tales/admin_48291037564/mahabharat_k7m4p9q2/ep-2/video/ep-2-v2.mp4'),
+      true
+    );
+    assert.equal(
+      isValidRelativeObjectPath('Dhruv-Tales/dhruv-studio_48291037564/mahabharat_k7m4p9q2/cover/cover-v1.webp'),
+      true
+    );
+    assert.equal(
+      isValidRelativeObjectPath('Dhruv-Tales/dhruv-studio_48291037564/mahabharat_k7m4p9q2/k7m4p9q2_trailer/trailer-v1.mp4'),
+      true
+    );
+    assert.equal(
+      isValidRelativeObjectPath('Dhruv-Tales/dhruv-studio_48291037564/mahabharat_k7m4p9q2/ep-1/demo/ep-1-demo-v1.mp3'),
+      true
+    );
 
+    // Reject legacy, traversal, mismatched IDs, URLs, query strings, unknown roots
+    assert.equal(isValidRelativeObjectPath('audio/story-1/ep-1-v123.mp3'), false);
     assert.equal(isValidRelativeObjectPath('https://cdn.example.com/audio/a.mp3'), false);
-    assert.equal(isValidRelativeObjectPath('/audio/story-1/ep-1.mp3'), false);
-    assert.equal(isValidRelativeObjectPath('audio/../secret/key.mp3'), false);
-    assert.equal(isValidRelativeObjectPath('audio/story-1/ep-1.mp3?token=1'), false);
-    assert.equal(isValidRelativeObjectPath('private/story-1/ep-1.mp3'), false);
+    assert.equal(isValidRelativeObjectPath('/Dhruv-Tales/a_12345678901/s_ab12/ep-1/audio/ep-1-v1.mp3'), false);
+    assert.equal(isValidRelativeObjectPath('Dhruv-Tales/a_12345678901/../secret/ep-1/audio/ep-1-v1.mp3'), false);
+    assert.equal(
+      isValidRelativeObjectPath('Dhruv-Tales/dhruv-studio_48291037564/mahabharat_k7m4p9q2/wrong_trailer/trailer-v1.mp4'),
+      false
+    );
+    assert.equal(
+      isValidRelativeObjectPath('Dhruv-Tales/dhruv-studio_48291037564/mahabharat_k7m4p9q2/ep-1/audio/ep-2-v1.mp3'),
+      false
+    );
   });
 
   it('supports MP3, AAC, M4A, MP4, WebM and blocks disallowed extensions', () => {
@@ -75,12 +99,32 @@ describe('mediaValidation', () => {
     assert.equal(resolveAllowedMediaFormat({ fileName: 'bad.exe', mimeType: 'application/octet-stream' }), null);
   });
 
-  it('generates unique versioned relative paths without provider domains', () => {
-    const p1 = generateVersionedObjectPath({ category: 'audio', storyId: 'Story One!', episodeId: 'ep-1', ext: 'mp3', nowMs: 1_700_000_000_000, suffix: 'aaa111' });
-    const p2 = generateVersionedObjectPath({ category: 'audio', storyId: 'Story One!', episodeId: 'ep-1', ext: 'mp3', nowMs: 1_700_000_000_000, suffix: 'bbb222' });
-    assert.match(p1, /^audio\/story-one\/ep-1-v[a-z0-9]+-aaa111\.mp3$/);
+  it('generates exact versioned Dhruv-Tales paths without provider domains', () => {
+    const p1 = generateVersionedObjectPath({
+      creatorFolder: 'dhruv-studio_48291037564',
+      storyTitleOrSlug: 'Story One!',
+      storyFolderId: 'k7m4p9q2',
+      category: 'audio',
+      purpose: 'episode',
+      episodeNumber: 1,
+      version: 1,
+      ext: 'mp3',
+    });
+    const p2 = generateVersionedObjectPath({
+      creatorFolder: 'dhruv-studio_48291037564',
+      storyTitleOrSlug: 'Story One!',
+      storyFolderId: 'k7m4p9q2',
+      category: 'audio',
+      purpose: 'episode',
+      episodeNumber: 1,
+      version: 2,
+      ext: 'mp3',
+    });
+    assert.equal(p1, 'Dhruv-Tales/dhruv-studio_48291037564/story-one_k7m4p9q2/ep-1/audio/ep-1-v1.mp3');
+    assert.equal(p2, 'Dhruv-Tales/dhruv-studio_48291037564/story-one_k7m4p9q2/ep-1/audio/ep-1-v2.mp3');
     assert.notEqual(p1, p2);
     assert.equal(isValidRelativeObjectPath(p1), true);
+    assert.equal(isValidRelativeObjectPath(p2), true);
   });
 
   it('verifies real media magic bytes and rejects disguised text/HTML files', () => {
@@ -157,6 +201,29 @@ describe('cdnSigner', () => {
     const md5 = parsed.searchParams.get('md5')!;
     const exp = Number(parsed.searchParams.get('expires'));
 
+    // Independent reference check against Gcore's official Plain Token formula:
+    // base64url_nopad(MD5("<expires><path> <secret>")) — space before secret is mandatory.
+    const expectedMd5 = createHash('md5')
+      .update(`${exp}${parsed.pathname} ${cdn.signingSecret}`)
+      .digest('base64')
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_')
+      .replace(/=+$/g, '');
+    assert.equal(md5, expectedMd5);
+
+    // Token computed without the mandatory space must not match or verify
+    const wrongNoSpaceMd5 = createHash('md5')
+      .update(`${exp}${parsed.pathname}${cdn.signingSecret}`)
+      .digest('base64')
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_')
+      .replace(/=+$/g, '');
+    assert.notEqual(md5, wrongNoSpaceMd5);
+    assert.equal(
+      verifyGcoreSecureToken({ encodedPath: parsed.pathname, md5: wrongNoSpaceMd5, expiresSec: exp, secret: cdn.signingSecret, nowMs }).valid,
+      false
+    );
+
     assert.equal(
       verifyGcoreSecureToken({ encodedPath: parsed.pathname, md5, expiresSec: exp, secret: cdn.signingSecret, nowMs }).valid,
       true
@@ -205,9 +272,11 @@ describe('usageTracker', () => {
 
 describe('migrateMedia', () => {
   it('supports dry-run, copy + integrity verify, resume skipping, and never deletes source files', async () => {
+    const ep1Key = 'Dhruv-Tales/dhruv-studio_48291037564/story-one_k7m4p9q2/ep-1/audio/ep-1-v1.mp3';
+    const ep2Key = 'Dhruv-Tales/dhruv-studio_48291037564/story-one_k7m4p9q2/ep-2/video/ep-2-v1.mp4';
     const srcStore = new Map<string, Uint8Array>([
-      ['audio/s1/ep-1.mp3', new Uint8Array([0x49, 0x44, 0x33, 0x04, 0x11, 0x22])],
-      ['video/s1/ep-2.mp4', new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70])],
+      [ep1Key, new Uint8Array([0x49, 0x44, 0x33, 0x04, 0x11, 0x22])],
+      [ep2Key, new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70])],
     ]);
     const dstStore = new Map<string, Uint8Array>();
     let deleteCalled = false;
@@ -298,7 +367,7 @@ describe('migrateMedia', () => {
       sourceConfig,
       destinationConfig,
       dryRun: false,
-      alreadyMigratedKeys: ['audio/s1/ep-1.mp3'],
+      alreadyMigratedKeys: [ep1Key],
       fetchFn: mockFetch,
     });
     assert.equal(resumed.copiedCount, 0);
@@ -357,7 +426,7 @@ describe('storage 403 diagnostics & Content-Range parsing', () => {
     await assert.rejects(
       () =>
         getMediaMetadata({
-          objectPath: 'audio/story-1/ep-1.mp3',
+          objectPath: 'Dhruv-Tales/dhruv-studio_48291037564/story-one_k7m4p9q2/ep-1/audio/ep-1-v1.mp3',
           config,
           fetchFn: mockFetch,
         }),
@@ -395,7 +464,7 @@ describe('presigned GET/HEAD Range fix & bounded HTTP 200 verification', () => {
     };
 
     const res = await fetchMediaRange({
-      objectPath: 'audio/story-1/ep-1.mp3',
+      objectPath: 'Dhruv-Tales/dhruv-studio_48291037564/story-one_k7m4p9q2/ep-1/audio/ep-1-v1.mp3',
       rangeHeader: 'bytes=0-63',
       method: 'GET',
       cache: 'no-store',
@@ -429,7 +498,11 @@ describe('presigned GET/HEAD Range fix & bounded HTTP 200 verification', () => {
     };
 
     await assert.rejects(() =>
-      getMediaMetadata({ objectPath: 'video/s1/ep-1.mp4', config: b2Config, fetchFn: mockFetch })
+      getMediaMetadata({
+        objectPath: 'Dhruv-Tales/dhruv-studio_48291037564/story-one_k7m4p9q2/ep-1/video/ep-1-v1.mp4',
+        config: b2Config,
+        fetchFn: mockFetch,
+      })
     );
 
     assert.equal(captured.length, 2);
@@ -474,7 +547,7 @@ describe('presigned GET/HEAD Range fix & bounded HTTP 200 verification', () => {
 
   it('preserves existing presigned PUT uploads with content-type signed', async () => {
     const grant = await generateUploadUrl({
-      objectPath: 'video/story-1/ep-1-v1.mp4',
+      objectPath: 'Dhruv-Tales/dhruv-studio_48291037564/story-one_k7m4p9q2/ep-1/video/ep-1-v1.mp4',
       contentType: 'video/mp4',
       config: b2Config,
     });
@@ -598,7 +671,7 @@ describe('presigned GET/HEAD Range fix & bounded HTTP 200 verification', () => {
           body: JSON.stringify({
             storyId: 'story-1',
             episodeId: 'ep-1',
-            objectPath: 'audio/story-1/ep-1-v1.mp3',
+            objectPath: 'Dhruv-Tales/dhruv-studio_48291037564/story-one_k7m4p9q2/ep-1/audio/ep-1-v1.mp3',
           }),
         }),
         new URL('https://tales.example.com/api/storage/confirm-upload'),
@@ -626,7 +699,7 @@ describe('presigned GET/HEAD Range fix & bounded HTTP 200 verification', () => {
           body: JSON.stringify({
             storyId: 'story-1',
             episodeId: 'ep-1',
-            objectPath: 'audio/story-1/ep-1-v2.mp3',
+            objectPath: 'Dhruv-Tales/dhruv-studio_48291037564/story-one_k7m4p9q2/ep-1/audio/ep-1-v2.mp3',
           }),
         }),
         new URL('https://tales.example.com/api/storage/confirm-upload'),
@@ -647,7 +720,7 @@ describe('presigned GET/HEAD Range fix & bounded HTTP 200 verification', () => {
         new Request('https://tales.example.com/api/storage/playback-url', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ objectPath: 'demos/story-1/ep-1-v1.mp3' }),
+          body: JSON.stringify({ objectPath: 'Dhruv-Tales/dhruv-studio_48291037564/story-one_k7m4p9q2/ep-1/demo/ep-1-demo-v1.mp3' }),
         }),
         new URL('https://tales.example.com/api/storage/playback-url'),
         testEnv,

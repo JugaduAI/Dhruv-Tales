@@ -28,11 +28,22 @@ import {
   generateVersionedObjectPath,
   inferCategoryFromObjectPath,
   inferMimeFromObjectPath,
+  isFreePreviewStoragePath,
   isValidRelativeObjectPath,
+  parseStructuredStoragePath,
   resolveAllowedMediaFormat,
   verifyMediaMagicBytes,
   type MediaCategory,
 } from './mediaValidation.js';
+import {
+  buildAdminFolderName,
+  buildCreatorFolderName,
+  computeNextAssetVersion,
+  generateStoryFolderId,
+  generateUserCode,
+  isValidStoryFolderId,
+  isValidUserCode,
+} from '../../../src/utils/identityRules.js';
 import {
   getStorageConfigSummary,
   resolveCdnConfig,
@@ -52,9 +63,12 @@ import {
 } from './storageService.js';
 import {
   incrementDailyStorageUsage,
+  listExistingVersionsForSlotPrefix,
   listRecentMigrationRuns,
+  listSupersededStorageObjects,
   loadMeasuredStorageUsage,
   loadStorageLimitsFromDb,
+  markPreviousSlotVersionsSuperseded,
   recordMigrationRunInDb,
   recordStorageObjectInDb,
   saveStorageLimitsToDb,
@@ -283,23 +297,67 @@ async function readJsonBody(request: Request): Promise<Record<string, unknown>> 
   }
 }
 
+async function supaPatchJson(
+  supa: SupabaseRestTarget,
+  path: string,
+  body: Record<string, unknown>
+): Promise<boolean> {
+  try {
+    const res = await fetch(`${supa.url.replace(/\/+$/, '')}/rest/v1/${path}`, {
+      method: 'PATCH',
+      headers: {
+        apikey: supa.serviceRoleKey,
+        Authorization: `Bearer ${supa.serviceRoleKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function resolveOrAssignProfileUserCode(
+  supa: SupabaseRestTarget,
+  uid: string,
+  existingCode?: string
+): Promise<string> {
+  if (existingCode && isValidUserCode(existingCode)) return existingCode.trim();
+  const rows = await supaGetJson<Array<{ user_code?: string | null }>>(
+    supa,
+    `profiles?id=eq.${encodeURIComponent(uid)}&select=user_code`
+  );
+  const found = rows?.[0]?.user_code;
+  if (found && isValidUserCode(found)) return found.trim();
+  const generated = generateUserCode();
+  await supaPatchJson(supa, `profiles?id=eq.${encodeURIComponent(uid)}`, { user_code: generated });
+  return generated;
+}
+
 async function verifyStoryOwnership(
   supa: SupabaseRestTarget,
   storyId: string,
   user: VerifiedAuthUser
-): Promise<{ allowed: boolean; exists: boolean }> {
-  if (user.isAdmin) return { allowed: true, exists: true };
-  if (!user.isCreator) return { allowed: false, exists: true };
-
+): Promise<{ allowed: boolean; exists: boolean; story?: DbRow }> {
   const rows = await supaGetJson<DbRow[]>(
     supa,
-    `stories?id=eq.${encodeURIComponent(storyId)}&select=id,creator_owner_uid`
+    `stories?id=eq.${encodeURIComponent(storyId)}&select=id,title,slug,folder_id,creator_id,creator_name,creator_owner_uid`
   );
   const story = rows?.[0];
-  if (!story) return { allowed: false, exists: false };
+  if (!story) {
+    return { allowed: false, exists: false };
+  }
+  if (user.isAdmin) {
+    return { allowed: true, exists: true, story };
+  }
+  if (!user.isCreator) {
+    return { allowed: false, exists: true, story };
+  }
   return {
     allowed: story.creator_owner_uid === user.uid,
     exists: true,
+    story,
   };
 }
 
@@ -349,6 +407,10 @@ export async function handleStorageApiRequest(
       const storyId = typeof body.storyId === 'string' && isValidId(body.storyId.trim()) ? body.storyId.trim() : '';
       const episodeId =
         typeof body.episodeId === 'string' && isValidId(body.episodeId.trim()) ? body.episodeId.trim() : undefined;
+      const requestedEpNum =
+        typeof body.episodeNumber === 'number' && Number.isFinite(body.episodeNumber) && body.episodeNumber >= 1
+          ? Math.min(10000, Math.floor(body.episodeNumber))
+          : undefined;
       const fileName = typeof body.fileName === 'string' ? body.fileName.trim() : '';
       const mimeType = typeof body.contentType === 'string' ? body.contentType.trim() : '';
       const fileSizeBytes = typeof body.sizeBytes === 'number' ? body.sizeBytes : 0;
@@ -366,7 +428,7 @@ export async function handleStorageApiRequest(
       }
 
       const ownership = await verifyStoryOwnership(supa, storyId, authRes.user);
-      if (!ownership.exists) {
+      if (!ownership.exists || !ownership.story) {
         return jsonResp({ code: 'story_not_found', error: 'Target story not found.' }, 404, cors);
       }
       if (!ownership.allowed) {
@@ -413,12 +475,104 @@ export async function handleStorageApiRequest(
         );
       }
 
-      const objectPath = generateVersionedObjectPath({
+      // Resolve immutable creator folder: <creatorSlug>_<11digitUserId> or admin_<11digitUserId>
+      const storyRow = ownership.story;
+      let creatorFolder = '';
+      const linkedCreatorId = typeof storyRow.creator_id === 'string' ? storyRow.creator_id.trim() : '';
+      if (linkedCreatorId) {
+        const creators = await supaGetJson<Array<{ id?: string; name?: string; folder_slug?: string | null; owner_uid?: string | null }>>(
+          supa,
+          `creators?id=eq.${encodeURIComponent(linkedCreatorId)}&select=id,name,folder_slug,owner_uid`
+        );
+        const creator = creators?.[0];
+        if (creator) {
+          if (typeof creator.folder_slug === 'string' && /^[a-z0-9-]+_[0-9]{11}$/.test(creator.folder_slug.trim())) {
+            creatorFolder = creator.folder_slug.trim();
+          } else {
+            const ownerUid = typeof creator.owner_uid === 'string' && creator.owner_uid ? creator.owner_uid : authRes.user.uid;
+            const ownerCode = await resolveOrAssignProfileUserCode(
+              supa,
+              ownerUid,
+              ownerUid === authRes.user.uid ? authRes.user.profile.userCode : undefined
+            );
+            creatorFolder = buildCreatorFolderName(String(creator.name ?? storyRow.creator_name ?? 'creator'), ownerCode);
+            await supaPatchJson(supa, `creators?id=eq.${encodeURIComponent(linkedCreatorId)}`, {
+              folder_slug: creatorFolder,
+            });
+          }
+        }
+      }
+      if (!creatorFolder) {
+        const uploaderCode = await resolveOrAssignProfileUserCode(
+          supa,
+          authRes.user.uid,
+          authRes.user.profile.userCode
+        );
+        creatorFolder = buildAdminFolderName(uploaderCode);
+      }
+
+      // Resolve immutable unique story folder ID
+      let storyFolderId =
+        typeof storyRow.folder_id === 'string' && isValidStoryFolderId(storyRow.folder_id)
+          ? storyRow.folder_id.trim().toLowerCase()
+          : '';
+      if (!storyFolderId) {
+        storyFolderId = generateStoryFolderId();
+        await supaPatchJson(supa, `stories?id=eq.${encodeURIComponent(storyId)}`, {
+          folder_id: storyFolderId,
+        });
+      }
+
+      // Resolve episode number for episode/demo assets
+      let episodeNumber = requestedEpNum;
+      if (!episodeNumber && episodeId && purpose !== 'trailer' && purpose !== 'cover') {
+        const epRows = await supaGetJson<Array<{ episode_number?: number }>>(
+          supa,
+          `episodes?id=eq.${encodeURIComponent(episodeId)}&select=episode_number`
+        );
+        const epNumFromDb = epRows?.[0]?.episode_number;
+        if (typeof epNumFromDb === 'number' && epNumFromDb >= 1) {
+          episodeNumber = Math.floor(epNumFromDb);
+        }
+      }
+      if (!episodeNumber && purpose !== 'trailer' && purpose !== 'cover') {
+        // Fallback: next slot number for new episode uploads before episode row is saved
+        const countRows = await supaGetJson<Array<{ episode_number?: number }>>(
+          supa,
+          `episodes?story_id=eq.${encodeURIComponent(storyId)}&is_deleted=eq.false&order=episode_number.desc&limit=1&select=episode_number`
+        );
+        episodeNumber = (Number(countRows?.[0]?.episode_number ?? 0) || 0) + 1;
+      }
+
+      const storyTitleOrSlug =
+        (typeof storyRow.title === 'string' && storyRow.title.trim()) ||
+        (typeof storyRow.slug === 'string' && storyRow.slug.trim()) ||
+        storyId;
+
+      // Determine exact next version number (v1, v2, v3...) inside the target folder
+      const sampleV1Path = generateVersionedObjectPath({
+        creatorFolder,
+        storyTitleOrSlug,
+        storyFolderId,
         category: allowed.category,
-        storyId,
-        episodeId,
-        ext: allowed.ext,
         purpose,
+        episodeNumber,
+        version: 1,
+        ext: allowed.ext,
+      });
+      const slotPrefix = sampleV1Path.slice(0, sampleV1Path.lastIndexOf('/') + 1);
+      const existingVersions = await listExistingVersionsForSlotPrefix(supa, slotPrefix);
+      const nextVersion = computeNextAssetVersion(existingVersions);
+
+      const objectPath = generateVersionedObjectPath({
+        creatorFolder,
+        storyTitleOrSlug,
+        storyFolderId,
+        category: allowed.category,
+        purpose,
+        episodeNumber,
+        version: nextVersion,
+        ext: allowed.ext,
       });
 
       const uploadGrant = await generateUploadUrl({
@@ -440,6 +594,8 @@ export async function handleStorageApiRequest(
           headers: uploadGrant.headers,
           contentType: allowed.mimeType,
           category: allowed.category,
+          version: nextVersion,
+          episodeNumber,
           expiresAt: uploadGrant.expiresAt,
         },
         200,
@@ -521,22 +677,24 @@ export async function handleStorageApiRequest(
       const etag = etagRaw ? etagRaw.replace(/^"|"$/g, '') : null;
 
       if (headerRes.status === 206 && contentRangeTotal === null) {
+        await deleteMedia({ objectPath, config: storageConfig, env }).catch(() => undefined);
         throw new StorageServiceError(
-          'Upload verification received HTTP 206 without a valid Content-Range header.',
+          'Upload verification received HTTP 206 without a valid Content-Range header. Failed upload was cleaned up.',
           'metadata_failed',
           502
         );
       }
 
       if (totalSizeBytes <= 0 || headerBytes.byteLength <= 0) {
-        return jsonResp({ code: 'upload_missing', error: 'Uploaded file is empty or missing.' }, 404, cors);
+        await deleteMedia({ objectPath, config: storageConfig, env }).catch(() => undefined);
+        return jsonResp({ code: 'upload_missing', error: 'Uploaded file is empty or corrupt and was removed from storage.' }, 400, cors);
       }
 
       const ext = extractFileExtension(objectPath);
       const magic = verifyMediaMagicBytes(headerBytes, ext);
 
       if (!magic.valid) {
-        // Immediately delete invalid/spoofed upload from private storage
+        // Immediately delete invalid/spoofed upload from Backblaze B2 (zero storage waste)
         await deleteMedia({ objectPath, config: storageConfig, env }).catch(() => undefined);
         return jsonResp(
           {
@@ -550,6 +708,9 @@ export async function handleStorageApiRequest(
 
       const category = inferCategoryFromObjectPath(objectPath);
       const mimeType = inferMimeFromObjectPath(objectPath);
+      const parsedPath = parseStructuredStoragePath(objectPath);
+      const slotPrefix = objectPath.slice(0, objectPath.lastIndexOf('/') + 1);
+      const version = parsedPath?.version ?? 1;
 
       await Promise.all([
         recordStorageObjectInDb(supa, {
@@ -562,8 +723,11 @@ export async function handleStorageApiRequest(
           mimeType,
           sizeBytes: totalSizeBytes,
           etag,
+          version,
           status: 'active',
         }),
+        // Keep old versions in B2, just mark them 'superseded' for manual Admin cleanup
+        markPreviousSlotVersionsSuperseded(supa, slotPrefix, objectPath),
         incrementDailyStorageUsage(supa, {
           classBOps: 1, // Single ranged GET for size + 64-byte magic check
           originBytes: headerBytes.byteLength,
@@ -582,6 +746,7 @@ export async function handleStorageApiRequest(
           sizeBytes: totalSizeBytes,
           mimeType,
           etag,
+          version,
           detectedFormat: magic.detected,
         },
         200,
@@ -667,13 +832,9 @@ export async function handleStorageApiRequest(
       const authRes = await verifyBearerUser(request, supa);
       if (authRes.error) return jsonResp({ code: authRes.error.code, error: authRes.error.message }, authRes.error.status, cors);
 
-      // Free trailer/demo path (strictly trailers/* or demos/* or thumbnails/* only)
+      // Free trailer/demo/cover path (strictly cover/, <storyFolderId>_trailer/, or ep-X/demo/)
       if (!episodeId && requestedPath) {
-        if (
-          !requestedPath.startsWith('trailers/') &&
-          !requestedPath.startsWith('demos/') &&
-          !requestedPath.startsWith('thumbnails/')
-        ) {
+        if (!isFreePreviewStoragePath(requestedPath)) {
           return jsonResp({ code: 'forbidden', error: 'Episode ID is required to authorize full episodes.' }, 403, cors);
         }
         const resolvedFormat = inferCategoryFromObjectPath(requestedPath) === 'video' ? 'video' : 'audio';
@@ -958,10 +1119,11 @@ export async function handleStorageApiRequest(
       if (authRes.error) return jsonResp({ code: authRes.error.code, error: authRes.error.message }, authRes.error.status, cors);
       if (!authRes.user?.isAdmin) return jsonResp({ code: 'forbidden', error: 'Admin access required.' }, 403, cors);
 
-      const [limits, usageTotals, migrations] = await Promise.all([
+      const [limits, usageTotals, migrations, supersededObjects] = await Promise.all([
         loadStorageLimitsFromDb(supa, env),
         loadMeasuredStorageUsage(supa),
         listRecentMigrationRuns(supa),
+        listSupersededStorageObjects(supa, 100),
       ]);
       const summary = evaluateStorageUsage(usageTotals, limits);
       return jsonResp(
@@ -972,6 +1134,7 @@ export async function handleStorageApiRequest(
           usage: summary,
           hasDatabaseTelemetry: usageTotals.hasDatabaseTelemetry,
           recentMigrations: migrations,
+          supersededObjects,
           freePlanNotes: [
             'Backblaze B2 Free Tier reference: 10 GB storage, 1 GB/day egress, 2,500 Class B & 2,500 Class C transactions/day.',
             'Gcore CDN Free Tier reference: 1 TB/mo traffic, 1B requests/mo. Basic Origin Shielding availability varies by PoP; verify in Gcore dashboard.',

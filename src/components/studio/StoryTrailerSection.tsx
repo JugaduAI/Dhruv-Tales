@@ -489,7 +489,7 @@ export const StoryTrailerSection: React.FC<StoryTrailerSectionProps> = ({
                 type="text"
                 value={videoInput}
                 onChange={(e) => setVideoInput(e.target.value)}
-                placeholder="trailers/story-id/teaser.mp4 or direct https:// .mp4/.webm URL"
+                placeholder="Dhruv-Tales/creator_12345678901/story_abcd/abcd_trailer/trailer-v1.mp4 or HTTPS URL"
                 className="w-full h-11 px-3.5 rounded-xl bg-[#0B0B0E] border border-white/10 text-xs sm:text-sm text-[#F5F3EE] placeholder:text-[#6E6A62] focus:outline-none focus:border-[#E5A93C]"
               />
               {slotNotice.video ? (
@@ -544,7 +544,7 @@ export const StoryTrailerSection: React.FC<StoryTrailerSectionProps> = ({
                 type="text"
                 value={audioInput}
                 onChange={(e) => setAudioInput(e.target.value)}
-                placeholder="trailers/story-id/promo.mp3 or direct https:// .mp3/.m4a URL"
+                placeholder="Dhruv-Tales/creator_12345678901/story_abcd/abcd_trailer/trailer-v1.mp3 or HTTPS URL"
                 className="w-full h-11 px-3.5 rounded-xl bg-[#0B0B0E] border border-white/10 text-xs sm:text-sm text-[#F5F3EE] placeholder:text-[#6E6A62] focus:outline-none focus:border-[#E5A93C]"
               />
               {slotNotice.audio ? (
@@ -682,6 +682,7 @@ export const StoryTrailerSection: React.FC<StoryTrailerSectionProps> = ({
                   <StorageUploadButton
                     storyId={selectedStory.id}
                     episodeId={selectedEpId || undefined}
+                    episodeNumber={storyEpisodes.find((ep) => ep.id === selectedEpId)?.episodeNumber}
                     category="video"
                     purpose="demo"
                     compact
@@ -700,7 +701,7 @@ export const StoryTrailerSection: React.FC<StoryTrailerSectionProps> = ({
                 type="text"
                 value={epVideoInput}
                 onChange={(e) => setEpVideoInput(e.target.value)}
-                placeholder="demos/story-id/ep-demo.mp4 or direct https:// .mp4/.webm URL"
+                placeholder="Dhruv-Tales/creator_12345678901/story_abcd/ep-1/demo/ep-1-demo-v1.mp4"
                 className="w-full h-11 px-3.5 rounded-xl bg-[#0B0B0E] border border-white/10 text-xs sm:text-sm text-[#F5F3EE] placeholder:text-[#6E6A62] focus:outline-none focus:border-[#E5A93C]"
               />
               {epVideoRef && (
@@ -725,6 +726,7 @@ export const StoryTrailerSection: React.FC<StoryTrailerSectionProps> = ({
                   <StorageUploadButton
                     storyId={selectedStory.id}
                     episodeId={selectedEpId || undefined}
+                    episodeNumber={storyEpisodes.find((ep) => ep.id === selectedEpId)?.episodeNumber}
                     category="audio"
                     purpose="demo"
                     compact
@@ -743,7 +745,7 @@ export const StoryTrailerSection: React.FC<StoryTrailerSectionProps> = ({
                 type="text"
                 value={epAudioInput}
                 onChange={(e) => setEpAudioInput(e.target.value)}
-                placeholder="demos/story-id/ep-demo.mp3 or direct https:// .mp3/.m4a URL"
+                placeholder="Dhruv-Tales/creator_12345678901/story_abcd/ep-1/demo/ep-1-demo-v1.mp3"
                 className="w-full h-11 px-3.5 rounded-xl bg-[#0B0B0E] border border-white/10 text-xs sm:text-sm text-[#F5F3EE] placeholder:text-[#6E6A62] focus:outline-none focus:border-[#E5A93C]"
               />
               {epAudioRef && (
