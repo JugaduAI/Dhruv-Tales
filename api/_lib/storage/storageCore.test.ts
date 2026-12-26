@@ -13,7 +13,13 @@ import {
   resolveCdnConfig,
   resolveStorageConfig,
 } from './storageConfig.js';
-import { migrateMedia } from './storageService.js';
+import {
+  formatStorageHttpError,
+  getMediaMetadata,
+  migrateMedia,
+  parseContentRangeTotalSize,
+  parseS3ErrorXml,
+} from './storageService.js';
 import { evaluateAlertLevel, evaluateStorageUsage } from './usageTracker.js';
 
 describe('storageConfig', () => {
@@ -295,3 +301,65 @@ describe('migrateMedia', () => {
     assert.equal(resumed.skippedCount, 2);
   });
 });
+
+describe('storage 403 diagnostics & Content-Range parsing', () => {
+  it('parses total byte size accurately from HTTP Content-Range headers', () => {
+    assert.equal(parseContentRangeTotalSize('bytes 0-63/1048576'), 1048576);
+    assert.equal(parseContentRangeTotalSize('bytes 0-12/13'), 13);
+    assert.equal(parseContentRangeTotalSize('bytes */0'), 0);
+    assert.equal(parseContentRangeTotalSize('invalid'), null);
+    assert.equal(parseContentRangeTotalSize(null), null);
+  });
+
+  it('masks key-like quoted tokens in S3 XML errors and surfaces actionable hints', () => {
+    const xml =
+      '<Error><Code>InvalidAccessKeyId</Code><Message>The key &apos;0050000000000000000000000&apos; is not valid</Message></Error>';
+    const parsed = parseS3ErrorXml(xml);
+    assert.equal(parsed.code, 'InvalidAccessKeyId');
+    assert.equal(parsed.message.includes('0050000000000000000000000'), false);
+    assert.match(parsed.message, /'\*\*\*'/);
+
+    const keyMsg = formatStorageHttpError('Upload verification request', 'backblaze', 403, xml);
+    assert.match(keyMsg, /Master Application Key/i);
+
+    const accessXml = '<Error><Code>AccessDenied</Code><Message>Unauthorized</Message></Error>';
+    const accessMsg = formatStorageHttpError('HEAD metadata request', 'backblaze', 403, accessXml);
+    assert.match(accessMsg, /readFiles/);
+  });
+
+  it('probes GET bytes=0-0 when HEAD returns 403 so Backblaze XML details are not lost', async () => {
+    const calls: string[] = [];
+    const mockFetch: typeof fetch = async (_url, init) => {
+      const method = (init?.method ?? 'GET').toUpperCase();
+      calls.push(method);
+      if (method === 'HEAD') {
+        return new Response(null, { status: 403 });
+      }
+      return new Response(
+        '<Error><Code>AccessDenied</Code><Message>Missing readFiles capability</Message></Error>',
+        { status: 403, headers: { 'Content-Type': 'application/xml' } }
+      );
+    };
+
+    const config = resolveStorageConfig({
+      STORAGE_PROVIDER: 'backblaze',
+      STORAGE_ENDPOINT: 'https://s3.us-east-005.backblazeb2.com',
+      STORAGE_REGION: 'us-east-005',
+      STORAGE_BUCKET: 'dhruv-tales-media-2026',
+      STORAGE_ACCESS_KEY: '005testkey12345',
+      STORAGE_SECRET_KEY: 'testsecret123456',
+    });
+
+    await assert.rejects(
+      () =>
+        getMediaMetadata({
+          objectPath: 'audio/story-1/ep-1.mp3',
+          config,
+          fetchFn: mockFetch,
+        }),
+      /AccessDenied.*readFiles/i
+    );
+    assert.deepEqual(calls, ['HEAD', 'GET']);
+  });
+});
+

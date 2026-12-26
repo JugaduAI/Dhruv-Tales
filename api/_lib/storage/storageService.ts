@@ -173,6 +173,47 @@ function extractXmlTag(xml: string, tagName: string): string | null {
     .trim();
 }
 
+export function parseContentRangeTotalSize(headerValue: string | null | undefined): number | null {
+  if (!headerValue) return null;
+  const match = headerValue.trim().match(/^bytes\s+(?:\d+-\d+|\*)\/(\d+)$/i);
+  if (!match?.[1]) return null;
+  const total = Number(match[1]);
+  return Number.isFinite(total) && total >= 0 ? total : null;
+}
+
+export function parseS3ErrorXml(xml: string): { code: string; message: string } {
+  if (!xml) return { code: '', message: '' };
+  const code = (extractXmlTag(xml, 'Code') ?? '').slice(0, 64);
+  const rawMessage = (extractXmlTag(xml, 'Message') ?? '').slice(0, 180);
+  // Mask quoted key-like tokens so credentials/IDs are never echoed back to browsers
+  const message = rawMessage.replace(/'[A-Za-z0-9+/=_-]{8,}'/g, "'***'");
+  return { code, message };
+}
+
+export function formatStorageHttpError(
+  operation: string,
+  provider: string,
+  status: number,
+  xmlBody = ''
+): string {
+  const { code, message } = parseS3ErrorXml(xmlBody);
+  const detailParts: string[] = [];
+  if (code) detailParts.push(code);
+  if (message) detailParts.push(message);
+  const detailSuffix = detailParts.length > 0 ? `: ${detailParts.join(' — ')}` : '';
+
+  if (status === 403) {
+    if (/InvalidAccessKeyId|SignatureDoesNotMatch/i.test(code)) {
+      return `${operation} failed on ${provider} (403)${detailSuffix}. Verify STORAGE_ACCESS_KEY, STORAGE_SECRET_KEY, STORAGE_REGION, and that you are not using a Backblaze Master Application Key.`;
+    }
+    if (/AccessDenied|Unauthorized|Forbidden/i.test(code) || !code) {
+      return `${operation} failed on ${provider} (403)${detailSuffix}. Ensure your ${provider === 'backblaze' ? 'Backblaze B2' : provider} application key has readFiles (plus writeFiles, listFiles, deleteFiles) access to the bucket.`;
+    }
+  }
+
+  return `${operation} failed on ${provider} (${status})${detailSuffix}.`;
+}
+
 function parseListObjectsXml(xml: string): {
   objects: ListedMediaObject[];
   isTruncated: boolean;
@@ -459,8 +500,30 @@ export async function getMediaMetadata(input: {
   }
 
   if (!res.ok) {
+    let errorXml = '';
+    if (res.status === 403) {
+      // HTTP HEAD carries no body; fetch a 1-byte diagnostic probe so B2/S3 XML Code/Message is surfaced
+      try {
+        const probeSigned = await signS3Request({
+          creds,
+          method: 'GET',
+          objectKey: objectPath,
+          headers: { range: 'bytes=0-0' },
+          payloadHash: EMPTY_PAYLOAD_SHA256,
+        });
+        const probeRes = await fetchImpl(probeSigned.url, {
+          method: 'GET',
+          headers: probeSigned.headers,
+        });
+        if (!probeRes.ok) {
+          errorXml = await probeRes.text().catch(() => '');
+        }
+      } catch {
+        // Best-effort diagnostic only
+      }
+    }
     throw new StorageServiceError(
-      `HEAD metadata request failed on ${config.provider} (${res.status}).`,
+      formatStorageHttpError('HEAD metadata request', config.provider, res.status, errorXml),
       'metadata_failed',
       502
     );

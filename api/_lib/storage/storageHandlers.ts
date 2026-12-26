@@ -42,10 +42,11 @@ import {
 import {
   deleteMedia,
   fetchMediaRange,
+  formatStorageHttpError,
   generateSignedUrl,
   generateUploadUrl,
-  getMediaMetadata,
   migrateMedia,
+  parseContentRangeTotalSize,
   StorageServiceError,
 } from './storageService.js';
 import {
@@ -475,12 +476,8 @@ export async function handleStorageApiRequest(
         return jsonResp({ code: 'forbidden', error: 'Not authorized to confirm uploads for this story.' }, 403, cors);
       }
 
-      const meta = await getMediaMetadata({ objectPath, config: storageConfig, env });
-      if (!meta.exists || meta.sizeBytes <= 0) {
-        return jsonResp({ code: 'upload_missing', error: 'Uploaded file was not found in storage.' }, 404, cors);
-      }
-
-      // Inspect first 64 bytes to verify actual binary signature matches extension
+      // Single ranged GET retrieves size (Content-Range), ETag, and first 64 magic bytes
+      // — halves Backblaze B2 Class B transactions and surfaces real XML error codes on 403.
       const headerRes = await fetchMediaRange({
         objectPath,
         rangeHeader: 'bytes=0-63',
@@ -488,7 +485,35 @@ export async function handleStorageApiRequest(
         config: storageConfig,
         env,
       });
-      const headerBytes = headerRes.ok ? new Uint8Array(await headerRes.arrayBuffer()) : new Uint8Array();
+
+      if (headerRes.status === 404 || headerRes.status === 416) {
+        return jsonResp({ code: 'upload_missing', error: 'Uploaded file was not found in storage.' }, 404, cors);
+      }
+
+      if (!headerRes.ok) {
+        const errorXml = await headerRes.text().catch(() => '');
+        throw new StorageServiceError(
+          formatStorageHttpError('Upload verification request', storageConfig.provider, headerRes.status, errorXml),
+          'metadata_failed',
+          502
+        );
+      }
+
+      const headerBytes = new Uint8Array(await headerRes.arrayBuffer());
+      const contentRangeTotal = parseContentRangeTotalSize(headerRes.headers.get('content-range'));
+      const contentLengthHeader = Number(headerRes.headers.get('content-length') ?? '0');
+      const totalSizeBytes =
+        contentRangeTotal ??
+        (Number.isFinite(contentLengthHeader) && contentLengthHeader > 0
+          ? contentLengthHeader
+          : headerBytes.byteLength);
+      const etagRaw = headerRes.headers.get('etag');
+      const etag = etagRaw ? etagRaw.replace(/^"|"$/g, '') : null;
+
+      if (totalSizeBytes <= 0) {
+        return jsonResp({ code: 'upload_missing', error: 'Uploaded file is empty or missing.' }, 404, cors);
+      }
+
       const ext = extractFileExtension(objectPath);
       const magic = verifyMediaMagicBytes(headerBytes, ext);
 
@@ -517,12 +542,12 @@ export async function handleStorageApiRequest(
           provider: storageConfig.provider,
           category,
           mimeType,
-          sizeBytes: meta.sizeBytes,
-          etag: meta.etag,
+          sizeBytes: totalSizeBytes,
+          etag,
           status: 'active',
         }),
         incrementDailyStorageUsage(supa, {
-          classBOps: 2, // HEAD + 64-byte range check
+          classBOps: 1, // Single ranged GET for size + 64-byte magic check
           originBytes: headerBytes.byteLength,
         }),
       ]);
@@ -536,9 +561,9 @@ export async function handleStorageApiRequest(
             type: category === 'video' ? 'video' : 'audio',
           },
           objectPath,
-          sizeBytes: meta.sizeBytes,
+          sizeBytes: totalSizeBytes,
           mimeType,
-          etag: meta.etag,
+          etag,
           detectedFormat: magic.detected,
         },
         200,
