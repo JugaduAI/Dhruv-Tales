@@ -10,6 +10,7 @@
  *   thumbnails/<storyId>/cover-v<ver>-<rand>.webp
  */
 
+import { validateRangeHeader } from '../mediaProxySecurity.js';
 import {
   IMMUTABLE_MEDIA_CACHE_CONTROL,
   signGcoreCdnUrl,
@@ -212,6 +213,54 @@ export function formatStorageHttpError(
   }
 
   return `${operation} failed on ${provider} (${status})${detailSuffix}.`;
+}
+
+/**
+ * Safely reads at most `maxBytes` from a Response body stream and cancels the
+ * remaining stream immediately — prevents buffering entire video files when an
+ * origin ignores Range headers and responds with HTTP 200.
+ */
+export async function readBoundedPrefixBytes(
+  response: Response,
+  maxBytes: number
+): Promise<Uint8Array> {
+  const limit = Math.max(0, Math.floor(maxBytes));
+  if (limit === 0) {
+    if (response.body) {
+      await response.body.cancel().catch(() => undefined);
+    }
+    return new Uint8Array(0);
+  }
+
+  if (response.body && typeof response.body.getReader === 'function') {
+    const reader = response.body.getReader();
+    const out = new Uint8Array(limit);
+    let offset = 0;
+    try {
+      while (offset < limit) {
+        const { done, value } = await reader.read();
+        if (done || !value) break;
+        const needed = limit - offset;
+        const take = Math.min(needed, value.byteLength);
+        out.set(value.subarray(0, take), offset);
+        offset += take;
+        if (offset >= limit) {
+          break;
+        }
+      }
+    } finally {
+      await reader.cancel().catch(() => undefined);
+      try {
+        reader.releaseLock();
+      } catch {
+        // Ignore if already released
+      }
+    }
+    return offset === limit ? out : out.subarray(0, offset);
+  }
+
+  const full = new Uint8Array(await response.arrayBuffer());
+  return full.byteLength > limit ? full.subarray(0, limit) : full;
 }
 
 function parseListObjectsXml(xml: string): {
@@ -462,7 +511,8 @@ export async function generateUploadUrl(input: {
 }
 
 /**
- * Fetches object metadata using HTTP HEAD (counts as a single Class B transaction on B2).
+ * Fetches object metadata using a short-lived host-only presigned HTTP HEAD URL
+ * (avoids Cloudflare Workers SignedHeaders mismatch issues on Backblaze B2).
  */
 export async function getMediaMetadata(input: {
   objectPath: string;
@@ -475,16 +525,16 @@ export async function getMediaMetadata(input: {
   const objectPath = assertValidKey(input.objectPath);
   const fetchImpl = input.fetchFn ?? fetch;
 
-  const signed = await signS3Request({
+  const presignedHead = await presignS3Url({
     creds,
     method: 'HEAD',
     objectKey: objectPath,
-    payloadHash: EMPTY_PAYLOAD_SHA256,
+    expiresInSec: 120,
   });
 
-  const res = await fetchImpl(signed.url, {
+  const res = await fetchImpl(presignedHead.url, {
     method: 'HEAD',
-    headers: signed.headers,
+    cache: 'no-store',
   });
 
   if (res.status === 404) {
@@ -502,21 +552,24 @@ export async function getMediaMetadata(input: {
   if (!res.ok) {
     let errorXml = '';
     if (res.status === 403) {
-      // HTTP HEAD carries no body; fetch a 1-byte diagnostic probe so B2/S3 XML Code/Message is surfaced
+      // HTTP HEAD carries no body; fetch a 1-byte diagnostic probe via host-only presigned GET
+      // with Range added after signing so B2/S3 XML Code/Message is surfaced reliably.
       try {
-        const probeSigned = await signS3Request({
+        const probePresigned = await presignS3Url({
           creds,
           method: 'GET',
           objectKey: objectPath,
-          headers: { range: 'bytes=0-0' },
-          payloadHash: EMPTY_PAYLOAD_SHA256,
+          expiresInSec: 60,
         });
-        const probeRes = await fetchImpl(probeSigned.url, {
+        const probeRes = await fetchImpl(probePresigned.url, {
           method: 'GET',
-          headers: probeSigned.headers,
+          headers: { Range: 'bytes=0-0' },
+          cache: 'no-store',
         });
         if (!probeRes.ok) {
           errorXml = await probeRes.text().catch(() => '');
+        } else if (probeRes.body) {
+          await probeRes.body.cancel().catch(() => undefined);
         }
       } catch {
         // Best-effort diagnostic only
@@ -543,13 +596,17 @@ export async function getMediaMetadata(input: {
 }
 
 /**
- * Fetches a byte range from private object storage (used for magic-byte validation
- * and HTTP 206 streaming proxy). Never downloads the entire object unnecessarily.
+ * Fetches a byte range from private object storage using a short-lived host-only
+ * presigned GET/HEAD URL. The validated Range header is intentionally attached
+ * AFTER signing so Cloudflare Workers / proxies never trigger SignatureDoesNotMatch
+ * when forwarding requests to Backblaze B2.
  */
 export async function fetchMediaRange(input: {
   objectPath: string;
   rangeHeader?: string;
   method?: 'GET' | 'HEAD';
+  cache?: RequestCache;
+  expiresInSec?: number;
   config?: StorageConfig;
   env?: StorageEnv;
   fetchFn?: typeof fetch;
@@ -558,24 +615,30 @@ export async function fetchMediaRange(input: {
   const creds = assertConfigured(config);
   const objectPath = assertValidKey(input.objectPath);
   const fetchImpl = input.fetchFn ?? fetch;
+  const method = input.method ?? 'GET';
 
-  const extraHeaders: Record<string, string | undefined> = {};
-  if (input.rangeHeader) {
-    extraHeaders.range = input.rangeHeader;
+  const presigned = await presignS3Url({
+    creds,
+    method,
+    objectKey: objectPath,
+    expiresInSec: input.expiresInSec ?? 300,
+  });
+
+  const headers: Record<string, string> = {};
+  const safeRange = input.rangeHeader ? validateRangeHeader(input.rangeHeader) : null;
+  if (safeRange) {
+    headers.Range = safeRange;
   }
 
-  const signed = await signS3Request({
-    creds,
-    method: input.method ?? 'GET',
-    objectKey: objectPath,
-    headers: extraHeaders,
-    payloadHash: EMPTY_PAYLOAD_SHA256,
-  });
+  const init: RequestInit = {
+    method,
+    cache: input.cache ?? 'no-store',
+  };
+  if (Object.keys(headers).length > 0) {
+    init.headers = headers;
+  }
 
-  return fetchImpl(signed.url, {
-    method: input.method ?? 'GET',
-    headers: signed.headers,
-  });
+  return fetchImpl(presigned.url, init);
 }
 
 /**

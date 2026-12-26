@@ -13,12 +13,16 @@ import {
   resolveCdnConfig,
   resolveStorageConfig,
 } from './storageConfig.js';
+import { handleStorageApiRequest } from './storageHandlers.js';
 import {
+  fetchMediaRange,
   formatStorageHttpError,
+  generateUploadUrl,
   getMediaMetadata,
   migrateMedia,
   parseContentRangeTotalSize,
   parseS3ErrorXml,
+  readBoundedPrefixBytes,
 } from './storageService.js';
 import { evaluateAlertLevel, evaluateStorageUsage } from './usageTracker.js';
 
@@ -362,4 +366,316 @@ describe('storage 403 diagnostics & Content-Range parsing', () => {
     assert.deepEqual(calls, ['HEAD', 'GET']);
   });
 });
+
+describe('presigned GET/HEAD Range fix & bounded HTTP 200 verification', () => {
+  const b2Config = resolveStorageConfig({
+    STORAGE_PROVIDER: 'backblaze',
+    STORAGE_ENDPOINT: 'https://s3.us-east-005.backblazeb2.com',
+    STORAGE_REGION: 'us-east-005',
+    STORAGE_BUCKET: 'dhruv-tales-media-2026',
+    STORAGE_ACCESS_KEY: '005testkey12345',
+    STORAGE_SECRET_KEY: 'testsecret123456',
+    STORAGE_FORCE_PATH_STYLE: 'true',
+  });
+
+  it('excludes Range from X-Amz-SignedHeaders on presigned GET and sends Range separately with cache no-store', async () => {
+    let capturedUrl = '';
+    let capturedRange: string | null = null;
+    let capturedCache: RequestCache | undefined;
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      capturedUrl = String(input);
+      const headers = new Headers(init?.headers);
+      capturedRange = headers.get('range');
+      capturedCache = init?.cache;
+      return new Response(new Uint8Array([0x49, 0x44, 0x33, 0x04]), {
+        status: 206,
+        headers: { 'content-range': 'bytes 0-3/1024', 'content-type': 'audio/mpeg' },
+      });
+    };
+
+    const res = await fetchMediaRange({
+      objectPath: 'audio/story-1/ep-1.mp3',
+      rangeHeader: 'bytes=0-63',
+      method: 'GET',
+      cache: 'no-store',
+      config: b2Config,
+      fetchFn: mockFetch,
+    });
+
+    assert.equal(res.status, 206);
+    const parsed = new URL(capturedUrl);
+    assert.equal(parsed.searchParams.get('X-Amz-SignedHeaders'), 'host');
+    assert.equal(parsed.searchParams.get('X-Amz-SignedHeaders')?.includes('range'), false);
+    assert.equal(parsed.searchParams.get('X-Amz-Algorithm'), 'AWS4-HMAC-SHA256');
+    assert.equal(capturedRange, 'bytes=0-63');
+    assert.equal(capturedCache, 'no-store');
+  });
+
+  it('uses host-only presigned HEAD for getMediaMetadata and host-only presigned GET for 403 diagnostic probe', async () => {
+    const captured: Array<{ method: string; signedHeaders: string | null; range: string | null; cache?: RequestCache }> = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = new URL(String(input));
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const headers = new Headers(init?.headers);
+      captured.push({
+        method,
+        signedHeaders: url.searchParams.get('X-Amz-SignedHeaders'),
+        range: headers.get('range'),
+        cache: init?.cache,
+      });
+      if (method === 'HEAD') return new Response(null, { status: 403 });
+      return new Response('<Error><Code>AccessDenied</Code><Message>No read</Message></Error>', { status: 403 });
+    };
+
+    await assert.rejects(() =>
+      getMediaMetadata({ objectPath: 'video/s1/ep-1.mp4', config: b2Config, fetchFn: mockFetch })
+    );
+
+    assert.equal(captured.length, 2);
+    assert.deepEqual(captured[0], { method: 'HEAD', signedHeaders: 'host', range: null, cache: 'no-store' });
+    assert.deepEqual(captured[1], { method: 'GET', signedHeaders: 'host', range: 'bytes=0-0', cache: 'no-store' });
+  });
+
+  it('limits HTTP 200 stream reading to 64 bytes and cancels remaining stream immediately', async () => {
+    let chunksPulled = 0;
+    let cancelled = false;
+    const hugeStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        chunksPulled++;
+        const chunk = new Uint8Array(64).fill(0x41);
+        if (chunksPulled === 1) {
+          chunk[0] = 0x49;
+          chunk[1] = 0x44;
+          chunk[2] = 0x33;
+          chunk[3] = 0x04;
+        }
+        controller.enqueue(chunk);
+        if (chunksPulled >= 1000) controller.close();
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+
+    const response = new Response(hugeStream, {
+      status: 200,
+      headers: { 'content-length': '64000', 'content-type': 'audio/mpeg' },
+    });
+
+    const prefix = await readBoundedPrefixBytes(response, 64);
+    assert.equal(prefix.byteLength, 64);
+    assert.equal(prefix[0], 0x49);
+    assert.equal(prefix[1], 0x44);
+    assert.equal(prefix[2], 0x33);
+    assert.equal(cancelled, true);
+    assert.equal(chunksPulled <= 2, true);
+  });
+
+  it('preserves existing presigned PUT uploads with content-type signed', async () => {
+    const grant = await generateUploadUrl({
+      objectPath: 'video/story-1/ep-1-v1.mp4',
+      contentType: 'video/mp4',
+      config: b2Config,
+    });
+    const parsed = new URL(grant.uploadUrl);
+    assert.equal(parsed.searchParams.get('X-Amz-SignedHeaders'), 'content-type;host');
+    assert.equal(grant.headers['Content-Type'], 'video/mp4');
+    assert.equal(grant.method, 'PUT');
+  });
+
+  it('handles confirm-upload (HTTP 206 & HTTP 200 bounded) and stream seeking via handleStorageApiRequest', async () => {
+    const originalFetch = globalThis.fetch;
+    const creatorUid = '11111111-1111-4111-8111-111111111111';
+    const mp3Header = new Uint8Array(64);
+    mp3Header[0] = 0x49;
+    mp3Header[1] = 0x44;
+    mp3Header[2] = 0x33;
+    mp3Header[3] = 0x04;
+
+    let originMode: '206' | '200' = '206';
+    let lastOriginSignedHeaders: string | null = null;
+    let lastOriginRange: string | null = null;
+    let origin200Cancelled = false;
+
+    globalThis.fetch = (async (input, init) => {
+      const url = new URL(String(input));
+      if (url.hostname === 'mock.supabase.co') {
+        if (url.pathname === '/auth/v1/user') {
+          return new Response(JSON.stringify({ id: creatorUid, email: 'creator@example.com' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (url.pathname === '/rest/v1/profiles') {
+          return new Response(
+            JSON.stringify([{ id: creatorUid, email: 'creator@example.com', role: 'admin', banned: false, is_disabled: false }]),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        if (url.pathname === '/rest/v1/sessions') {
+          return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        if (url.pathname === '/rest/v1/stories') {
+          return new Response(
+            JSON.stringify([{ id: 'story-1', creator_owner_uid: creatorUid }]),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        return new Response(JSON.stringify({}), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+
+      if (url.hostname === 's3.us-east-005.backblazeb2.com') {
+        lastOriginSignedHeaders = url.searchParams.get('X-Amz-SignedHeaders');
+        lastOriginRange = new Headers(init?.headers).get('range');
+        if (originMode === '200') {
+          let pulls = 0;
+          const stream = new ReadableStream<Uint8Array>({
+            pull(controller) {
+              pulls++;
+              controller.enqueue(pulls === 1 ? mp3Header : new Uint8Array(64).fill(0x22));
+              if (pulls >= 50) controller.close();
+            },
+            cancel() {
+              origin200Cancelled = true;
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { 'content-length': '5242880', 'content-type': 'audio/mpeg', etag: '"etag-200"' },
+          });
+        }
+
+        if (lastOriginRange === 'bytes=100-199') {
+          return new Response(new Uint8Array(100).fill(0x55), {
+            status: 206,
+            headers: {
+              'content-range': 'bytes 100-199/2048',
+              'content-length': '100',
+              'content-type': 'audio/mpeg',
+              etag: '"etag-seek"',
+            },
+          });
+        }
+
+        return new Response(mp3Header, {
+          status: 206,
+          headers: {
+            'content-range': 'bytes 0-63/2048',
+            'content-length': '64',
+            'content-type': 'audio/mpeg',
+            etag: '"etag-206"',
+          },
+        });
+      }
+
+      throw new Error(`Unexpected fetch URL: ${url.toString()}`);
+    }) as typeof fetch;
+
+    try {
+      const testEnv = {
+        SUPABASE_URL: 'https://mock.supabase.co',
+        SUPABASE_SERVICE_ROLE_KEY: 'service-role-key-1234567890',
+        MEDIA_SIGNING_SECRET: 'media-signing-secret-1234567890',
+        STORAGE_PROVIDER: 'backblaze',
+        STORAGE_ENDPOINT: 'https://s3.us-east-005.backblazeb2.com',
+        STORAGE_REGION: 'us-east-005',
+        STORAGE_BUCKET: 'dhruv-tales-media-2026',
+        STORAGE_ACCESS_KEY: '005testkey12345',
+        STORAGE_SECRET_KEY: 'testsecret123456',
+        STORAGE_FORCE_PATH_STYLE: 'true',
+      };
+
+      // A) confirm-upload HTTP 206 verification
+      const confirm206 = await handleStorageApiRequest(
+        'confirm-upload',
+        new Request('https://tales.example.com/api/storage/confirm-upload', {
+          method: 'POST',
+          headers: {
+            Authorization: 'Bearer mock-jwt',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            storyId: 'story-1',
+            episodeId: 'ep-1',
+            objectPath: 'audio/story-1/ep-1-v1.mp3',
+          }),
+        }),
+        new URL('https://tales.example.com/api/storage/confirm-upload'),
+        testEnv,
+        {}
+      );
+      assert.equal(confirm206.status, 200);
+      const confirm206Body = (await confirm206.json()) as { ok: boolean; sizeBytes: number; detectedFormat: string };
+      assert.equal(confirm206Body.ok, true);
+      assert.equal(confirm206Body.sizeBytes, 2048);
+      assert.equal(confirm206Body.detectedFormat, 'mp3-id3');
+      assert.equal(lastOriginSignedHeaders, 'host');
+      assert.equal(lastOriginRange, 'bytes=0-63');
+
+      // B) confirm-upload HTTP 200 fallback cancels remaining stream safely
+      originMode = '200';
+      const confirm200 = await handleStorageApiRequest(
+        'confirm-upload',
+        new Request('https://tales.example.com/api/storage/confirm-upload', {
+          method: 'POST',
+          headers: {
+            Authorization: 'Bearer mock-jwt',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            storyId: 'story-1',
+            episodeId: 'ep-1',
+            objectPath: 'audio/story-1/ep-1-v2.mp3',
+          }),
+        }),
+        new URL('https://tales.example.com/api/storage/confirm-upload'),
+        testEnv,
+        {}
+      );
+      assert.equal(confirm200.status, 200);
+      const confirm200Body = (await confirm200.json()) as { ok: boolean; sizeBytes: number };
+      assert.equal(confirm200Body.ok, true);
+      assert.equal(confirm200Body.sizeBytes, 5242880);
+      assert.equal(origin200Cancelled, true);
+      assert.equal(lastOriginSignedHeaders, 'host');
+
+      // C) Audio/video seeking via /api/storage/stream with Range: bytes=100-199
+      originMode = '206';
+      const previewUrlRes = await handleStorageApiRequest(
+        'playback-url',
+        new Request('https://tales.example.com/api/storage/playback-url', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ objectPath: 'demos/story-1/ep-1-v1.mp3' }),
+        }),
+        new URL('https://tales.example.com/api/storage/playback-url'),
+        testEnv,
+        {}
+      );
+      assert.equal(previewUrlRes.status, 200);
+      const previewBody = (await previewUrlRes.json()) as { url: string };
+      const streamUrl = new URL(previewBody.url, 'https://tales.example.com');
+
+      const seekRes = await handleStorageApiRequest(
+        'stream',
+        new Request(streamUrl.toString(), {
+          method: 'GET',
+          headers: { Range: 'bytes=100-199' },
+        }),
+        streamUrl,
+        testEnv,
+        {}
+      );
+      assert.equal(seekRes.status, 206);
+      assert.equal(seekRes.headers.get('content-range'), 'bytes 100-199/2048');
+      assert.equal(seekRes.headers.get('accept-ranges'), 'bytes');
+      assert.equal(lastOriginSignedHeaders, 'host');
+      assert.equal(lastOriginRange, 'bytes=100-199');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
+
 

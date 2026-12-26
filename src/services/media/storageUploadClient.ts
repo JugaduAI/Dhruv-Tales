@@ -165,10 +165,42 @@ function putFileWithProgress(
   });
 }
 
+const PENDING_CONFIRM_TTL_MS = 30 * 60 * 1000;
+const pendingConfirmUploads = new Map<string, { objectPath: string; expiresAt: number }>();
+
+function buildPendingUploadKey(input: {
+  file: File;
+  storyId: string;
+  episodeId?: string;
+  category: StorageUploadCategory;
+  purpose: StorageUploadPurpose;
+}): string {
+  return [
+    input.storyId,
+    input.episodeId ?? '',
+    input.category,
+    input.purpose,
+    input.file.name,
+    input.file.size,
+    input.file.lastModified,
+  ].join(':');
+}
+
+function getPendingUploadPath(key: string): string | null {
+  const entry = pendingConfirmUploads.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    pendingConfirmUploads.delete(key);
+    return null;
+  }
+  return entry.objectPath;
+}
+
 /**
  * Direct browser-to-storage upload using temporary SigV4 presigned PUT URLs.
- * Includes validation, real byte progress, automatic retries, and server-side
- * magic-byte content verification before returning the relative object path.
+ * Includes validation, real byte progress, automatic retries, duplicate-upload
+ * prevention (retrying confirmation with the original objectPath), and
+ * server-side magic-byte content verification.
  */
 export async function uploadMediaDirectToStorage(input: {
   file: File;
@@ -184,64 +216,86 @@ export async function uploadMediaDirectToStorage(input: {
     throw new Error(validation.error);
   }
 
-  input.onProgress?.({
-    loadedBytes: 0,
-    totalBytes: input.file.size,
-    percent: 2,
-    stage: 'requesting_url',
+  const purpose = input.purpose ?? 'episode';
+  const pendingKey = buildPendingUploadKey({
+    file: input.file,
+    storyId: input.storyId,
+    episodeId: input.episodeId,
+    category: input.category,
+    purpose,
   });
 
-  const grantRes = await fetchApiJson<{
-    ok?: boolean;
-    objectPath?: string;
-    uploadUrl?: string;
-    headers?: Record<string, string>;
-    contentType?: string;
-    error?: string;
-  }>('/api/storage/upload-url', {
-    method: 'POST',
-    body: JSON.stringify({
-      storyId: input.storyId,
-      episodeId: input.episodeId,
-      fileName: input.file.name,
-      contentType: input.file.type || undefined,
-      sizeBytes: input.file.size,
-      category: input.category,
-      purpose: input.purpose ?? 'episode',
-    }),
-  });
+  // If this exact file already completed direct PUT and only confirmation failed,
+  // reuse the original authorized objectPath to prevent duplicate uploads.
+  let objectPath = getPendingUploadPath(pendingKey);
 
-  if (!grantRes.ok || !grantRes.data?.uploadUrl || !grantRes.data?.objectPath) {
-    throw new Error(grantRes.error || grantRes.data?.error || 'Could not obtain upload URL.');
-  }
+  if (!objectPath) {
+    input.onProgress?.({
+      loadedBytes: 0,
+      totalBytes: input.file.size,
+      percent: 2,
+      stage: 'requesting_url',
+    });
 
-  const { uploadUrl, objectPath, headers = {} } = grantRes.data;
-  const maxRetries = Math.min(3, Math.max(1, input.maxRetries ?? 3));
-  let lastErr: Error | null = null;
+    const grantRes = await fetchApiJson<{
+      ok?: boolean;
+      objectPath?: string;
+      uploadUrl?: string;
+      headers?: Record<string, string>;
+      contentType?: string;
+      error?: string;
+    }>('/api/storage/upload-url', {
+      method: 'POST',
+      body: JSON.stringify({
+        storyId: input.storyId,
+        episodeId: input.episodeId,
+        fileName: input.file.name,
+        contentType: input.file.type || undefined,
+        sizeBytes: input.file.size,
+        category: input.category,
+        purpose,
+      }),
+    });
 
-  for (let attempt = 1; attempt <= maxRetries; attempt++) {
-    try {
-      await putFileWithProgress(uploadUrl, input.file, headers, (loaded, total) => {
-        const pct = total > 0 ? Math.min(95, Math.max(5, Math.round((loaded / total) * 90) + 5)) : 50;
-        input.onProgress?.({
-          loadedBytes: loaded,
-          totalBytes: total,
-          percent: pct,
-          stage: 'uploading',
+    if (!grantRes.ok || !grantRes.data?.uploadUrl || !grantRes.data?.objectPath) {
+      throw new Error(grantRes.error || grantRes.data?.error || 'Could not obtain upload URL.');
+    }
+
+    const { uploadUrl, headers = {} } = grantRes.data;
+    const allocatedPath = grantRes.data.objectPath;
+    const maxRetries = Math.min(3, Math.max(1, input.maxRetries ?? 3));
+    let lastErr: Error | null = null;
+
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+      try {
+        await putFileWithProgress(uploadUrl, input.file, headers, (loaded, total) => {
+          const pct = total > 0 ? Math.min(95, Math.max(5, Math.round((loaded / total) * 90) + 5)) : 50;
+          input.onProgress?.({
+            loadedBytes: loaded,
+            totalBytes: total,
+            percent: pct,
+            stage: 'uploading',
+          });
         });
-      });
-      lastErr = null;
-      break;
-    } catch (err) {
-      lastErr = err instanceof Error ? err : new Error('Upload failed.');
-      if (attempt < maxRetries) {
-        await new Promise((r) => setTimeout(r, 800 * attempt));
+        lastErr = null;
+        break;
+      } catch (err) {
+        lastErr = err instanceof Error ? err : new Error('Upload failed.');
+        if (attempt < maxRetries) {
+          await new Promise((r) => setTimeout(r, 800 * attempt));
+        }
       }
     }
-  }
 
-  if (lastErr) {
-    throw lastErr;
+    if (lastErr) {
+      throw lastErr;
+    }
+
+    objectPath = allocatedPath;
+    pendingConfirmUploads.set(pendingKey, {
+      objectPath,
+      expiresAt: Date.now() + PENDING_CONFIRM_TTL_MS,
+    });
   }
 
   input.onProgress?.({
@@ -258,6 +312,7 @@ export async function uploadMediaDirectToStorage(input: {
     sizeBytes?: number;
     mimeType?: string;
     detectedFormat?: string;
+    code?: string;
     error?: string;
   }>('/api/storage/confirm-upload', {
     method: 'POST',
@@ -269,10 +324,24 @@ export async function uploadMediaDirectToStorage(input: {
   });
 
   if (!confirmRes.ok || !confirmRes.data?.mediaRef || !confirmRes.data?.objectPath) {
+    // Only clear the cached upload path if the object is genuinely missing or invalid content
+    // (the server deletes invalid content). Keep it on transient/verification failures so Retry
+    // re-verifies the original objectPath without re-uploading bytes.
+    if (
+      confirmRes.status === 404 ||
+      confirmRes.code === 'upload_missing' ||
+      confirmRes.data?.code === 'upload_missing' ||
+      confirmRes.code === 'invalid_media_content' ||
+      confirmRes.data?.code === 'invalid_media_content'
+    ) {
+      pendingConfirmUploads.delete(pendingKey);
+    }
     throw new Error(
       confirmRes.error || confirmRes.data?.error || 'Uploaded media failed content verification.'
     );
   }
+
+  pendingConfirmUploads.delete(pendingKey);
 
   input.onProgress?.({
     loadedBytes: input.file.size,

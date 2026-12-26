@@ -47,6 +47,7 @@ import {
   generateUploadUrl,
   migrateMedia,
   parseContentRangeTotalSize,
+  readBoundedPrefixBytes,
   StorageServiceError,
 } from './storageService.js';
 import {
@@ -476,12 +477,13 @@ export async function handleStorageApiRequest(
         return jsonResp({ code: 'forbidden', error: 'Not authorized to confirm uploads for this story.' }, 403, cors);
       }
 
-      // Single ranged GET retrieves size (Content-Range), ETag, and first 64 magic bytes
-      // — halves Backblaze B2 Class B transactions and surfaces real XML error codes on 403.
+      // Single ranged GET via host-only presigned URL (Range attached after signing)
+      // retrieves size (Content-Range), ETag, and first 64 magic bytes safely.
       const headerRes = await fetchMediaRange({
         objectPath,
         rangeHeader: 'bytes=0-63',
         method: 'GET',
+        cache: 'no-store',
         config: storageConfig,
         env,
       });
@@ -499,18 +501,34 @@ export async function handleStorageApiRequest(
         );
       }
 
-      const headerBytes = new Uint8Array(await headerRes.arrayBuffer());
-      const contentRangeTotal = parseContentRangeTotalSize(headerRes.headers.get('content-range'));
+      const contentRangeTotal =
+        headerRes.status === 206
+          ? parseContentRangeTotalSize(headerRes.headers.get('content-range'))
+          : null;
       const contentLengthHeader = Number(headerRes.headers.get('content-length') ?? '0');
+
+      // Always limit body reading to 64 bytes and cancel remaining stream immediately
+      // so an HTTP 200 fallback never buffers an entire audio/video file in memory.
+      const headerBytes = await readBoundedPrefixBytes(headerRes, 64);
+
       const totalSizeBytes =
-        contentRangeTotal ??
-        (Number.isFinite(contentLengthHeader) && contentLengthHeader > 0
-          ? contentLengthHeader
-          : headerBytes.byteLength);
+        headerRes.status === 206
+          ? contentRangeTotal ?? 0
+          : Number.isFinite(contentLengthHeader) && contentLengthHeader > 0
+            ? contentLengthHeader
+            : headerBytes.byteLength;
       const etagRaw = headerRes.headers.get('etag');
       const etag = etagRaw ? etagRaw.replace(/^"|"$/g, '') : null;
 
-      if (totalSizeBytes <= 0) {
+      if (headerRes.status === 206 && contentRangeTotal === null) {
+        throw new StorageServiceError(
+          'Upload verification received HTTP 206 without a valid Content-Range header.',
+          'metadata_failed',
+          502
+        );
+      }
+
+      if (totalSizeBytes <= 0 || headerBytes.byteLength <= 0) {
         return jsonResp({ code: 'upload_missing', error: 'Uploaded file is empty or missing.' }, 404, cors);
       }
 
