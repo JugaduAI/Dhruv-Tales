@@ -3,6 +3,26 @@
   "main": "./worker.ts",
   "compatibility_date": "2026-01-01",
   "keep_vars": true,
+  "vars": {
+    "CDN_BASE_URL": "https://dhruv-tales.gcorecdn.com",
+    "CDN_ORIGIN_SHIELD_ENABLED": "true",
+    "CDN_ORIGIN_SHIELD_LOCATION": "dc3",
+    "CDN_PROVIDER": "gcore",
+    "CDN_SIGNED_URL_TTL_SEC": "1800",
+    "DAILY_CLASS_B_LIMIT": "2500",
+    "DAILY_CLASS_C_LIMIT": "2500",
+    "DAILY_ORIGIN_BANDWIDTH_LIMIT_BYTES": "1000000000",
+    "MONTHLY_CDN_BANDWIDTH_LIMIT_BYTES": "1000000000000",
+    "MONTHLY_CDN_REQUESTS_LIMIT": "1000000000",
+    "STORAGE_BUCKET": "dhruv-tales-media-2026",
+    "STORAGE_ENDPOINT": "https://s3.us-east-005.backblazeb2.com",
+    "STORAGE_ENFORCE_HARD_LIMITS": "true",
+    "STORAGE_FORCE_PATH_STYLE": "true",
+    "STORAGE_HARD_STOP_PERCENT": "95",
+    "STORAGE_LIMIT_BYTES": "10000000000",
+    "STORAGE_PROVIDER": "backblaze",
+    "STORAGE_REGION": "us-east-005"
+  },
   "observability": {
     "enabled": true
   },
