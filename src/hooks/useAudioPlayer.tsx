@@ -27,6 +27,10 @@ import {
   type MediaPlaybackResolution,
 } from '../services/media';
 import {
+  isMediaRefUnavailable,
+  MEDIA_UNAVAILABLE_MESSAGE,
+} from '../utils/mediaAvailability';
+import {
   AUTOPLAY_COUNTDOWN_SEC,
   shouldShowAutoPlayCountdown,
 } from '../utils/retentionLogic';
@@ -437,6 +441,26 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
       audioElRef.current?.pause();
       videoElRef.current?.pause();
 
+      if (isMediaRefUnavailable(mediaRef)) {
+        fallbackCandidatesRef.current = [];
+        candidateIdxRef.current = 0;
+        pendingHandoffRef.current = null;
+        mediaExpiresAtRef.current = null;
+        setActiveVideoUrl(null);
+        audioElRef.current?.removeAttribute('src');
+        videoElRef.current?.removeAttribute('src');
+        setActiveFormat(targetFormat);
+        activeFormatRef.current = targetFormat;
+        setIsLoadingMedia(false);
+        setIsPlaying(false);
+        if (targetFormat === 'video') {
+          setVideoError(MEDIA_UNAVAILABLE_MESSAGE);
+        } else {
+          setErrorMessage(MEDIA_UNAVAILABLE_MESSAGE);
+        }
+        return;
+      }
+
       const provider = getMediaProvider(mediaRef.provider);
       const resolution = await provider.getPlaybackUrl(mediaRef, profile, episode);
       setMediaResolution(resolution);
@@ -533,9 +557,7 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
       const el = getActiveMediaElement();
       const currentUrl = el?.getAttribute('src') ?? el?.src ?? '';
       const isSignedStream =
-        activeRef.provider === 'drive' ||
         activeRef.provider === 's3' ||
-        currentUrl.includes('/api/media/stream') ||
         currentUrl.includes('/api/media/proxy') ||
         currentUrl.includes('/api/storage/stream');
       if (!isSignedStream) return false;
@@ -1214,7 +1236,7 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
         // If a short-lived server-signed stream/proxy token expired mid-playback, transparently re-authorize once
         const currentSrc = el.getAttribute('src') ?? el.src ?? '';
         const isSignedProxyUrl =
-          currentSrc.includes('/api/media/stream') || currentSrc.includes('/api/media/proxy');
+          currentSrc.includes('/api/storage/stream') || currentSrc.includes('/api/media/proxy');
         const likelyTokenExpiry = isSignedUrlExpiringSoon(60_000) || el.readyState >= 1;
         if (
           isSignedProxyUrl &&
@@ -1239,11 +1261,11 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
         setIsPlaying(false);
         if (format === 'video') {
           setVideoError(
-            'Unable to load the video stream right now. Verify the Drive folder is shared with your Service Account as Viewer or switch to Audio.'
+            'Unable to load the video stream right now. Please try again or switch to Audio.'
           );
         } else {
           setErrorMessage(
-            'Unable to load this episode audio right now. Verify the Drive folder is shared with your Service Account as Viewer in Creator Studio.'
+            'Unable to load this episode audio right now. Verify the media file is uploaded in Creator Studio and try again.'
           );
         }
       };

@@ -46,7 +46,7 @@ test('resolveDomainAction extracts action from Vercel req.query.action or req.ur
   assert.equal(resolveDomainAction('coins', ['Unlock'], '/api/coins/unlock'), 'unlock');
   assert.equal(resolveDomainAction('media', undefined, '/api/media/proxy-token?foo=1'), 'proxy-token');
   assert.equal(resolveDomainAction('media', undefined, '/api/media/nested/path'), '');
-  assert.equal(resolveDomainAction('drive', undefined, '/api/other/browse'), '');
+  assert.equal(resolveDomainAction('storage', undefined, '/api/other/browse'), '');
 });
 
 test('createDomainDispatcher dispatches valid routes and blocks unknown or prototype keys', async () => {

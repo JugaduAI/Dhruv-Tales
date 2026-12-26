@@ -1,7 +1,6 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { applyCorsHeaders } from '../_lib/cors.js';
 import {
-  extractDriveIdStrict,
   isSafePublicMediaUrl,
   normalizeUpstreamMediaUrl,
   sanitizeMediaContentType,
@@ -45,22 +44,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     res.status(400).json({
       code: 'invalid_request',
       error: 'Provide valid mediaId and format ("audio" or "video").',
-    });
-    return;
-  }
-
-  const driveId = extractDriveIdStrict(rawMediaId);
-  if (driveId) {
-    const { token, expiresAt } = createProxyStreamToken({
-      kind: 'drive',
-      target: driveId,
-      format,
-    });
-    res.status(200).json({
-      url: `/api/media/proxy?token=${encodeURIComponent(token)}`,
-      expiresAt,
-      format,
-      mimeType: format === 'video' ? 'video/mp4' : 'audio/mpeg',
     });
     return;
   }

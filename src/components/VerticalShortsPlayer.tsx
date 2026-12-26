@@ -948,14 +948,16 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
                       <AlertCircle className="w-8 h-8 text-rose-400 mx-auto" aria-hidden="true" />
                       <p className="text-xs text-[#D6D2C9] leading-relaxed">{videoError}</p>
                       <div className="flex flex-wrap items-center justify-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => void retryVideoLoad()}
-                          className="min-h-[44px] px-4 rounded-xl bg-[#E5A93C] text-[#0B0B0E] text-xs font-semibold inline-flex items-center gap-1.5"
-                        >
-                          <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
-                          Retry
-                        </button>
+                        {!videoError.toLowerCase().includes('media unavailable') && (
+                          <button
+                            type="button"
+                            onClick={() => void retryVideoLoad()}
+                            className="min-h-[44px] px-4 rounded-xl bg-[#E5A93C] text-[#0B0B0E] text-xs font-semibold inline-flex items-center gap-1.5"
+                          >
+                            <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                            Retry
+                          </button>
+                        )}
                         {canSwitchFormat && (
                           <button
                             type="button"

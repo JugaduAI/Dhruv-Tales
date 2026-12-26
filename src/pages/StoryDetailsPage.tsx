@@ -30,6 +30,10 @@ import {
   resolveEffectiveEpisodePrice,
 } from '../services/access/episodeAccess';
 import { getEpisodeFormats } from '../services/interactive/storyGraph';
+import {
+  isEpisodeMediaUnavailable,
+  MEDIA_UNAVAILABLE_SHORT,
+} from '../utils/mediaAvailability';
 import type { Episode } from '../types';
 
 export const StoryDetailsPage: React.FC = () => {
@@ -181,6 +185,16 @@ export const StoryDetailsPage: React.FC = () => {
 
   const handleEpisodeClick = async (ep: Episode) => {
     setFeedbackMsg(null);
+    if (isEpisodeMediaUnavailable(ep)) {
+      setFeedbackMsg({
+        type: 'info',
+        text:
+          lang === 'hi'
+            ? 'मीडिया उपलब्ध नहीं है। क्रिएटर स्टूडियो से इस एपिसोड की नई फ़ाइल अपलोड की जाएगी।'
+            : 'Media unavailable for this episode. Your unlocks and progress are preserved.',
+      });
+      return;
+    }
     if (currentEpisode?.id === ep.id) {
       await togglePlayPause();
       return;
@@ -201,13 +215,17 @@ export const StoryDetailsPage: React.FC = () => {
     setUnlockModalEpisode(ep);
   };
 
+  const primaryTargetEp =
+    (latestStoryProgress &&
+      storyEpisodes.find((e) => e.id === latestStoryProgress.episodeId)) ||
+    storyEpisodes[0];
+  const primaryTargetUnavailable = primaryTargetEp
+    ? isEpisodeMediaUnavailable(primaryTargetEp)
+    : false;
+
   const handlePrimaryPlay = () => {
-    const targetEp =
-      (latestStoryProgress &&
-        storyEpisodes.find((e) => e.id === latestStoryProgress.episodeId)) ||
-      storyEpisodes[0];
-    if (targetEp) {
-      void handleEpisodeClick(targetEp);
+    if (primaryTargetEp && !primaryTargetUnavailable) {
+      void handleEpisodeClick(primaryTargetEp);
     }
   };
 
@@ -281,12 +299,23 @@ export const StoryDetailsPage: React.FC = () => {
             <button
               type="button"
               onClick={handlePrimaryPlay}
-              className="min-h-[46px] px-6 rounded-xl bg-[#E5A93C] text-[#0B0B0E] text-sm font-semibold hover:bg-[#F3C669] transition-colors inline-flex items-center gap-2 whitespace-nowrap"
+              disabled={!primaryTargetEp || primaryTargetUnavailable}
+              className={
+                !primaryTargetEp || primaryTargetUnavailable
+                  ? 'min-h-[46px] px-6 rounded-xl bg-[#1C1C22] border border-[#E5A93C]/25 text-[#E5A93C]/80 text-sm font-medium cursor-not-allowed inline-flex items-center gap-2 whitespace-nowrap'
+                  : 'min-h-[46px] px-6 rounded-xl bg-[#E5A93C] text-[#0B0B0E] text-sm font-semibold hover:bg-[#F3C669] transition-colors inline-flex items-center gap-2 whitespace-nowrap'
+              }
             >
-              <Play className="w-4 h-4 fill-current" aria-hidden="true" />
-              {latestStoryProgress
-                ? `${t('story.resumeEpisode')} ${latestStoryProgress.episodeNumber}`
-                : t('story.playFirst')}
+              {primaryTargetUnavailable ? (
+                MEDIA_UNAVAILABLE_SHORT
+              ) : (
+                <>
+                  <Play className="w-4 h-4 fill-current" aria-hidden="true" />
+                  {latestStoryProgress
+                    ? `${t('story.resumeEpisode')} ${latestStoryProgress.episodeNumber}`
+                    : t('story.playFirst')}
+                </>
+              )}
             </button>
 
             <button
@@ -421,6 +450,7 @@ export const StoryDetailsPage: React.FC = () => {
                 ? Math.min(100, Math.round((epProgress.positionSec / epProgress.durationSec) * 100))
                 : 0;
             const isActive = currentEpisode?.id === ep.id;
+            const epUnavailable = isEpisodeMediaUnavailable(ep);
             const epTitle = lang === 'hi' ? ep.titleHi : ep.title;
             const epDesc = lang === 'hi' ? ep.descriptionHi : ep.description;
 
@@ -539,7 +569,14 @@ export const StoryDetailsPage: React.FC = () => {
                     <MessageCircle className="w-4 h-4" aria-hidden="true" />
                   </button>
 
-                  {access.allowed ? (
+                  {epUnavailable ? (
+                    <span
+                      data-testid={`episode-unavailable-badge-${ep.episodeNumber}`}
+                      className="min-h-[44px] px-4 rounded-xl bg-amber-500/10 border border-amber-400/30 text-amber-200 text-xs font-medium inline-flex items-center whitespace-nowrap"
+                    >
+                      {lang === 'hi' ? 'मीडिया उपलब्ध नहीं' : MEDIA_UNAVAILABLE_SHORT}
+                    </span>
+                  ) : access.allowed ? (
                     <button
                       type="button"
                       data-testid={`episode-play-btn-${ep.episodeNumber}`}

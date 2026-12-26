@@ -1,5 +1,3 @@
-const DRIVE_FILE_ID_REGEX = /^[a-zA-Z0-9_-]{10,120}$/;
-
 const AUDIO_MIME_BY_EXT: Record<string, string> = {
   mp3: 'audio/mpeg',
   m4a: 'audio/mp4',
@@ -31,53 +29,6 @@ const VIDEO_MIME_BY_EXT: Record<string, string> = {
   flv: 'video/x-flv',
   m3u8: 'application/vnd.apple.mpegurl',
 };
-
-export function isValidDriveFileId(rawId: string | null | undefined): boolean {
-  if (!rawId || typeof rawId !== 'string') return false;
-  return DRIVE_FILE_ID_REGEX.test(rawId.trim());
-}
-
-export function extractDriveIdStrict(input: string | null | undefined): string | null {
-  if (!input || typeof input !== 'string') return null;
-  const trimmed = input.trim();
-  if (!trimmed) return null;
-
-  if (isValidDriveFileId(trimmed)) {
-    return trimmed;
-  }
-
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    return null;
-  }
-
-  const host = parsed.hostname.toLowerCase();
-  if (
-    host !== 'drive.google.com' &&
-    host !== 'docs.google.com' &&
-    host !== 'drive.usercontent.google.com'
-  ) {
-    return null;
-  }
-
-  if (parsed.pathname.includes('/folders/')) {
-    return null;
-  }
-
-  const fileMatch = parsed.pathname.match(/\/file\/d\/([a-zA-Z0-9_-]{10,120})(?:\/|$)/);
-  if (fileMatch?.[1] && isValidDriveFileId(fileMatch[1])) {
-    return fileMatch[1];
-  }
-
-  const qId = parsed.searchParams.get('id')?.trim();
-  if (qId && isValidDriveFileId(qId)) {
-    return qId;
-  }
-
-  return null;
-}
 
 function isPrivateOrBlockedHostname(hostname: string): boolean {
   const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
@@ -195,65 +146,6 @@ export function normalizeUpstreamMediaUrl(rawUrl: string): string {
   } catch {
     return rawUrl;
   }
-}
-
-export function buildDriveDownloadUrl(fileId: string): string {
-  return `https://drive.usercontent.google.com/download?id=${encodeURIComponent(fileId)}&export=download&confirm=t`;
-}
-
-/**
- * If Google Drive returns a large-file HTML virus-scan confirmation page instead of raw bytes,
- * extracts the confirmation action URL + hidden inputs so the proxy can follow it server-side.
- */
-export function parseDriveConfirmFormUrl(html: string, fallbackFileId: string): string | null {
-  if (!html || !/<form/i.test(html)) return null;
-
-  const actionMatch = html.match(/<form[^>]+action=["']([^"']+)["']/i);
-  const rawAction = actionMatch?.[1]?.replace(/&amp;/g, '&');
-  const baseUrl = rawAction
-    ? rawAction.startsWith('http')
-      ? rawAction
-      : `https://drive.usercontent.google.com${rawAction.startsWith('/') ? '' : '/'}${rawAction}`
-    : 'https://drive.usercontent.google.com/download';
-
-  let url: URL;
-  try {
-    url = new URL(baseUrl);
-  } catch {
-    return null;
-  }
-
-  if (
-    url.protocol !== 'https:' ||
-    (!url.hostname.endsWith('.google.com') && url.hostname !== 'google.com')
-  ) {
-    return null;
-  }
-
-  const inputRegex = /<input[^>]+type=["']hidden["'][^>]*>/gi;
-  let match: RegExpExecArray | null;
-  let foundParams = false;
-  while ((match = inputRegex.exec(html)) !== null) {
-    const tag = match[0];
-    const nameMatch = tag.match(/name=["']([^"']+)["']/i);
-    const valMatch = tag.match(/value=["']([^"']*)["']/i);
-    if (nameMatch?.[1]) {
-      url.searchParams.set(nameMatch[1], valMatch?.[1] ?? '');
-      foundParams = true;
-    }
-  }
-
-  if (!url.searchParams.has('id')) {
-    url.searchParams.set('id', fallbackFileId);
-  }
-  if (!url.searchParams.has('export')) {
-    url.searchParams.set('export', 'download');
-  }
-  if (!url.searchParams.has('confirm')) {
-    url.searchParams.set('confirm', 't');
-  }
-
-  return foundParams || rawAction ? url.toString() : null;
 }
 
 /**

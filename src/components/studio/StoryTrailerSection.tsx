@@ -3,7 +3,6 @@ import {
   CheckCircle2,
   Clapperboard,
   Film,
-  FolderOpen,
   Loader2,
   Mic,
   Play,
@@ -11,14 +10,9 @@ import {
   Trash2,
 } from 'lucide-react';
 import { MinimalTrailerPopup } from '../MinimalTrailerPopup';
-import { DriveFolderPicker } from './DriveFolderPicker';
 import { StorageUploadButton } from './StorageUploadButton';
 import { useLanguage } from '../../hooks/useLanguage';
-import { resolveCreatorMediaInput } from '../../services/media';
-import {
-  resolveDrivePathWithServiceAccount,
-  type DriveBrowseFileItem,
-} from '../../services/media/drivePathClient';
+import { normalizeDirectMediaUrl } from '../../services/media';
 import {
   getEpisodeDemoReel,
   getEpisodeDemoReelsForStory,
@@ -28,6 +22,10 @@ import {
   saveEpisodeDemoReel,
   saveStoryTrailer,
 } from '../../services/media/trailerStore';
+import {
+  isMediaRefUnavailable,
+  MEDIA_UNAVAILABLE_SHORT,
+} from '../../utils/mediaAvailability';
 import type {
   Episode,
   EpisodeDemoReelRecord,
@@ -61,14 +59,10 @@ export const StoryTrailerSection: React.FC<StoryTrailerSectionProps> = ({
   const [audioInput, setAudioInput] = useState('');
   const [videoRef, setVideoRef] = useState<MediaRef | null>(null);
   const [audioRef, setAudioRef] = useState<MediaRef | null>(null);
-  const [probingSlot, setProbingSlot] = useState<'video' | 'audio' | null>(null);
   const [slotNotice, setSlotNotice] = useState<{
     video?: string;
     audio?: string;
   }>({});
-  const [drivePickerSlot, setDrivePickerSlot] = useState<
-    'audio' | 'video' | 'ep-audio' | 'ep-video' | null
-  >(null);
   const [saving, setSaving] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [previewEpisodeReel, setPreviewEpisodeReel] = useState<{
@@ -116,8 +110,8 @@ export const StoryTrailerSection: React.FC<StoryTrailerSectionProps> = ({
       (selectedStory.trailerMediaRef?.type === 'audio' ? selectedStory.trailerMediaRef : null);
     setVideoRef(initialVideo ?? null);
     setAudioRef(initialAudio ?? null);
-    setVideoInput(initialVideo?.id ?? '');
-    setAudioInput(initialAudio?.id ?? '');
+    setVideoInput(initialVideo && !isMediaRefUnavailable(initialVideo) ? initialVideo.id : '');
+    setAudioInput(initialAudio && !isMediaRefUnavailable(initialAudio) ? initialAudio.id : '');
     setSlotNotice({});
 
     const reels = getEpisodeDemoReelsForStory(selectedStory.id);
@@ -142,8 +136,12 @@ export const StoryTrailerSection: React.FC<StoryTrailerSectionProps> = ({
     setEpReelTitle(existing?.title ?? '');
     setEpVideoRef(existing?.videoRef ?? null);
     setEpAudioRef(existing?.audioRef ?? null);
-    setEpVideoInput(existing?.videoRef?.id ?? '');
-    setEpAudioInput(existing?.audioRef?.id ?? '');
+    setEpVideoInput(
+      existing?.videoRef && !isMediaRefUnavailable(existing.videoRef) ? existing.videoRef.id : ''
+    );
+    setEpAudioInput(
+      existing?.audioRef && !isMediaRefUnavailable(existing.audioRef) ? existing.audioRef.id : ''
+    );
   }, [selectedEpId, selectedStory]);
 
   const resolveMediaInput = async (
@@ -153,77 +151,28 @@ export const StoryTrailerSection: React.FC<StoryTrailerSectionProps> = ({
     const trimmed = rawValue.trim();
     if (!trimmed) return null;
 
-    // 0. Provider-independent relative S3/B2 object path (e.g. trailers/story-id/file.mp4)
-    if (/^(audio|video|trailers|demos|thumbnails)\/[a-zA-Z0-9._-]+\/[a-zA-Z0-9._/-]+$/.test(trimmed) && !trimmed.includes('..')) {
+    // 1. Provider-independent relative S3/B2 object path (e.g. trailers/story-id/file.mp4)
+    if (
+      /^(audio|video|trailers|demos|thumbnails)\/[a-zA-Z0-9._-]+\/[a-zA-Z0-9._/-]+$/.test(
+        trimmed
+      ) &&
+      !trimmed.includes('..')
+    ) {
       return { provider: 's3', id: trimmed, type: slot };
     }
 
-    // 1. Direct URL or Google Drive share URL
-    if (/^https?:\/\//i.test(trimmed)) {
-      const driveMatch =
-        trimmed.match(/\/file\/d\/([a-zA-Z0-9_-]{10,120})/i) ??
-        trimmed.match(/[?&]id=([a-zA-Z0-9_-]{10,120})/i);
-
-      if (driveMatch?.[1]) {
-        return { provider: 'drive', id: driveMatch[1], type: slot };
+    // 2. Direct HTTPS URL fallback
+    if (/^https:\/\//i.test(trimmed)) {
+      const normalized = normalizeDirectMediaUrl(trimmed);
+      if (normalized) {
+        return { provider: 'demo', id: normalized, type: slot };
       }
-
-      const parsed = resolveCreatorMediaInput(trimmed, slot);
-      if (parsed.ok) {
-        return parsed.mediaRef;
-      }
-      return { provider: 'gcs', id: trimmed, type: slot };
     }
 
-    // 2. Existing Drive file ID (alphanumeric without slashes)
-    if (!trimmed.includes('/') && /^[a-zA-Z0-9_-]{18,120}$/.test(trimmed)) {
-      return { provider: 'drive', id: trimmed, type: slot };
-    }
-
-    // 3. Google Drive Service Account relative path (e.g. Trinetra/Trailer.mp4)
-    setProbingSlot(slot);
-    try {
-      const resolved = await resolveDrivePathWithServiceAccount({ path: trimmed, slot });
-      const ref: MediaRef = { provider: 'drive', id: resolved.fileId, type: slot };
-      setSlotNotice((prev) => ({
-        ...prev,
-        [slot]: `Linked from Drive: ${resolved.name}`,
-      }));
-      return ref;
-    } catch (err) {
-      const msg =
-        err instanceof Error
-          ? err.message
-          : 'Could not locate this path in Google Drive. You can also paste a direct HTTPS video/audio link.';
-      setSlotNotice((prev) => ({ ...prev, [slot]: msg }));
-      throw new Error(msg);
-    } finally {
-      setProbingSlot(null);
-    }
-  };
-
-  const handleDrivePicked = async (
-    slot: 'audio' | 'video' | 'ep-audio' | 'ep-video',
-    file: DriveBrowseFileItem
-  ) => {
-    setDrivePickerSlot(null);
-    const mediaSlot: 'audio' | 'video' =
-      slot === 'video' || slot === 'ep-video' ? 'video' : 'audio';
-
-    if (slot === 'video') setVideoInput(file.path);
-    else if (slot === 'audio') setAudioInput(file.path);
-    else if (slot === 'ep-video') setEpVideoInput(file.path);
-    else setEpAudioInput(file.path);
-
-    try {
-      const ref = await resolveMediaInput(mediaSlot, file.path);
-      if (slot === 'video') setVideoRef(ref);
-      else if (slot === 'audio') setAudioRef(ref);
-      else if (slot === 'ep-video') setEpVideoRef(ref);
-      else setEpAudioRef(ref);
-    } catch {
-      // Notice already shown inline
-    }
+    const msg =
+      'Please upload a file directly to Backblaze B2 storage, paste a relative storage path (e.g. trailers/story-id/clip.mp4), or enter a direct https:// media URL.';
+    setSlotNotice((prev) => ({ ...prev, [slot]: msg }));
+    throw new Error(msg);
   };
 
   const handleSaveEpisodeReel = async (e: React.FormEvent) => {
@@ -310,8 +259,8 @@ export const StoryTrailerSection: React.FC<StoryTrailerSectionProps> = ({
         type: 'error',
         text:
           lang === 'hi'
-            ? 'कृपया कम से कम एक वीडियो या ऑडियो ट्रेलर लिंक/फ़ाइल जोड़ें।'
-            : 'Please attach at least one Video or Audio trailer link or Drive path before saving.',
+            ? 'कृपया कम से कम एक वीडियो या ऑडियो ट्रेलर फ़ाइल अपलोड करें या लिंक जोड़ें।'
+            : 'Please upload at least one Video or Audio trailer file or enter a storage path before saving.',
       });
       return;
     }
@@ -521,7 +470,7 @@ export const StoryTrailerSection: React.FC<StoryTrailerSectionProps> = ({
                     category="video"
                     purpose="trailer"
                     compact
-                    label={lang === 'hi' ? 'अपलोड MP4/WebM' : 'Upload File'}
+                    label={videoRef ? (lang === 'hi' ? 'बदलें MP4/WebM' : 'Replace Video') : (lang === 'hi' ? 'अपलोड MP4/WebM' : 'Upload File')}
                     testId="studio-upload-trailer-video-btn"
                     onUploaded={(res) => {
                       setVideoInput(res.objectPath);
@@ -532,14 +481,6 @@ export const StoryTrailerSection: React.FC<StoryTrailerSectionProps> = ({
                       }));
                     }}
                   />
-                  <button
-                    type="button"
-                    onClick={() => setDrivePickerSlot('video')}
-                    className="min-h-[34px] px-2.5 rounded-lg bg-[#181820] border border-white/10 text-[11px] font-medium text-[#F3C669] hover:border-[#E5A93C]/50 inline-flex items-center gap-1.5 transition-colors"
-                  >
-                    <FolderOpen className="w-3.5 h-3.5" aria-hidden="true" />
-                    {lang === 'hi' ? 'ड्राइव चुनें' : 'Browse Drive'}
-                  </button>
                 </div>
               </div>
               <input
@@ -548,23 +489,22 @@ export const StoryTrailerSection: React.FC<StoryTrailerSectionProps> = ({
                 type="text"
                 value={videoInput}
                 onChange={(e) => setVideoInput(e.target.value)}
-                placeholder="Drive path (Story/Trailer.mp4), Drive link, or direct .mp4 URL"
+                placeholder="trailers/story-id/teaser.mp4 or direct https:// .mp4/.webm URL"
                 className="w-full h-11 px-3.5 rounded-xl bg-[#0B0B0E] border border-white/10 text-xs sm:text-sm text-[#F5F3EE] placeholder:text-[#6E6A62] focus:outline-none focus:border-[#E5A93C]"
               />
-              {probingSlot === 'video' ? (
-                <p className="text-[11px] text-[#E5A93C] inline-flex items-center gap-1.5">
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                  Resolving Drive video path...
-                </p>
-              ) : slotNotice.video ? (
+              {slotNotice.video ? (
                 <p className="text-[11px] text-[#A39E93]">{slotNotice.video}</p>
+              ) : videoRef && isMediaRefUnavailable(videoRef) ? (
+                <p className="text-[11px] text-amber-300">
+                  {MEDIA_UNAVAILABLE_SHORT} — upload a replacement video file. Old reference is kept until upload succeeds.
+                </p>
               ) : videoRef ? (
                 <p className="text-[11px] text-emerald-400">
-                  Saved ({videoRef.provider}): {videoRef.id.slice(0, 38)}
+                  Saved ({videoRef.provider}): {videoRef.id.slice(0, 48)}
                 </p>
               ) : (
                 <p className="text-[11px] text-[#7E7970]">
-                  Supports Google Drive path, Drive share link, or direct MP4/WebM link.
+                  Upload MP4/WebM directly to Backblaze B2 storage, or paste a relative path / direct HTTPS URL.
                 </p>
               )}
             </div>
@@ -585,7 +525,7 @@ export const StoryTrailerSection: React.FC<StoryTrailerSectionProps> = ({
                     category="audio"
                     purpose="trailer"
                     compact
-                    label={lang === 'hi' ? 'अपलोड MP3/M4A' : 'Upload File'}
+                    label={audioRef ? (lang === 'hi' ? 'बदलें MP3/M4A' : 'Replace Audio') : (lang === 'hi' ? 'अपलोड MP3/M4A' : 'Upload File')}
                     testId="studio-upload-trailer-audio-btn"
                     onUploaded={(res) => {
                       setAudioInput(res.objectPath);
@@ -596,14 +536,6 @@ export const StoryTrailerSection: React.FC<StoryTrailerSectionProps> = ({
                       }));
                     }}
                   />
-                  <button
-                    type="button"
-                    onClick={() => setDrivePickerSlot('audio')}
-                    className="min-h-[34px] px-2.5 rounded-lg bg-[#181820] border border-white/10 text-[11px] font-medium text-[#F3C669] hover:border-[#E5A93C]/50 inline-flex items-center gap-1.5 transition-colors"
-                  >
-                    <FolderOpen className="w-3.5 h-3.5" aria-hidden="true" />
-                    {lang === 'hi' ? 'ड्राइव चुनें' : 'Browse Drive'}
-                  </button>
                 </div>
               </div>
               <input
@@ -612,19 +544,18 @@ export const StoryTrailerSection: React.FC<StoryTrailerSectionProps> = ({
                 type="text"
                 value={audioInput}
                 onChange={(e) => setAudioInput(e.target.value)}
-                placeholder="Drive path (Story/Promo.mp3), Drive link, or direct .mp3/.wav URL"
+                placeholder="trailers/story-id/promo.mp3 or direct https:// .mp3/.m4a URL"
                 className="w-full h-11 px-3.5 rounded-xl bg-[#0B0B0E] border border-white/10 text-xs sm:text-sm text-[#F5F3EE] placeholder:text-[#6E6A62] focus:outline-none focus:border-[#E5A93C]"
               />
-              {probingSlot === 'audio' ? (
-                <p className="text-[11px] text-[#E5A93C] inline-flex items-center gap-1.5">
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                  Resolving Drive audio path...
-                </p>
-              ) : slotNotice.audio ? (
+              {slotNotice.audio ? (
                 <p className="text-[11px] text-[#A39E93]">{slotNotice.audio}</p>
+              ) : audioRef && isMediaRefUnavailable(audioRef) ? (
+                <p className="text-[11px] text-amber-300">
+                  {MEDIA_UNAVAILABLE_SHORT} — upload a replacement audio file. Old reference is kept until upload succeeds.
+                </p>
               ) : audioRef ? (
                 <p className="text-[11px] text-emerald-400">
-                  Saved ({audioRef.provider}): {audioRef.id.slice(0, 38)}
+                  Saved ({audioRef.provider}): {audioRef.id.slice(0, 48)}
                 </p>
               ) : (
                 <p className="text-[11px] text-[#7E7970]">
@@ -639,7 +570,7 @@ export const StoryTrailerSection: React.FC<StoryTrailerSectionProps> = ({
             <div className="flex flex-wrap items-center gap-2.5">
               <button
                 type="submit"
-                disabled={saving || probingSlot !== null}
+                disabled={saving}
                 data-testid="studio-save-trailer-btn"
                 className="min-h-[44px] px-5 rounded-xl bg-[#E5A93C] text-[#0B0B0E] text-xs font-semibold hover:bg-[#F3C669] disabled:opacity-50 inline-flex items-center gap-2 transition-colors"
               >
@@ -754,21 +685,13 @@ export const StoryTrailerSection: React.FC<StoryTrailerSectionProps> = ({
                     category="video"
                     purpose="demo"
                     compact
-                    label={lang === 'hi' ? 'अपलोड फ़ाइल' : 'Upload File'}
+                    label={epVideoRef ? (lang === 'hi' ? 'बदलें' : 'Replace Video') : (lang === 'hi' ? 'अपलोड फ़ाइल' : 'Upload File')}
                     testId="studio-upload-ep-reel-video-btn"
                     onUploaded={(res) => {
                       setEpVideoInput(res.objectPath);
                       setEpVideoRef(res.mediaRef);
                     }}
                   />
-                  <button
-                    type="button"
-                    onClick={() => setDrivePickerSlot('ep-video')}
-                    className="min-h-[34px] px-2.5 rounded-lg bg-[#181820] border border-white/10 text-[11px] font-medium text-[#F3C669] hover:border-[#E5A93C]/50 inline-flex items-center gap-1.5 transition-colors"
-                  >
-                    <FolderOpen className="w-3.5 h-3.5" aria-hidden="true" />
-                    {lang === 'hi' ? 'ड्राइव चुनें' : 'Browse Drive'}
-                  </button>
                 </div>
               </div>
               <input
@@ -777,12 +700,14 @@ export const StoryTrailerSection: React.FC<StoryTrailerSectionProps> = ({
                 type="text"
                 value={epVideoInput}
                 onChange={(e) => setEpVideoInput(e.target.value)}
-                placeholder="Direct HTTPS .mp4/.webm URL, media ID, or Drive path"
+                placeholder="demos/story-id/ep-demo.mp4 or direct https:// .mp4/.webm URL"
                 className="w-full h-11 px-3.5 rounded-xl bg-[#0B0B0E] border border-white/10 text-xs sm:text-sm text-[#F5F3EE] placeholder:text-[#6E6A62] focus:outline-none focus:border-[#E5A93C]"
               />
               {epVideoRef && (
-                <p className="text-[11px] text-emerald-400">
-                  Saved ({epVideoRef.provider}): {epVideoRef.id.slice(0, 38)}
+                <p className={`text-[11px] ${isMediaRefUnavailable(epVideoRef) ? 'text-amber-300' : 'text-emerald-400'}`}>
+                  {isMediaRefUnavailable(epVideoRef)
+                    ? `${MEDIA_UNAVAILABLE_SHORT} — upload a replacement video file.`
+                    : `Saved (${epVideoRef.provider}): ${epVideoRef.id.slice(0, 48)}`}
                 </p>
               )}
             </div>
@@ -803,21 +728,13 @@ export const StoryTrailerSection: React.FC<StoryTrailerSectionProps> = ({
                     category="audio"
                     purpose="demo"
                     compact
-                    label={lang === 'hi' ? 'अपलोड फ़ाइल' : 'Upload File'}
+                    label={epAudioRef ? (lang === 'hi' ? 'बदलें' : 'Replace Audio') : (lang === 'hi' ? 'अपलोड फ़ाइल' : 'Upload File')}
                     testId="studio-upload-ep-reel-audio-btn"
                     onUploaded={(res) => {
                       setEpAudioInput(res.objectPath);
                       setEpAudioRef(res.mediaRef);
                     }}
                   />
-                  <button
-                    type="button"
-                    onClick={() => setDrivePickerSlot('ep-audio')}
-                    className="min-h-[34px] px-2.5 rounded-lg bg-[#181820] border border-white/10 text-[11px] font-medium text-[#F3C669] hover:border-[#E5A93C]/50 inline-flex items-center gap-1.5 transition-colors"
-                  >
-                    <FolderOpen className="w-3.5 h-3.5" aria-hidden="true" />
-                    {lang === 'hi' ? 'ड्राइव चुनें' : 'Browse Drive'}
-                  </button>
                 </div>
               </div>
               <input
@@ -826,12 +743,14 @@ export const StoryTrailerSection: React.FC<StoryTrailerSectionProps> = ({
                 type="text"
                 value={epAudioInput}
                 onChange={(e) => setEpAudioInput(e.target.value)}
-                placeholder="Direct HTTPS .mp3/.wav URL, media ID, or Drive path"
+                placeholder="demos/story-id/ep-demo.mp3 or direct https:// .mp3/.m4a URL"
                 className="w-full h-11 px-3.5 rounded-xl bg-[#0B0B0E] border border-white/10 text-xs sm:text-sm text-[#F5F3EE] placeholder:text-[#6E6A62] focus:outline-none focus:border-[#E5A93C]"
               />
               {epAudioRef && (
-                <p className="text-[11px] text-emerald-400">
-                  Saved ({epAudioRef.provider}): {epAudioRef.id.slice(0, 38)}
+                <p className={`text-[11px] ${isMediaRefUnavailable(epAudioRef) ? 'text-amber-300' : 'text-emerald-400'}`}>
+                  {isMediaRefUnavailable(epAudioRef)
+                    ? `${MEDIA_UNAVAILABLE_SHORT} — upload a replacement audio file.`
+                    : `Saved (${epAudioRef.provider}): ${epAudioRef.id.slice(0, 48)}`}
                 </p>
               )}
             </div>
@@ -840,7 +759,7 @@ export const StoryTrailerSection: React.FC<StoryTrailerSectionProps> = ({
           <div className="flex flex-wrap items-center gap-2.5">
             <button
               type="submit"
-              disabled={savingEpReel || probingSlot !== null || !selectedEpId}
+              disabled={savingEpReel || !selectedEpId}
               data-testid="studio-save-ep-reel-btn"
               className="min-h-[44px] px-5 rounded-xl bg-[#E5A93C] text-[#0B0B0E] text-xs font-semibold hover:bg-[#F3C669] disabled:opacity-50 inline-flex items-center gap-2 transition-colors"
             >
@@ -876,24 +795,38 @@ export const StoryTrailerSection: React.FC<StoryTrailerSectionProps> = ({
                           Ep {ep.episodeNumber} · {reel.title || (lang === 'hi' ? ep.titleHi || ep.title : ep.title)}
                         </p>
                         <p className="text-[11px] text-[#9B968B]">
-                          {preferred.type === 'video' ? 'Video' : 'Audio'} · {preferred.provider}
+                          {isMediaRefUnavailable(preferred) ? (
+                            <span className="text-amber-300">{MEDIA_UNAVAILABLE_SHORT}</span>
+                          ) : (
+                            `${preferred.type === 'video' ? 'Video' : 'Audio'} · ${preferred.provider}`
+                          )}
                         </p>
                       </div>
                       <div className="flex items-center gap-2 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setPreviewEpisodeReel({
-                              episode: ep,
-                              mediaRef: preferred,
-                              title: reel.title,
-                            })
-                          }
-                          className="min-h-[34px] px-3 rounded-lg bg-[#1C1C24] border border-[#E5A93C]/40 text-[#F3C669] text-[11px] font-medium inline-flex items-center gap-1"
-                        >
-                          <Play className="w-3 h-3 fill-current" aria-hidden="true" />
-                          {lang === 'hi' ? 'देखें' : 'Preview'}
-                        </button>
+                        {isMediaRefUnavailable(preferred) ? (
+                          <button
+                            type="button"
+                            onClick={() => setSelectedEpId(ep.id)}
+                            className="min-h-[34px] px-3 rounded-lg bg-amber-500/15 border border-amber-400/40 text-amber-200 text-[11px] font-medium inline-flex items-center gap-1"
+                          >
+                            Replace Media
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPreviewEpisodeReel({
+                                episode: ep,
+                                mediaRef: preferred,
+                                title: reel.title,
+                              })
+                            }
+                            className="min-h-[34px] px-3 rounded-lg bg-[#1C1C24] border border-[#E5A93C]/40 text-[#F3C669] text-[11px] font-medium inline-flex items-center gap-1"
+                          >
+                            <Play className="w-3 h-3 fill-current" aria-hidden="true" />
+                            {lang === 'hi' ? 'देखें' : 'Preview'}
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => handleRemoveEpisodeReel(ep.id)}
@@ -910,15 +843,6 @@ export const StoryTrailerSection: React.FC<StoryTrailerSectionProps> = ({
             </div>
           )}
         </form>
-      )}
-
-      {/* Drive Folder Picker Modal for Trailer / Demo Reel Slots */}
-      {drivePickerSlot && (
-        <DriveFolderPicker
-          slot={drivePickerSlot === 'video' || drivePickerSlot === 'ep-video' ? 'video' : 'audio'}
-          onClose={() => setDrivePickerSlot(null)}
-          onSelectFile={(file) => void handleDrivePicked(drivePickerSlot, file)}
-        />
       )}
 
       {/* Live Inline Minimal Trailer Preview */}

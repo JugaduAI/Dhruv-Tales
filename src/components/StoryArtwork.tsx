@@ -1,5 +1,6 @@
 import React, { memo, useState } from 'react';
 import type { CoverTheme, Story } from '../types';
+import { sanitizeDisplayImageUrl } from '../utils/mediaAvailability';
 import { sanitizeSafeUrl } from '../utils/validation';
 
 interface ThemePalette {
@@ -208,7 +209,9 @@ export const StoryArtwork: React.FC<StoryArtworkProps> = memo(
   }) => {
     const [imgFailed, setImgFailed] = useState(false);
     const [imgLoaded, setImgLoaded] = useState(false);
-    const rawSrc = useBackdrop ? story.backdropUrl || story.coverUrl : story.coverUrl;
+    const rawSrc = sanitizeDisplayImageUrl(
+      useBackdrop ? story.backdropUrl || story.coverUrl : story.coverUrl
+    );
     const src = sanitizeSafeUrl(rawSrc);
     const palette = COVER_THEMES[story.coverTheme] ?? COVER_THEMES['mythology-gold'];
 

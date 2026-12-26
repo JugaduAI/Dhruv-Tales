@@ -552,10 +552,10 @@ export interface AdminEpisodeCmsInput {
   descriptionHi?: string;
   durationSec: number;
   priceCoins: number;
-  provider: 'demo' | 'drive';
+  provider: 'demo' | 's3';
   mediaId: string;
   mediaType: 'audio' | 'video';
-  videoDriveId?: string;
+  videoObjectPath?: string;
 }
 
 export async function adminSaveEpisodeCms(
@@ -604,9 +604,9 @@ export async function adminSaveEpisodeCms(
     type: payload.mediaType,
   };
   const audioRef = payload.mediaType === 'audio' ? mediaRef : null;
-  const videoDriveId = payload.videoDriveId?.trim();
-  const videoMediaRef = videoDriveId
-    ? { provider: 'drive' as const, id: videoDriveId, type: 'video' as const }
+  const videoObjectPath = payload.videoObjectPath?.trim();
+  const videoMediaRef = videoObjectPath
+    ? { provider: 's3' as const, id: videoObjectPath, type: 'video' as const }
     : payload.mediaType === 'video'
       ? mediaRef
       : null;

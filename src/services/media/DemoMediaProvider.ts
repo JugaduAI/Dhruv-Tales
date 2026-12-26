@@ -1,7 +1,6 @@
 import type { Episode, MediaRef, UserProfile } from '../../types';
 import { sanitizeSafeUrl } from '../../utils/validation';
-import { extractDriveFileId, normalizeDirectMediaUrl } from './driveFallback';
-import { inferMimeTypeFromUrl, requestProtectedProxyUrl } from './mediaFormats';
+import { inferMimeTypeFromUrl, normalizeDirectMediaUrl, requestProtectedProxyUrl } from './mediaFormats';
 import type {
   MediaPlaybackResolution,
   MediaProvider,
@@ -151,27 +150,7 @@ export class DemoMediaProvider implements MediaProvider {
       };
     }
 
-    // 2. Auto-detect Google Drive links/IDs even if saved under legacy 'demo' provider
-    const driveFileId = extractDriveFileId(rawId);
-    if (driveFileId) {
-      const proxied = await requestProtectedProxyUrl(driveFileId, mediaRef.type);
-      if (proxied?.url) {
-        return {
-          url: proxied.url,
-          expiresAt: proxied.expiresAt,
-          mimeType: proxied.mimeType || (mediaRef.type === 'video' ? 'video/mp4' : 'audio/mpeg'),
-          provider: 'drive',
-          isSimulatedMedia: false,
-          isProductionProtected: true,
-          label: 'Protected Media Stream',
-        };
-      }
-      throw new Error(
-        'Protected media streaming service is temporarily unavailable. Please try again in a moment.'
-      );
-    }
-
-    // 3. External hosted HTTPS media URL -> prefer protected proxy so raw link stays hidden
+    // 2. External hosted HTTPS media URL -> prefer protected proxy so raw link stays hidden
     if (/^https:\/\//i.test(rawId)) {
       const safeExternalUrl = normalizeDirectMediaUrl(rawId) ?? sanitizeSafeUrl(rawId);
       if (!safeExternalUrl) {

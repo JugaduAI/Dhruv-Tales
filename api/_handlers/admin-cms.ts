@@ -379,15 +379,17 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
         const priceStars = Math.max(0, Math.min(100_000, Math.floor(Number(payload.priceCoins) || 0)));
         const description = String(payload.description ?? '').trim().slice(0, 600);
         const descriptionHi = (String(payload.descriptionHi ?? '').trim() || description).slice(0, 600);
-        const provider = payload.provider === 'drive' ? 'drive' : 'demo';
-        const mediaId = String(payload.mediaId ?? id).trim().slice(0, 160) || id;
+        const provider = payload.provider === 's3' ? 's3' : 'demo';
+        const mediaId = String(payload.mediaId ?? id).trim().slice(0, 320) || id;
         const mediaType = payload.mediaType === 'video' ? 'video' : 'audio';
-        const videoDriveId =
-          typeof payload.videoDriveId === 'string' ? payload.videoDriveId.trim().slice(0, 160) : '';
+        const videoObjectPath =
+          typeof payload.videoObjectPath === 'string'
+            ? payload.videoObjectPath.trim().slice(0, 320)
+            : '';
 
         const mediaRef = { provider, id: mediaId, type: mediaType };
-        const videoMediaRef = videoDriveId
-          ? { provider: 'drive', id: videoDriveId, type: 'video' }
+        const videoMediaRef = videoObjectPath
+          ? { provider: 's3', id: videoObjectPath, type: 'video' }
           : mediaType === 'video'
             ? mediaRef
             : null;
@@ -404,6 +406,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
               duration_sec: durationSec,
               price_stars: priceStars,
               media_ref: mediaRef,
+              ...(mediaType === 'audio' ? { audio_ref: mediaRef } : {}),
               ...(videoMediaRef ? { video_media_ref: videoMediaRef } : {}),
             })
             .eq('id', id);

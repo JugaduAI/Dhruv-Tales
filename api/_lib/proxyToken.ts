@@ -1,9 +1,8 @@
 import crypto from 'node:crypto';
-import { resolveDriveServiceAccountCreds } from './driveServiceAccount.js';
 import type { StreamFormat } from './mediaToken.js';
 
 export interface ProxyStreamTokenPayload {
-  kind: 'drive' | 'url';
+  kind: 'url';
   target: string;
   format: StreamFormat;
   exp: number;
@@ -22,11 +21,14 @@ function getProxyAesKey(): Buffer {
       .update(`dhruv-tales:media-proxy:v1:${configured}`, 'utf8')
       .digest();
   }
-  const saCreds = resolveDriveServiceAccountCreds(process.env);
-  if (saCreds) {
+  const fallbackSecret =
+    process.env.CDN_SIGNING_SECRET?.trim() ||
+    process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ||
+    '';
+  if (fallbackSecret.length >= 16) {
     return crypto
       .createHash('sha256')
-      .update(`dhruv-tales:media-proxy-sa:v1:${saCreds.clientEmail}:${saCreds.privateKey}`, 'utf8')
+      .update(`dhruv-tales:media-proxy-fallback:v1:${fallbackSecret}`, 'utf8')
       .digest();
   }
   if (!lazyEphemeralFallbackKey) {
@@ -58,7 +60,7 @@ const IV_BYTES = 12;
 const AUTH_TAG_BYTES = 16;
 
 export function createProxyStreamToken(params: {
-  kind: 'drive' | 'url';
+  kind: 'url';
   target: string;
   format: StreamFormat;
   ttlMs?: number;
@@ -129,7 +131,7 @@ export function verifyProxyStreamToken(token: string | null | undefined): ProxyT
   }
 
   const record = parsed as Record<string, unknown>;
-  const kind = record.kind === 'drive' || record.kind === 'url' ? record.kind : null;
+  const kind = record.kind === 'url' ? 'url' : null;
   const target = typeof record.target === 'string' && record.target.trim() ? record.target.trim() : null;
   const format = record.format === 'audio' || record.format === 'video' ? record.format : null;
   const exp = typeof record.exp === 'number' && Number.isFinite(record.exp) ? record.exp : null;

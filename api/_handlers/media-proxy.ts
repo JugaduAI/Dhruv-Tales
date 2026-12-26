@@ -1,16 +1,8 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { applyCorsHeaders, parseAllowedOrigins } from '../_lib/cors.js';
 import {
-  DriveServiceAccountError,
-  fetchDriveStreamWithServiceAccount,
-  isDriveServiceAccountConfigured,
-} from '../_lib/driveServiceAccount.js';
-import {
-  buildDriveDownloadUrl,
   isDirectBrowserDownloadRequest,
   isSafePublicMediaUrl,
-  isValidDriveFileId,
-  parseDriveConfirmFormUrl,
   sanitizeMediaContentType,
   validateRangeHeader,
 } from '../_lib/mediaProxySecurity.js';
@@ -32,11 +24,9 @@ function resolveQueryToken(req: VercelRequest): string | null {
 async function fetchUpstreamWithSafeRedirects(
   initialUrl: string,
   rangeHeader: string | null,
-  method: 'GET' | 'HEAD',
-  driveFileId?: string
+  method: 'GET' | 'HEAD'
 ): Promise<Response> {
   let currentUrl = initialUrl;
-  let confirmTried = false;
 
   for (let hop = 0; hop < 6; hop += 1) {
     const safeCheck = isSafePublicMediaUrl(currentUrl);
@@ -67,18 +57,6 @@ async function fetchUpstreamWithSafeRedirects(
       continue;
     }
 
-    // Handle Google Drive large-file HTML virus-scan confirmation page transparently
-    const ct = (upstream.headers.get('content-type') ?? '').toLowerCase();
-    if (driveFileId && !confirmTried && method === 'GET' && ct.includes('text/html')) {
-      confirmTried = true;
-      const html = await upstream.text();
-      const confirmUrl = parseDriveConfirmFormUrl(html, driveFileId);
-      if (confirmUrl) {
-        currentUrl = confirmUrl;
-        continue;
-      }
-    }
-
     return upstream;
   }
 
@@ -98,7 +76,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     return;
   }
 
-  // Block direct tab navigation, right-click "Open in new tab", or external hotlinking
   const isBlockedDownload = isDirectBrowserDownloadRequest({
     secFetchDest: getFirstHeader(req.headers['sec-fetch-dest']),
     secFetchMode: getFirstHeader(req.headers['sec-fetch-mode']),
@@ -126,55 +103,23 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     return;
   }
 
-  const { kind, target, format } = verification.payload;
+  const { target, format } = verification.payload;
   const rangeHeader = validateRangeHeader(getFirstHeader(req.headers.range));
   const method = req.method === 'HEAD' ? 'HEAD' : 'GET';
 
-  let upstreamUrl = '';
-  let driveFileId: string | undefined;
-
-  if (kind === 'drive') {
-    if (!isValidDriveFileId(target)) {
-      res.status(400).json({ code: 'invalid_drive_id', error: 'Invalid Drive file ID.' });
-      return;
-    }
-    driveFileId = target;
-    upstreamUrl = buildDriveDownloadUrl(target);
-  } else {
-    const safeCheck = isSafePublicMediaUrl(target);
-    if (!safeCheck.ok) {
-      res.status(400).json({ code: 'invalid_media_url', error: safeCheck.reason });
-      return;
-    }
-    upstreamUrl = safeCheck.url;
+  const safeCheck = isSafePublicMediaUrl(target);
+  if (!safeCheck.ok) {
+    res.status(400).json({ code: 'invalid_media_url', error: safeCheck.reason });
+    return;
   }
 
   try {
-    let upstream: Response;
-    if (driveFileId && isDriveServiceAccountConfigured(process.env)) {
-      // Private Service Account Google Drive API v3 streaming (no public link needed!)
-      upstream = await fetchDriveStreamWithServiceAccount(
-        driveFileId,
-        rangeHeader,
-        method,
-        process.env
-      );
-    } else {
-      upstream = await fetchUpstreamWithSafeRedirects(
-        upstreamUrl,
-        rangeHeader,
-        method,
-        driveFileId
-      );
-    }
-
+    const upstream = await fetchUpstreamWithSafeRedirects(safeCheck.url, rangeHeader, method);
     const upstreamContentType = (upstream.headers.get('content-type') ?? '').toLowerCase();
     if (!upstream.ok && upstream.status !== 206) {
       res.status(upstream.status === 404 ? 404 : upstream.status === 403 ? 403 : 502).json({
         code: 'upstream_media_error',
-        error: driveFileId
-          ? 'Unable to load media from Google Drive. Verify the folder is shared with your Service Account as Viewer.'
-          : 'Unable to load media from source.',
+        error: 'Unable to load media from source.',
       });
       return;
     }
@@ -182,7 +127,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     if (upstreamContentType.includes('text/html') || upstreamContentType.includes('application/json')) {
       res.status(502).json({
         code: 'not_media_file',
-        error: 'The Google Drive file could not be read as audio or video. Check Service Account sharing permissions.',
+        error: 'The remote URL did not return a valid audio or video stream.',
       });
       return;
     }
@@ -193,14 +138,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     const acceptRanges = upstream.headers.get('accept-ranges') || 'bytes';
 
     res.setHeader('Content-Type', contentType);
-    // Force inline streaming with no attachment filename leak
     res.setHeader('Content-Disposition', 'inline');
     res.setHeader('Accept-Ranges', acceptRanges);
     if (contentLength) res.setHeader('Content-Length', contentLength);
     if (contentRange) res.setHeader('Content-Range', contentRange);
 
-    const responseStatus = upstream.status === 206 ? 206 : 200;
-    res.status(responseStatus);
+    res.status(upstream.status === 206 ? 206 : 200);
 
     if (method === 'HEAD') {
       res.end();
@@ -240,10 +183,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
   } catch (err) {
     if (res.headersSent) {
       if (!res.writableEnded) res.end();
-      return;
-    }
-    if (err instanceof DriveServiceAccountError) {
-      res.status(err.status).json({ code: err.code, error: err.message });
       return;
     }
     console.error('[api/media/proxy] Streaming error:', err);

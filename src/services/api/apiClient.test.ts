@@ -27,8 +27,8 @@ test('resolveApiUrl supports same-origin relative paths and external API hosts w
     'https://api.dhruvtales.com/api/session/admin'
   );
   assert.equal(
-    resolveApiUrl('/api/media/stream?token=abc', 'https://api.dhruvtales.com/'),
-    'https://api.dhruvtales.com/api/media/stream?token=abc'
+    resolveApiUrl('/api/storage/stream?token=abc', 'https://api.dhruvtales.com/'),
+    'https://api.dhruvtales.com/api/storage/stream?token=abc'
   );
   assert.equal(
     resolveApiUrl('/api/coins/wallet', 'https://api.dhruvtales.com/api'),

@@ -43,6 +43,11 @@ import { AdminStorageDashboard } from '../components/admin/AdminStorageDashboard
 import { useAudioPlayer } from '../hooks/useAudioPlayer';
 import { useAppData } from '../hooks/useAuthAndActivity';
 import { DEFAULT_SITE_SETTINGS } from '../services/siteSettings/siteSettingsPure';
+import {
+  hasAnyUnavailableEpisodeMedia,
+  isMediaRefUnavailable,
+  MEDIA_UNAVAILABLE_SHORT,
+} from '../utils/mediaAvailability';
 import { useLanguage } from '../hooks/useLanguage';
 import { adminAdjustWalletViaApi, updatePricingViaApi } from '../services/coins/coinService';
 import {
@@ -1752,16 +1757,26 @@ export const AdminDashboardPage: React.FC = () => {
 
                       {activeStoryEps.map((ep) => {
                         const draftVal = episodePriceDrafts[ep.id] ?? String(ep.priceCoins ?? 0);
+                        const needsReplacement = hasAnyUnavailableEpisodeMedia(ep);
+                        const hasPlayableVideo =
+                          Boolean(ep.videoMediaRef) && !isMediaRefUnavailable(ep.videoMediaRef);
                         return (
                           <div
                             key={ep.id}
                             className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[#0B0B0E] border border-white/[0.06] px-4 py-2.5 text-xs"
                           >
-                            <span className="text-[#F5F3EE] truncate">
-                              Ep {ep.episodeNumber}: {lang === 'hi' ? ep.titleHi : ep.title}
-                            </span>
+                            <div className="flex flex-wrap items-center gap-2 min-w-0">
+                              <span className="text-[#F5F3EE] truncate">
+                                Ep {ep.episodeNumber}: {lang === 'hi' ? ep.titleHi : ep.title}
+                              </span>
+                              {needsReplacement && (
+                                <span className="px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-400/35 text-amber-200 text-[10px] font-medium whitespace-nowrap">
+                                  {MEDIA_UNAVAILABLE_SHORT}
+                                </span>
+                              )}
+                            </div>
                             <div className="flex flex-wrap items-center gap-2">
-                              {ep.videoMediaRef && (
+                              {hasPlayableVideo && (
                                 <button
                                   type="button"
                                   onClick={() => void playEpisode(story, ep, 0, undefined, 'video')}
@@ -1773,6 +1788,7 @@ export const AdminDashboardPage: React.FC = () => {
                               )}
                               <button
                                 type="button"
+                                data-testid={`admin-ep-edit-${ep.id}`}
                                 onClick={() =>
                                   setEpisodeModal({
                                     open: true,
@@ -1780,10 +1796,14 @@ export const AdminDashboardPage: React.FC = () => {
                                     defaultStoryId: story.id,
                                   })
                                 }
-                                className="h-8 px-2.5 rounded-lg bg-[#141418] border border-white/15 text-xs text-[#D6D2C9] hover:text-[#F5F3EE] inline-flex items-center gap-1"
+                                className={`h-8 px-2.5 rounded-lg border text-xs inline-flex items-center gap-1 ${
+                                  needsReplacement
+                                    ? 'bg-amber-500/15 border-amber-400/40 text-amber-200 hover:bg-amber-500/25 font-medium'
+                                    : 'bg-[#141418] border-white/15 text-[#D6D2C9] hover:text-[#F5F3EE]'
+                                }`}
                               >
                                 <Pencil className="w-3 h-3" aria-hidden="true" />
-                                {t('common.edit')}
+                                {needsReplacement ? 'Replace Media' : t('common.edit')}
                               </button>
                               <label className="inline-flex items-center gap-1.5 text-[#A39E93]">
                                 <Star className="w-3.5 h-3.5 text-[#E5A93C] fill-[#E5A93C]" aria-hidden="true" />

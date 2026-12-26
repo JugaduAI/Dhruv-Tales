@@ -9,7 +9,6 @@ import adminActionHandler from './api/admin/[action]';
 import authCallbackHandler, { renderOAuthCallbackHtml } from './api/auth-callback';
 import coinsActionHandler from './api/coins/[action]';
 import createOrderHandler from './api/create-order';
-import driveActionHandler from './api/drive/[action]';
 import healthHandler from './api/health';
 import mediaActionHandler from './api/media/[action]';
 import sessionActionHandler from './api/session/[action]';
@@ -34,7 +33,6 @@ const EXACT_API_ROUTES: Record<string, ApiHandler> = {
 const DOMAIN_API_ROUTES: Record<string, ApiHandler> = {
   admin: adminActionHandler,
   coins: coinsActionHandler,
-  drive: driveActionHandler,
   media: mediaActionHandler,
   session: sessionActionHandler,
   storage: storageActionHandler,

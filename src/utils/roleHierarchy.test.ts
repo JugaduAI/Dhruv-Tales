@@ -46,7 +46,9 @@ test('allowed admin tabs decrease cleanly down the hierarchy', () => {
   const senTabs = getAllowedAdminTabsForTier('sentinel');
   const voyTabs = getAllowedAdminTabsForTier('voyager');
 
-  assert.equal(sovTabs.length, 9);
+  assert.equal(sovTabs.length, 10);
+  assert.equal(sovTabs.includes('storage'), true);
+  assert.equal(sutTabs.includes('storage'), false);
   assert.equal(sutTabs.includes('site'), false);
   assert.equal(sutTabs.includes('economy'), false);
   assert.equal(sutTabs.includes('audit'), false);

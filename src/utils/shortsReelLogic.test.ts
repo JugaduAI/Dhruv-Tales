@@ -151,8 +151,8 @@ test('computeVerticalCylinderRollTransform stays flat at rest and curves smoothl
 
 test('resolveStoryTrailerMediaRef prefers dedicated Creator Studio trailer over Episode 1 media', () => {
   const ep1 = makeEpisode('ep-1', 1, 0);
-  const trailerVideo = { provider: 'drive' as const, id: 'trailer-vid-123', type: 'video' as const };
-  const trailerAudio = { provider: 'drive' as const, id: 'trailer-aud-456', type: 'audio' as const };
+  const trailerVideo = { provider: 's3' as const, id: 'trailers/story-1/trailer-vid.mp4', type: 'video' as const };
+  const trailerAudio = { provider: 's3' as const, id: 'trailers/story-1/trailer-aud.mp3', type: 'audio' as const };
 
   const resVideo = resolveStoryTrailerMediaRef({ id: 'story-1' }, [ep1], {
     storyId: 'story-1',

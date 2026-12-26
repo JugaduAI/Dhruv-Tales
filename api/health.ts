@@ -1,8 +1,8 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { applyCorsHeaders, parseAllowedOrigins } from './_lib/cors.js';
-import { resolveDriveServiceAccountCredsAsync } from './_lib/driveServiceAccount.js';
 import { getMediaSigningSecret } from './_lib/mediaToken.js';
 import { isRazorpayConfigured } from './_lib/razorpayCore.js';
+import { getStorageConfigSummary } from './_lib/storage/storageConfig.js';
 import { isSupabaseAdminConfigured } from './_lib/supabaseAdmin.js';
 
 /**
@@ -21,10 +21,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
   }
 
   const supabaseAdminConfigured = isSupabaseAdminConfigured(process.env);
-  const [{ diagnostic }, razorpayConfigured] = await Promise.all([
-    resolveDriveServiceAccountCredsAsync(process.env),
-    isRazorpayConfigured(process.env),
-  ]);
+  const razorpayConfigured = await isRazorpayConfigured(process.env);
+  const storageSummary = getStorageConfigSummary(process.env);
   const mediaSigningConfigured = Boolean(getMediaSigningSecret(process.env));
   const corsAllowedOriginsCount = parseAllowedOrigins(process.env.ALLOWED_ORIGINS).length;
 
@@ -39,8 +37,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     runtime: process.env.VERCEL ? 'vercel-serverless' : 'node-server',
     checks: {
       supabaseAdminConfigured,
-      driveConfigured: diagnostic.configured,
-      driveStatus: diagnostic.status,
+      storageProvider: storageSummary.storageProvider,
+      storageConfigured: storageSummary.storageConfigured,
+      cdnProvider: storageSummary.cdnProvider,
+      cdnConfigured: storageSummary.cdnConfigured,
+      cdnSigningConfigured: storageSummary.cdnSigningConfigured,
+      deliveryMode: storageSummary.deliveryMode,
       razorpayConfigured,
       mediaSigningConfigured,
       corsAllowedOriginsCount,

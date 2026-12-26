@@ -162,3 +162,13 @@ Because Dhruv Tales stores only relative object paths (`audio/<storyId>/<file>.m
 - [ ] Renamed non-media file (e.g. `.exe` renamed to `.mp3`) is rejected and deleted by `/api/storage/confirm-upload` magic-byte inspection.
 - [ ] Locked premium episode returns `403` from `/api/storage/playback-url` before Star unlock, and plays smoothly after unlock.
 - [ ] Expired playback URL automatically refreshes inside `useAudioPlayer` during long episodes.
+
+---
+
+## 8. Cloudflare Workers Build vs Runtime Variables
+
+- **Build Variables** (`Settings → Build → Variables and secrets`): `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`, optional `VITE_API_BASE_URL`
+- **Runtime Variables / Secrets** (`Settings → Runtime → Variables and secrets`, use **Type: Secret** for sensitive keys): `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `MEDIA_SIGNING_SECRET`, `ALLOWED_ORIGINS` (optional), `STORAGE_PROVIDER`, `STORAGE_ENDPOINT`, `STORAGE_REGION`, `STORAGE_BUCKET`, `STORAGE_ACCESS_KEY`, `STORAGE_SECRET_KEY`, `STORAGE_FORCE_PATH_STYLE`, `CDN_PROVIDER`, `CDN_BASE_URL`, `CDN_SIGNING_SECRET`, `CDN_ORIGIN_SHIELD_ENABLED`, `CDN_ORIGIN_SHIELD_LOCATION`, `CDN_SIGNED_URL_TTL_SEC`, plus optional free-plan limit overrides.
+
+Any legacy external media references are shown cleanly as **Media unavailable** without making requests or deleting database records. Creators and Admins can manually replace them using **Replace Media / Re-upload** in Creator Studio or the Admin Dashboard; episode IDs, purchases, unlocks, and user progress are preserved.
+

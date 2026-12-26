@@ -1,6 +1,7 @@
 import React, { useRef, useState } from 'react';
 import { Image as ImageIcon, Loader2, Trash2, Upload } from 'lucide-react';
 import { uploadCoverImageFile } from '../services/media/coverUploadService';
+import { isLegacyDriveUrl } from '../utils/mediaAvailability';
 import { sanitizeSafeUrl } from '../utils/validation';
 
 interface CoverImageUploaderProps {
@@ -29,7 +30,8 @@ export const CoverImageUploader: React.FC<CoverImageUploaderProps> = ({
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [previewFailed, setPreviewFailed] = useState(false);
 
-  const safePreviewUrl = sanitizeSafeUrl(value);
+  const isLegacyUnavailable = isLegacyDriveUrl(value);
+  const safePreviewUrl = isLegacyUnavailable ? '' : sanitizeSafeUrl(value);
   const isLandscape = orientation === 'landscape';
 
   const resolvedLabel =
@@ -140,11 +142,17 @@ export const CoverImageUploader: React.FC<CoverImageUploaderProps> = ({
             ) : (
               <>
                 <Upload className="w-3.5 h-3.5" aria-hidden="true" />
-                {safePreviewUrl ? 'Change Photo' : 'Upload Photo'}
+                {safePreviewUrl || isLegacyUnavailable ? 'Replace Photo' : 'Upload Photo'}
               </>
             )}
           </button>
-          <p className="text-[11px] text-[#8A857B] leading-snug">{resolvedHint}</p>
+          {isLegacyUnavailable ? (
+            <p className="text-[11px] text-amber-300 leading-snug">
+              Media unavailable — upload a new thumbnail to replace. Existing value is kept until upload succeeds.
+            </p>
+          ) : (
+            <p className="text-[11px] text-[#8A857B] leading-snug">{resolvedHint}</p>
+          )}
         </div>
       </div>
 

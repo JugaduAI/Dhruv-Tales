@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  buildDriveCandidateUrls,
   extractFileExtension,
   formatRealDuration,
   inferMimeTypeFromUrl,
   isPlaceholderMediaRef,
+  normalizeDirectMediaUrl,
 } from './mediaFormats';
 
 test('inferMimeTypeFromUrl detects all common web audio and video formats', () => {
@@ -31,24 +31,16 @@ test('extractFileExtension strips query params and hashes cleanly', () => {
   assert.equal(extractFileExtension('https://cdn.example.com/no-extension'), '');
 });
 
-test('buildDriveCandidateUrls returns ordered direct stream candidates for a Drive file ID', () => {
-  const candidates = buildDriveCandidateUrls('https://drive.google.com/file/d/1LU6N-yTrSr_ieVVzZ0exq/view');
-  assert.equal(candidates.length, 3);
+test('normalizeDirectMediaUrl allows HTTPS URLs and blocks HTTP or malformed links', () => {
   assert.equal(
-    candidates[0],
-    'https://drive.usercontent.google.com/download?id=1LU6N-yTrSr_ieVVzZ0exq&export=download&confirm=t'
+    normalizeDirectMediaUrl('https://cdn.example.com/audio/ep1.mp3'),
+    'https://cdn.example.com/audio/ep1.mp3'
   );
-  assert.equal(
-    candidates[1],
-    'https://drive.google.com/uc?export=open&id=1LU6N-yTrSr_ieVVzZ0exq'
-  );
-  assert.equal(
-    candidates[2],
-    'https://docs.google.com/uc?export=open&id=1LU6N-yTrSr_ieVVzZ0exq'
-  );
+  assert.equal(normalizeDirectMediaUrl('http://cdn.example.com/audio/ep1.mp3'), null);
+  assert.equal(normalizeDirectMediaUrl('not-a-url'), null);
 });
 
-test('isPlaceholderMediaRef distinguishes unattached placeholders from real Drive and HTTPS links', () => {
+test('isPlaceholderMediaRef distinguishes unattached placeholders from real B2/S3 and HTTPS links', () => {
   assert.equal(
     isPlaceholderMediaRef({ provider: 'demo', id: 'demo-audio-story-1-ep1', type: 'audio' }),
     true
@@ -58,7 +50,7 @@ test('isPlaceholderMediaRef distinguishes unattached placeholders from real Driv
     true
   );
   assert.equal(
-    isPlaceholderMediaRef({ provider: 'drive', id: '1LU6N-yTrSr_ieVVzZ0exq', type: 'audio' }),
+    isPlaceholderMediaRef({ provider: 's3', id: 'audio/story-1/ep-1.mp3', type: 'audio' }),
     false
   );
   assert.equal(

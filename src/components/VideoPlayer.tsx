@@ -311,18 +311,24 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             <AlertTriangle className="w-6 h-6" aria-hidden="true" />
           </div>
           <div className="space-y-1 max-w-[260px]">
-            <h3 className="text-sm font-semibold text-[#F5F3EE]">{t('video.errorTitle')}</h3>
+            <h3 className="text-sm font-semibold text-[#F5F3EE]">
+              {videoError.toLowerCase().includes('media unavailable')
+                ? 'Media unavailable'
+                : t('video.errorTitle')}
+            </h3>
             <p className="text-xs text-[#A39E93] leading-relaxed">{videoError}</p>
           </div>
           <div className="flex flex-wrap items-center justify-center gap-2">
-            <button
-              type="button"
-              onClick={() => void retryVideoLoad()}
-              className="min-h-[44px] px-4 rounded-xl bg-[#E5A93C] text-[#0B0B0E] text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-[#F3C669] transition-colors"
-            >
-              <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
-              {t('video.retry')}
-            </button>
+            {!videoError.toLowerCase().includes('media unavailable') && (
+              <button
+                type="button"
+                onClick={() => void retryVideoLoad()}
+                className="min-h-[44px] px-4 rounded-xl bg-[#E5A93C] text-[#0B0B0E] text-xs font-semibold inline-flex items-center gap-1.5 hover:bg-[#F3C669] transition-colors"
+              >
+                <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                {t('video.retry')}
+              </button>
+            )}
             {canSwitchFormat && (
               <button
                 type="button"

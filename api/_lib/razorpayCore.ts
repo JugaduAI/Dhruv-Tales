@@ -1,4 +1,8 @@
-import type { SecretBindingValue } from './driveServiceAccount.js';
+export type SecretBindingValue =
+  | string
+  | { get: () => Promise<string> }
+  | Record<string, unknown>
+  | undefined;
 
 export interface RazorpayEnv {
   RAZORPAY_KEY_ID?: SecretBindingValue;

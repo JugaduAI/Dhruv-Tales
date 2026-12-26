@@ -1,33 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  buildDriveDownloadUrl,
-  extractDriveIdStrict,
   isDirectBrowserDownloadRequest,
   isSafePublicMediaUrl,
-  isValidDriveFileId,
-  parseDriveConfirmFormUrl,
   sanitizeMediaContentType,
   validateRangeHeader,
 } from './mediaProxySecurity.js';
 import { createProxyStreamToken, verifyProxyStreamToken } from './proxyToken.js';
-
-test('extractDriveIdStrict extracts valid Google Drive file IDs and rejects folders/malformed values', () => {
-  assert.equal(
-    extractDriveIdStrict('https://drive.google.com/file/d/1LU6N-yTrSr_ieVVzZ0exq_6MbIcGEC4h/view?usp=sharing'),
-    '1LU6N-yTrSr_ieVVzZ0exq_6MbIcGEC4h'
-  );
-  assert.equal(
-    extractDriveIdStrict('https://drive.usercontent.google.com/download?id=1LU6N-yTrSr_ieVVzZ0exq_6MbIcGEC4h&export=download'),
-    '1LU6N-yTrSr_ieVVzZ0exq_6MbIcGEC4h'
-  );
-  assert.equal(extractDriveIdStrict('1LU6N-yTrSr_ieVVzZ0exq_6MbIcGEC4h'), '1LU6N-yTrSr_ieVVzZ0exq_6MbIcGEC4h');
-  assert.equal(
-    extractDriveIdStrict('https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOpQrStUvWxYz'),
-    null
-  );
-  assert.equal(isValidDriveFileId('../etc/passwd'), false);
-});
 
 test('isSafePublicMediaUrl blocks SSRF targets (localhost, metadata, RFC-1918, non-HTTPS) and allows public HTTPS', () => {
   assert.equal(isSafePublicMediaUrl('https://cdn.example.com/stories/ep1.wav').ok, true);
@@ -71,21 +50,6 @@ test('isDirectBrowserDownloadRequest blocks document navigation and external hot
   );
 });
 
-test('parseDriveConfirmFormUrl extracts Google Drive virus-scan confirmation URL safely', () => {
-  const html = `
-    <form id="download-form" action="https://drive.usercontent.google.com/download" method="get">
-      <input type="hidden" name="id" value="1LU6N-yTrSr_ieVVzZ0exq_6MbIcGEC4h">
-      <input type="hidden" name="export" value="download">
-      <input type="hidden" name="confirm" value="t">
-      <input type="hidden" name="uuid" value="abc-123-uuid">
-    </form>
-  `;
-  const url = parseDriveConfirmFormUrl(html, '1LU6N-yTrSr_ieVVzZ0exq_6MbIcGEC4h');
-  assert.ok(url);
-  assert.match(url, /uuid=abc-123-uuid/);
-  assert.match(url, /confirm=t/);
-  assert.match(buildDriveDownloadUrl('1LU6N-yTrSr_ieVVzZ0exq_6MbIcGEC4h'), /drive\.usercontent\.google\.com/);
-});
 
 test('validateRangeHeader and sanitizeMediaContentType handle all audio/video formats cleanly', () => {
   assert.equal(validateRangeHeader('bytes=0-1023'), 'bytes=0-1023');
@@ -99,21 +63,21 @@ test('validateRangeHeader and sanitizeMediaContentType handle all audio/video fo
   assert.equal(sanitizeMediaContentType('text/html', 'audio'), 'audio/mpeg');
 });
 
-test('createProxyStreamToken encrypts target with AES-256-GCM and rejects tampering', () => {
-  const driveId = '1LU6N-yTrSr_ieVVzZ0exq_6MbIcGEC4h';
-  const { token } = createProxyStreamToken({ kind: 'drive', target: driveId, format: 'audio' });
+test('createProxyStreamToken encrypts target URL with AES-256-GCM and rejects tampering', () => {
+  const targetUrl = 'https://cdn.example.com/audio/story-1/ep-1.mp3';
+  const { token } = createProxyStreamToken({ kind: 'url', target: targetUrl, format: 'audio' });
   assert.ok(token.startsWith('v1.'));
-  assert.equal(token.includes(driveId), false);
+  assert.equal(token.includes('cdn.example.com'), false);
 
   const rawDecoded = Buffer.from(token.slice(3), 'base64url').toString('utf8');
-  assert.equal(rawDecoded.includes(driveId), false);
-  assert.equal(rawDecoded.includes('"drive"'), false);
+  assert.equal(rawDecoded.includes('cdn.example.com'), false);
+  assert.equal(rawDecoded.includes('"url"'), false);
 
   const verified = verifyProxyStreamToken(token);
   assert.equal(verified.valid, true);
   if (verified.valid) {
-    assert.equal(verified.payload.kind, 'drive');
-    assert.equal(verified.payload.target, driveId);
+    assert.equal(verified.payload.kind, 'url');
+    assert.equal(verified.payload.target, targetUrl);
     assert.equal(verified.payload.format, 'audio');
   }
 

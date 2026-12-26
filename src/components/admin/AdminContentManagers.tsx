@@ -1,8 +1,10 @@
 import React, { useState } from 'react';
 import type { User } from '@supabase/supabase-js';
-import { Loader2, Save, X } from 'lucide-react';
+import { AlertTriangle, Loader2, Save, X } from 'lucide-react';
 import { AutoResizeTextarea } from '../AutoResizeTextarea';
 import { CoverImageUploader } from '../CoverImageUploader';
+import { StorageUploadButton } from '../studio/StorageUploadButton';
+import { isMediaRefUnavailable } from '../../utils/mediaAvailability';
 import type {
   Category,
   ContentLanguage,
@@ -426,15 +428,27 @@ export const AdminEpisodeEditorModal: React.FC<EpisodeModalProps> = ({
   const [descriptionHi, setDescriptionHi] = useState(episode?.descriptionHi ?? '');
   const [durationSec, setDurationSec] = useState(String(episode?.durationSec ?? 180));
   const [priceCoins, setPriceCoins] = useState(String(episode?.priceCoins ?? 0));
-  const [provider, setProvider] = useState<'demo' | 'drive'>(
-    episode?.mediaRef?.provider === 'demo' ? 'demo' : 'drive'
+  const [provider, setProvider] = useState<'demo' | 's3'>(
+    episode?.mediaRef?.provider === 'demo' ? 'demo' : 's3'
   );
-  const [mediaId, setMediaId] = useState(episode?.mediaRef?.id ?? '');
+  const initialAudioUnavailable =
+    isEdit &&
+    Boolean(
+      (episode?.audioRef && isMediaRefUnavailable(episode.audioRef)) ||
+        (episode?.mediaRef && isMediaRefUnavailable(episode.mediaRef))
+    );
+  const initialVideoUnavailable =
+    isEdit && Boolean(episode?.videoMediaRef && isMediaRefUnavailable(episode.videoMediaRef));
+  const [mediaId, setMediaId] = useState(
+    episode?.mediaRef && !isMediaRefUnavailable(episode.mediaRef) ? episode.mediaRef.id : ''
+  );
   const [mediaType, setMediaType] = useState<'audio' | 'video'>(
     episode?.mediaRef?.type === 'video' ? 'video' : 'audio'
   );
-  const [videoDriveId, setVideoDriveId] = useState(
-    episode?.videoMediaRef?.provider === 'drive' ? episode.videoMediaRef.id : ''
+  const [videoObjectPath, setVideoObjectPath] = useState(
+    episode?.videoMediaRef?.provider === 's3' && !isMediaRefUnavailable(episode.videoMediaRef)
+      ? episode.videoMediaRef.id
+      : ''
   );
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -448,7 +462,9 @@ export const AdminEpisodeEditorModal: React.FC<EpisodeModalProps> = ({
       return;
     }
     if (!mediaId.trim()) {
-      setError('Please provide a Google Drive File ID for this episode.');
+      setError(
+        'Upload a replacement file to Backblaze B2 storage or provide a valid relative object path (e.g. audio/story-id/ep-1.mp3).'
+      );
       return;
     }
     setSaving(true);
@@ -472,7 +488,7 @@ export const AdminEpisodeEditorModal: React.FC<EpisodeModalProps> = ({
           provider,
           mediaId: mediaId.trim(),
           mediaType,
-          videoDriveId,
+          videoObjectPath,
         },
         isEdit
       );
@@ -599,41 +615,93 @@ export const AdminEpisodeEditorModal: React.FC<EpisodeModalProps> = ({
           </label>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-          <label className="space-y-1">
-            <span className="text-[#A39E93]">Format</span>
-            <select
-              value={mediaType}
-              onChange={(e) => setMediaType(e.target.value as 'audio' | 'video')}
-              className="w-full min-h-[38px] px-2.5 rounded-lg bg-[#0B0B0E] border border-white/12 text-[#F5F3EE]"
-            >
-              <option value="audio">Audio</option>
-              <option value="video">Video</option>
-            </select>
-          </label>
-          <label className="space-y-1">
-            <span className="text-[#A39E93]">Google Drive File ID</span>
+        {(initialAudioUnavailable || initialVideoUnavailable) && (
+          <div
+            role="status"
+            className="rounded-xl bg-amber-500/10 border border-amber-400/30 p-3 flex items-start gap-2 text-xs text-amber-200"
+          >
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-300" aria-hidden="true" />
+            <span>
+              Media unavailable on the existing reference. Upload a replacement file below — the episode ID, purchases, unlocks, and user progress will be preserved, and the old reference is only replaced after a successful upload.
+            </span>
+          </div>
+        )}
+
+        <div className="rounded-xl bg-[#0B0B0E] border border-white/10 p-3.5 space-y-3 text-xs">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <label className="space-y-1">
+              <span className="text-[#A39E93]">Format</span>
+              <select
+                value={mediaType}
+                onChange={(e) => setMediaType(e.target.value as 'audio' | 'video')}
+                className="w-full min-h-[38px] px-2.5 rounded-lg bg-[#141418] border border-white/12 text-[#F5F3EE]"
+              >
+                <option value="audio">Audio</option>
+                <option value="video">Video</option>
+              </select>
+            </label>
+            <div className="flex flex-col justify-end">
+              <StorageUploadButton
+                storyId={storyId}
+                episodeId={episode?.id || undefined}
+                category={mediaType}
+                purpose="episode"
+                compact
+                label={
+                  initialAudioUnavailable || mediaId.trim()
+                    ? mediaType === 'video'
+                      ? 'Replace Video'
+                      : 'Replace Audio'
+                    : mediaType === 'video'
+                      ? 'Upload Video'
+                      : 'Upload Audio'
+                }
+                testId="admin-ep-upload-primary-btn"
+                onUploaded={(res) => {
+                  setProvider('s3');
+                  setMediaId(res.objectPath);
+                }}
+              />
+            </div>
+          </div>
+
+          <label className="block space-y-1">
+            <span className="text-[#A39E93]">Storage Object Path (B2 / S3)</span>
             <input
               value={mediaId}
               onChange={(e) => {
-                setProvider('drive');
+                setProvider('s3');
                 setMediaId(e.target.value);
               }}
-              placeholder="Google Drive file ID"
-              className="w-full min-h-[38px] px-3 rounded-lg bg-[#0B0B0E] border border-white/12 text-[#F5F3EE]"
+              placeholder="audio/story-id/episode-id.mp3"
+              className="w-full min-h-[38px] px-3 rounded-lg bg-[#141418] border border-white/12 text-[#F5F3EE]"
             />
           </label>
-        </div>
 
-        <label className="block space-y-1 text-xs">
-          <span className="text-[#A39E93]">Optional Drive Video File ID (for Audio/Video switch)</span>
-          <input
-            value={videoDriveId}
-            onChange={(e) => setVideoDriveId(e.target.value)}
-            placeholder="Drive video file ID (leave blank if audio-only)"
-            className="w-full min-h-[38px] px-3 rounded-lg bg-[#0B0B0E] border border-white/12 text-[#F5F3EE]"
-          />
-        </label>
+          <div className="space-y-2 pt-2 border-t border-white/[0.06]">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[#A39E93]">Optional Video Object Path (for Audio/Video switch)</span>
+              <StorageUploadButton
+                storyId={storyId}
+                episodeId={episode?.id || undefined}
+                category="video"
+                purpose="episode"
+                compact
+                label={initialVideoUnavailable || videoObjectPath.trim() ? 'Replace Video' : 'Upload Video'}
+                testId="admin-ep-upload-video-btn"
+                onUploaded={(res) => {
+                  setVideoObjectPath(res.objectPath);
+                }}
+              />
+            </div>
+            <input
+              value={videoObjectPath}
+              onChange={(e) => setVideoObjectPath(e.target.value)}
+              placeholder="video/story-id/episode-id.mp4 (leave blank if audio-only)"
+              className="w-full min-h-[38px] px-3 rounded-lg bg-[#141418] border border-white/12 text-[#F5F3EE]"
+            />
+          </div>
+        </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
           <label className="space-y-1">

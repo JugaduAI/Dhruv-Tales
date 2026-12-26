@@ -106,11 +106,11 @@ test('getMediaSigningSecret prefers explicit MEDIA_SIGNING_SECRET, auto-derives 
     })
   );
 
-  const derivedFromDrive = getMediaSigningSecret({
-    GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON: '{"client_email":"sa@demo.iam.gserviceaccount.com","private_key":"secret-key-material"}',
+  const derivedFromCdn = getMediaSigningSecret({
+    CDN_SIGNING_SECRET: 'gcore-secure-token-secret-material-test',
   });
-  assert.ok(derivedFromDrive && derivedFromDrive.length === 64);
-  assert.notEqual(derivedFromSupabase, derivedFromDrive);
+  assert.ok(derivedFromCdn && derivedFromCdn.length === 64);
+  assert.notEqual(derivedFromSupabase, derivedFromCdn);
 
   assert.equal(getMediaSigningSecret({}), null);
 });

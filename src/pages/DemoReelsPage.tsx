@@ -11,6 +11,7 @@ import {
   TRAILERS_UPDATED_EVENT,
 } from '../services/media/trailerStore';
 import { buildUploadedDemoReels, type DemoReelItem } from '../utils/demoReelsLogic';
+import { isMediaRefUnavailable, MEDIA_UNAVAILABLE_SHORT } from '../utils/mediaAvailability';
 import { canAccessCreatorStudio } from '../utils/roleHierarchy';
 
 type ReelScopeFilter = 'all' | 'story' | 'episode';
@@ -206,6 +207,7 @@ export const DemoReelsPage: React.FC = () => {
                   : `Ep ${item.episode?.episodeNumber ?? 0} Demo`;
             const displayTitle = item.title || epTitle || storyTitle;
             const durationLabel = formatDurationBadge(item.durationSec);
+            const isUnavailable = isMediaRefUnavailable(item.mediaRef);
 
             return (
               <article
@@ -215,16 +217,23 @@ export const DemoReelsPage: React.FC = () => {
               >
                 <button
                   type="button"
-                  onClick={() => setActiveReel(item)}
+                  disabled={isUnavailable}
+                  onClick={() => {
+                    if (!isUnavailable) setActiveReel(item);
+                  }}
                   data-testid={`demo-reel-play-${item.scope}`}
-                  aria-label={`${lang === 'hi' ? 'मुफ़्त रील चलाएँ' : 'Play free reel'}: ${displayTitle}`}
-                  className="relative aspect-[16/10] w-full overflow-hidden bg-[#0B0B0E] text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E5A93C]/70"
+                  aria-label={
+                    isUnavailable
+                      ? `${MEDIA_UNAVAILABLE_SHORT}: ${displayTitle}`
+                      : `${lang === 'hi' ? 'मुफ़्त रील चलाएँ' : 'Play free reel'}: ${displayTitle}`
+                  }
+                  className="relative aspect-[16/10] w-full overflow-hidden bg-[#0B0B0E] text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E5A93C]/70 disabled:cursor-not-allowed"
                 >
                   <StoryArtwork
                     story={item.story}
                     aspect="landscape"
                     useBackdrop
-                    className="w-full h-full aspect-auto transition-transform duration-500 group-hover:scale-[1.04]"
+                    className={`w-full h-full aspect-auto transition-transform duration-500 ${isUnavailable ? 'opacity-50' : 'group-hover:scale-[1.04]'}`}
                   />
                   <div className="absolute inset-0 bg-gradient-to-t from-[#0B0B0E]/90 via-[#0B0B0E]/30 to-[#0B0B0E]/20" />
 
@@ -237,15 +246,33 @@ export const DemoReelsPage: React.FC = () => {
                       )}
                       {scopeLabel}
                     </span>
-                    <span className="text-emerald-300 bg-black/55 backdrop-blur-sm border border-emerald-400/25 rounded-full px-2 py-0.5">
-                      {lang === 'hi' ? 'मुफ़्त' : 'Free'}
+                    <span
+                      className={`bg-black/55 backdrop-blur-sm border rounded-full px-2 py-0.5 ${
+                        isUnavailable
+                          ? 'text-amber-300 border-amber-400/35'
+                          : 'text-emerald-300 border-emerald-400/25'
+                      }`}
+                    >
+                      {isUnavailable
+                        ? lang === 'hi'
+                          ? 'अनुपलब्ध'
+                          : MEDIA_UNAVAILABLE_SHORT
+                        : lang === 'hi'
+                          ? 'मुफ़्त'
+                          : 'Free'}
                     </span>
                   </div>
 
                   <div className="absolute inset-0 flex items-center justify-center">
-                    <span className="w-12 h-12 rounded-full bg-black/60 border border-white/25 text-[#F5F3EE] group-hover:bg-[#E5A93C] group-hover:text-[#0B0B0E] group-hover:border-[#E5A93C] flex items-center justify-center backdrop-blur-sm transition-colors">
-                      <Play className="w-5 h-5 fill-current translate-x-0.5" aria-hidden="true" />
-                    </span>
+                    {isUnavailable ? (
+                      <span className="px-3.5 py-1.5 rounded-full bg-black/75 border border-amber-400/35 text-xs font-medium text-amber-200 backdrop-blur-sm">
+                        {lang === 'hi' ? 'मीडिया उपलब्ध नहीं है' : MEDIA_UNAVAILABLE_SHORT}
+                      </span>
+                    ) : (
+                      <span className="w-12 h-12 rounded-full bg-black/60 border border-white/25 text-[#F5F3EE] group-hover:bg-[#E5A93C] group-hover:text-[#0B0B0E] group-hover:border-[#E5A93C] flex items-center justify-center backdrop-blur-sm transition-colors">
+                        <Play className="w-5 h-5 fill-current translate-x-0.5" aria-hidden="true" />
+                      </span>
+                    )}
                   </div>
 
                   <div className="absolute bottom-2.5 inset-x-3 flex items-center justify-between text-[11px] text-[#D6D2C9]/90">

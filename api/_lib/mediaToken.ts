@@ -48,12 +48,10 @@ export function getMediaSigningSecret(
   }
 
   // Deterministically derive a server-only signing key from already-configured server secrets
-  // so Vercel deployments with Supabase Service Role or Drive Service Account work out of the box.
+  // when MEDIA_SIGNING_SECRET is omitted.
   const secretMaterial =
     env.SUPABASE_SERVICE_ROLE_KEY?.trim() ||
-    env.GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON?.trim() ||
-    env.GOOGLE_SERVICE_ACCOUNT_JSON?.trim() ||
-    env.GOOGLE_DRIVE_PRIVATE_KEY?.trim() ||
+    env.CDN_SIGNING_SECRET?.trim() ||
     env.RAZORPAY_KEY_SECRET?.trim() ||
     '';
 
@@ -68,8 +66,8 @@ export function getMediaSigningSecret(
 }
 
 /**
- * Mints a short-lived HMAC-SHA256 signed token for /api/media/stream.
- * Encodes only { episodeId, uid, format, exp } — NEVER a Drive file ID or Drive URL.
+ * Mints a short-lived HMAC-SHA256 signed token for authenticated media playback.
+ * Encodes only { episodeId, uid, format, exp } — NEVER a raw origin storage URL or secret.
  */
 export function createMediaStreamToken(
   params: {

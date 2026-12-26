@@ -109,59 +109,11 @@ To plug in a real production storage backend (e.g., Google Cloud Storage, Cloudf
 
 ---
 
-## Google Drive Media Provider (`DriveMediaProvider` — Testing & Low-Traffic Setup)
+## Media Storage & Delivery (Backblaze B2 + Gcore CDN)
 
-Dhruv Tales includes `DriveMediaProvider` (`src/services/media/DriveProvider.ts`) backed by three Vercel TypeScript serverless functions in `/api/media/`:
+Dhruv Tales stores new media in a private S3-compatible bucket (**Backblaze B2**) and delivers playback via **Gcore CDN** (or the authenticated `/api/storage/stream` proxy fallback when CDN signing is omitted), keeping a provider-independent storage abstraction (`STORAGE_*` / `CDN_*`) for future migration to Cloudflare R2, AWS S3, or any S3-compatible provider.
 
-- `POST /api/media/authorize` — Verifies the Firebase ID token via `firebase-admin`, loads the episode, user profile, subscription, and `dailyUnlocks` from Cloud Firestore, runs the shared `canAccessEpisode()` rule, and returns a **5-minute HMAC-signed** `/api/media/stream?token=...` URL (never a raw Drive link).
-- `GET /api/media/stream` — Verifies the HMAC token & expiry, resolves the Google Drive file ID from Firestore on the server, streams byte ranges (`206 Partial Content`, `Accept-Ranges: bytes`, `Cache-Control: private, no-store`) capped at **3 MB per chunk** to stay safely inside Vercel serverless response limits.
-- `POST /api/media/import-folder` — Creator/Admin only. Scans a shared Drive folder and creates draft episodes in Firestore, merging audio & video files of the same episode number into one episode.
-
-### Step-by-Step Setup
-
-1. **Enable Google Drive API & Create a Drive Service Account (Google Cloud Console):**
-   - Select or create a Google Cloud project and enable **Google Drive API**.
-   - Go to **IAM & Admin → Service Accounts → Create Service Account** (e.g., `dhruv-tales-drive-reader`).
-   - Open the service account → **Keys → Add Key → Create new key (JSON)**. Keep the downloaded JSON file strictly outside the Git repository.
-   - Note the service account's email address (`...@<project>.iam.gserviceaccount.com`).
-2. **Share Your Media Folder in Google Drive:**
-   - Create a folder in Google Drive for your story's episodes.
-   - Click **Share**, add the Drive service account email with **Viewer** access (never make the folder "Anyone with the link").
-   - Copy the folder ID from the URL (`https://drive.google.com/drive/folders/<FOLDER_ID>`).
-3. **Prepare Firebase Admin Credentials:**
-   - In **Firebase Console → Project Settings → Service Accounts**, click **Generate new private key** (requires a standard user-owned Firebase/Google Cloud project).
-   - Keep the JSON key outside Git.
-4. **Configure Server-Side Environment Variables in Vercel:**
-   - In **Vercel Project Settings → Environment Variables** (never use `VITE_` prefix and never commit secrets):
-     - `GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON` — Single-line or base64-encoded Drive service account JSON.
-     - `FIREBASE_SERVICE_ACCOUNT_JSON` — Single-line or base64-encoded Firebase Admin service account JSON (or individual `FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`, `FIREBASE_PRIVATE_KEY`).
-     - `FIREBASE_DATABASE_ID` — Optional; set to your named Firestore database ID if not using `(default)` (auto-reads `firestoreDatabaseId` from `firebase-applet-config.json` when omitted).
-     - `MEDIA_SIGNING_SECRET` — Random 32+ byte secret (generate via `openssl rand -hex 32`).
-   - Redeploy on Vercel so `/api/media/*` picks up the new variables.
-5. **Import Episodes in Creator Studio:**
-   - Upload episode files into the shared Google Drive folder using the naming convention below.
-   - Open **Creator Studio → Episodes & Choices**, select your story, click **Import from Drive folder**, and paste the folder ID or URL.
-
-### Drive Folder File Naming Convention
-
-Files must follow `EP##_audio.<ext>` and/or `EP##_video.<ext>` (case-insensitive):
-
-```text
-EP01_audio.mp3   ┐  merged into ONE draft Episode 1
-EP01_video.mp4   ┘  with both audioRef & videoMediaRef (Audio ⇄ Video enabled)
-EP02_audio.mp3      creates draft Episode 2 (audio-only)
-EP03_video.mp4      creates draft Episode 3 (video-only)
-```
-
-- Supported audio extensions: `.mp3`, `.m4a`, `.wav`, `.ogg`, `.aac`, `.flac`, `.opus`, `.webm`.
-- Supported video extensions: `.mp4`, `.webm`, `.mov`, `.m4v` (both **9:16 portrait** and **16:9 landscape** formats are supported and played in their uploaded aspect ratio).
-- Existing episode numbers on the story are automatically **skipped** (never overwritten), and non-matching files are listed under **Invalid**.
-
-### Important Limits & Boundaries
-
-- **Testing & Low Traffic Only:** Google Drive imposes strict per-file and per-account download bandwidth quotas and is **not** a CDN or media streaming host. High concurrency will trigger `429` quota errors. Migrate to Cloudflare R2, GCS + Cloud CDN, or Mux before public launch.
-- **Not Production-Grade Content Protection:** Short-lived signed proxy URLs prevent casual link sharing and hide Drive IDs from the frontend, but this is **not** DRM (Widevine/FairPlay) and cannot prevent a determined user from saving streamed bytes.
-- **Vercel Hobby Plan:** Vercel's Hobby plan is strictly **non-commercial** and enforces serverless function execution/payload limits (hence the 3 MB per-chunk byte-range cap). Upgrade to a commercial plan or dedicated streaming host before monetizing.
+See [`docs/BACKBLAZE_GCORE_SETUP.md`](docs/BACKBLAZE_GCORE_SETUP.md) for bucket privacy, CORS, Origin Shielding, and Cloudflare Workers configuration.
 
 ---
 
@@ -175,7 +127,7 @@ Dhruv Tales enforces **one active device per user account** across **all sign-in
   - At **3 warnings**: sets `banned = true`, `isDisabled = true`, clears `activeDevice`, disables the Firebase Auth account (`updateUser(uid, { disabled: true })`), revokes refresh tokens (`revokeRefreshTokens(uid)`), and returns `403 account_banned` so the client displays the **Account Banned** screen with a support contact placeholder (`support@dhruvtales.example`).
 - `POST /api/session/logout { deviceId }` — Releases `activeDevice` on voluntary sign-out (only if the calling device owns the lock).
 - `POST /api/session/admin { targetUid, action, warningCount?, reason? }` — Admin-only endpoint supporting `ban`, `unban` (restores Firebase Auth & lets Admin set `warningCount` to `0`, `1`, or `2`), `reset_warnings`, and `force_logout` (clears `activeDevice` + revokes refresh tokens). Every action writes both an `auditLogs` entry and a `sessions` entry.
-- **All `/api/*` Routes Block Banned Users:** `verifyFirebaseBearerToken()` calls `verifyIdToken(token, true)` (checking revocation/disabled state) and inspects `users/{uid}.banned` / `isDisabled`, while `/api/media/stream` also checks `users/{uid}` before streaming bytes.
+- **All `/api/*` Routes Block Banned Users:** `verifyFirebaseBearerToken()` calls `verifyIdToken(token, true)` (checking revocation/disabled state) and inspects `users/{uid}.banned` / `isDisabled`, and authenticated storage playback endpoints enforce account status before issuing signed URLs.
 - **Firestore Rules Protection:** `firestore.rules` blocks non-admin clients from writing `warningCount`, `banned`, `bannedAt`, `banReason`, `activeDevice`, `lastSeen`, or any document in `/sessions/{sessionId}`.
 
 ### Honest Limitations of Browser-Based `deviceId`

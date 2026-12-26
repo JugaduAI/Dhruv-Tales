@@ -1,15 +1,4 @@
 import {
-  browseDriveFolder,
-  DriveServiceAccountError,
-  fetchDriveStreamWithServiceAccount,
-  getDriveFileMetadataWithServiceAccount,
-  isDriveServiceAccountConfiguredAsync,
-  resolveDriveFileByPath,
-  resolveDriveServiceAccountCredsAsync,
-  type DriveServiceAccountEnv,
-  type SecretBindingValue,
-} from './driveServiceAccount.js';
-import {
   getDefaultMimeTypeForFormat,
   isValidId,
   isValidUuid,
@@ -22,7 +11,6 @@ import {
   mapTransactionRow,
   mapUnlockRow,
   mapWalletRow,
-  resolveDriveRefForFormat,
   sanitizeDeviceInfo,
   type DbRow,
 } from './dbMappers.js';
@@ -66,13 +54,9 @@ import {
   type RazorpayEnv,
 } from './razorpayCore.js';
 import {
-  buildDriveDownloadUrl,
-  extractDriveIdStrict,
   isDirectBrowserDownloadRequest,
   isSafePublicMediaUrl,
-  isValidDriveFileId,
   normalizeUpstreamMediaUrl,
-  parseDriveConfirmFormUrl,
   sanitizeMediaContentType,
   validateRangeHeader,
 } from './mediaProxySecurity.js';
@@ -82,9 +66,11 @@ import {
   uploadCoverToSupabaseStorage,
 } from './coverUploadCore.js';
 import { handleStorageApiRequest } from './storage/storageHandlers.js';
-import type { StorageEnv } from './storage/storageConfig.js';
+import { getStorageConfigSummary, type StorageEnv } from './storage/storageConfig.js';
 
-export interface UniversalEdgeEnv extends DriveServiceAccountEnv, RazorpayEnv, StorageEnv {
+export type SecretBindingValue = string | { get(): Promise<string> } | undefined;
+
+export interface UniversalEdgeEnv extends RazorpayEnv, StorageEnv {
   MEDIA_SIGNING_SECRET?: SecretBindingValue;
   ALLOWED_ORIGINS?: string;
   SUPABASE_URL?: SecretBindingValue;
@@ -95,7 +81,7 @@ export interface UniversalEdgeEnv extends DriveServiceAccountEnv, RazorpayEnv, S
 }
 
 interface EdgeProxyPayload {
-  kind: 'drive' | 'url';
+  kind: 'url';
   target: string;
   format: 'audio' | 'video';
   exp: number;
@@ -315,13 +301,13 @@ async function importAesGcmKey(env: UniversalEdgeEnv): Promise<CryptoKey> {
       TEXT_ENCODER.encode(`dhruv-tales:media-proxy:v1:${secretRaw}`)
     );
   } else {
-    const { creds: saCreds } = await resolveDriveServiceAccountCredsAsync(env);
-    if (saCreds) {
+    const cdnSecret = await resolveEdgeSecret(env.CDN_SIGNING_SECRET as SecretBindingValue);
+    const supaServiceKey = await resolveEdgeSecret(env.SUPABASE_SERVICE_ROLE_KEY);
+    const fallback = cdnSecret.length >= 16 ? cdnSecret : supaServiceKey;
+    if (fallback && fallback.length >= 16) {
       keyMaterial = await crypto.subtle.digest(
         'SHA-256',
-        TEXT_ENCODER.encode(
-          `dhruv-tales:media-proxy-sa:v1:${saCreds.clientEmail}:${saCreds.privateKey}`
-        )
+        TEXT_ENCODER.encode(`dhruv-tales:media-proxy-fallback:v1:${fallback}`)
       );
     } else {
       keyMaterial = getOrCreateEphemeralSecretBytes();
@@ -398,7 +384,7 @@ export async function verifyEdgeProxyToken(
   try {
     const parsed = JSON.parse(TEXT_DECODER.decode(plaintextBuf)) as Partial<EdgeProxyPayload>;
     if (
-      (parsed.kind !== 'drive' && parsed.kind !== 'url') ||
+      parsed.kind !== 'url' ||
       typeof parsed.target !== 'string' ||
       !parsed.target.trim() ||
       (parsed.format !== 'audio' && parsed.format !== 'video') ||
@@ -471,11 +457,9 @@ function jsonResponse(
 async function fetchUpstreamSafe(
   initialUrl: string,
   rangeHeader: string | null,
-  method: 'GET' | 'HEAD',
-  driveFileId?: string
+  method: 'GET' | 'HEAD'
 ): Promise<Response> {
   let currentUrl = initialUrl;
-  let confirmTried = false;
 
   for (let hop = 0; hop < 6; hop += 1) {
     const safeCheck = isSafePublicMediaUrl(currentUrl);
@@ -504,159 +488,10 @@ async function fetchUpstreamSafe(
       continue;
     }
 
-    const ct = (upstream.headers.get('content-type') ?? '').toLowerCase();
-    if (driveFileId && !confirmTried && method === 'GET' && ct.includes('text/html')) {
-      confirmTried = true;
-      const html = await upstream.text();
-      const confirmUrl = parseDriveConfirmFormUrl(html, driveFileId);
-      if (confirmUrl) {
-        currentUrl = confirmUrl;
-        continue;
-      }
-    }
-
     return upstream;
   }
 
   throw new Error('Too many redirects while streaming media.');
-}
-
-async function handleDriveResolvePath(
-  request: Request,
-  env: UniversalEdgeEnv,
-  cors: Record<string, string>
-): Promise<Response> {
-  if (request.method !== 'POST') {
-    return jsonResponse(
-      { code: 'method_not_allowed', error: 'Use POST /api/drive/resolve-path.' },
-      405,
-      cors
-    );
-  }
-
-  const authCheck = await verifySupabaseJwtEdge(request.headers.get('authorization'), env);
-  if (!authCheck.ok) {
-    return jsonResponse({ code: 'unauthenticated', error: authCheck.message }, authCheck.status, cors);
-  }
-
-  let body: { path?: unknown; fileId?: unknown; slot?: unknown };
-  try {
-    body = (await request.json()) as { path?: unknown; fileId?: unknown; slot?: unknown };
-  } catch {
-    return jsonResponse({ code: 'invalid_body', error: 'Invalid JSON request body.' }, 400, cors);
-  }
-
-  const rawPath = typeof body.path === 'string' ? body.path.trim() : '';
-  const rawFileId = typeof body.fileId === 'string' ? body.fileId.trim() : '';
-  const slot: 'audio' | 'video' | 'any' =
-    body.slot === 'video' ? 'video' : body.slot === 'audio' ? 'audio' : 'any';
-
-  if (!rawPath && !rawFileId) {
-    return jsonResponse(
-      {
-        code: 'invalid_path',
-        error: 'Provide a Google Drive file path (for example: Trinetra/EP_1.wav).',
-      },
-      400,
-      cors
-    );
-  }
-
-  try {
-    const expiresAt = Date.now() + PROXY_TOKEN_TTL_MS;
-
-    if (rawFileId && !rawPath) {
-      if (!isValidDriveFileId(rawFileId)) {
-        return jsonResponse({ code: 'invalid_drive_id', error: 'Invalid Google Drive file ID.' }, 400, cors);
-      }
-      const meta = await getDriveFileMetadataWithServiceAccount(rawFileId, env);
-      if (!meta.mediaKind) {
-        return jsonResponse(
-          { code: 'not_media_file', error: `"${meta.name}" is not a supported audio or video file.` },
-          400,
-          cors
-        );
-      }
-      const streamFormat = slot === 'video' ? 'video' : meta.mediaKind;
-      const token = await signEdgeProxyToken(
-        { kind: 'drive', target: meta.id, format: streamFormat, exp: expiresAt },
-        env
-      );
-      return jsonResponse(
-        {
-          fileId: meta.id,
-          name: meta.name,
-          normalizedPath: meta.name,
-          mimeType: meta.mimeType,
-          mediaKind: meta.mediaKind,
-          sizeBytes: meta.sizeBytes,
-          durationSec: meta.durationSec,
-          width: meta.width,
-          height: meta.height,
-          previewProxyUrl: `/api/media/proxy?token=${encodeURIComponent(token)}`,
-          expiresAt,
-        },
-        200,
-        cors
-      );
-    }
-
-    const resolved = await resolveDriveFileByPath(rawPath, slot, env);
-    const streamFormat = slot === 'video' ? 'video' : resolved.mediaKind;
-    const token = await signEdgeProxyToken(
-      { kind: 'drive', target: resolved.fileId, format: streamFormat, exp: expiresAt },
-      env
-    );
-
-    return jsonResponse(
-      {
-        ...resolved,
-        previewProxyUrl: `/api/media/proxy?token=${encodeURIComponent(token)}`,
-        expiresAt,
-      },
-      200,
-      cors
-    );
-  } catch (err) {
-    if (err instanceof DriveServiceAccountError) {
-      return jsonResponse({ code: err.code, error: err.message }, err.status, cors);
-    }
-    return jsonResponse(
-      { code: 'drive_api_error', error: 'Unable to locate this file in Google Drive right now.' },
-      502,
-      cors
-    );
-  }
-}
-
-async function handleDriveBrowse(
-  request: Request,
-  url: URL,
-  env: UniversalEdgeEnv,
-  cors: Record<string, string>
-): Promise<Response> {
-  if (request.method !== 'GET') {
-    return jsonResponse({ code: 'method_not_allowed', error: 'Use GET /api/drive/browse.' }, 405, cors);
-  }
-
-  const authCheck = await verifySupabaseJwtEdge(request.headers.get('authorization'), env);
-  if (!authCheck.ok) {
-    return jsonResponse({ code: 'unauthenticated', error: authCheck.message }, authCheck.status, cors);
-  }
-
-  try {
-    const result = await browseDriveFolder(url.searchParams.get('path') ?? '', env);
-    return jsonResponse(result, 200, cors);
-  } catch (err) {
-    if (err instanceof DriveServiceAccountError) {
-      return jsonResponse({ code: err.code, error: err.message }, err.status, cors);
-    }
-    return jsonResponse(
-      { code: 'drive_api_error', error: 'Unable to list files from your Google Drive folder right now.' },
-      502,
-      cors
-    );
-  }
 }
 
 async function handleProxyToken(
@@ -690,24 +525,6 @@ async function handleProxyToken(
   }
 
   const expiresAt = Date.now() + PROXY_TOKEN_TTL_MS;
-  const driveId = extractDriveIdStrict(rawMediaId);
-  if (driveId) {
-    const token = await signEdgeProxyToken(
-      { kind: 'drive', target: driveId, format, exp: expiresAt },
-      env
-    );
-    return jsonResponse(
-      {
-        url: `/api/media/proxy?token=${encodeURIComponent(token)}`,
-        expiresAt,
-        format,
-        mimeType: format === 'video' ? 'video/mp4' : 'audio/mpeg',
-      },
-      200,
-      cors
-    );
-  }
-
   const normalized = normalizeUpstreamMediaUrl(rawMediaId);
   const safeCheck = isSafePublicMediaUrl(normalized);
   if (!safeCheck.ok) {
@@ -767,43 +584,24 @@ async function handleProxyStream(
     return jsonResponse({ code: verification.code, error: verification.message }, 401, cors);
   }
 
-  const { kind, target, format } = verification.payload;
+  const { target, format } = verification.payload;
   const rangeHeader = validateRangeHeader(request.headers.get('range') ?? undefined);
   const method = request.method === 'HEAD' ? 'HEAD' : 'GET';
 
-  let upstreamUrl = '';
-  let driveFileId: string | undefined;
-  if (kind === 'drive') {
-    if (!isValidDriveFileId(target)) {
-      return jsonResponse({ code: 'invalid_drive_id', error: 'Invalid Drive file ID.' }, 400, cors);
-    }
-    driveFileId = target;
-    upstreamUrl = buildDriveDownloadUrl(target);
-  } else {
-    const safeCheck = isSafePublicMediaUrl(target);
-    if (!safeCheck.ok) {
-      return jsonResponse({ code: 'invalid_media_url', error: safeCheck.reason }, 400, cors);
-    }
-    upstreamUrl = safeCheck.url;
+  const safeCheck = isSafePublicMediaUrl(target);
+  if (!safeCheck.ok) {
+    return jsonResponse({ code: 'invalid_media_url', error: safeCheck.reason }, 400, cors);
   }
 
   try {
-    let upstream: Response;
-    if (driveFileId && (await isDriveServiceAccountConfiguredAsync(env))) {
-      upstream = await fetchDriveStreamWithServiceAccount(driveFileId, rangeHeader, method, env);
-    } else {
-      upstream = await fetchUpstreamSafe(upstreamUrl, rangeHeader, method, driveFileId);
-    }
-
+    const upstream = await fetchUpstreamSafe(safeCheck.url, rangeHeader, method);
     const upstreamCt = (upstream.headers.get('content-type') ?? '').toLowerCase();
 
     if (!upstream.ok && upstream.status !== 206) {
       return jsonResponse(
         {
           code: 'upstream_media_error',
-          error: driveFileId
-            ? 'Unable to load media from Google Drive. Verify the folder is shared with your Service Account as Viewer.'
-            : 'Unable to load media from source.',
+          error: 'Unable to load media from source.',
         },
         upstream.status === 404 ? 404 : upstream.status === 403 ? 403 : 502,
         cors
@@ -814,8 +612,7 @@ async function handleProxyStream(
       return jsonResponse(
         {
           code: 'not_media_file',
-          error:
-            'The Google Drive file could not be read as audio or video. Check Service Account sharing permissions.',
+          error: 'The remote URL did not return a valid audio or video stream.',
         },
         502,
         cors
@@ -842,10 +639,7 @@ async function handleProxyStream(
       status: upstream.status === 206 ? 206 : 200,
       headers: outHeaders,
     });
-  } catch (err) {
-    if (err instanceof DriveServiceAccountError) {
-      return jsonResponse({ code: err.code, error: err.message }, err.status, cors);
-    }
+  } catch {
     return jsonResponse(
       { code: 'proxy_stream_error', error: 'Unable to stream this media file right now.' },
       502,
@@ -2156,219 +1950,7 @@ async function requireEdgeAdmin(
   };
 }
 
-async function handleMediaAuthorizeEdge(
-  request: Request,
-  env: UniversalEdgeEnv,
-  cors: Record<string, string>
-): Promise<Response> {
-  if (request.method !== 'POST') {
-    return jsonResponse(
-      { code: 'method_not_allowed', error: 'Use POST /api/media/authorize.' },
-      405,
-      cors
-    );
-  }
 
-  let body: { episodeId?: unknown; format?: unknown };
-  try {
-    body = (await request.json()) as { episodeId?: unknown; format?: unknown };
-  } catch {
-    return jsonResponse({ code: 'invalid_body', error: 'Invalid JSON request body.' }, 400, cors);
-  }
-
-  const episodeId =
-    typeof body.episodeId === 'string' && isValidId(body.episodeId.trim())
-      ? body.episodeId.trim()
-      : null;
-  const format = body.format === 'audio' || body.format === 'video' ? body.format : null;
-  if (!episodeId || !format) {
-    return jsonResponse(
-      {
-        code: 'invalid_request',
-        error: 'Request body must include valid episodeId and format ("audio" or "video").',
-      },
-      400,
-      cors
-    );
-  }
-
-  const supaCfg = await resolveEdgeSupabaseConfig(env);
-  if (!supaCfg.url || (!supaCfg.serviceRoleKey && !supaCfg.anonKey)) {
-    return jsonResponse(
-      {
-        code: 'server_not_configured',
-        error: 'Supabase credentials are not configured on the server.',
-      },
-      503,
-      cors
-    );
-  }
-
-  // Optional authentication: verify caller JWT if provided
-  const authHeader = request.headers.get('authorization');
-  let authedUid: string | null = null;
-  let authedProfile: ReturnType<typeof mapProfileRow> | null = null;
-  if (authHeader && /^Bearer\s+.+/i.test(authHeader)) {
-    const authCheck = await verifySupabaseJwtEdge(authHeader, env, { requireServiceRole: false });
-    if (!authCheck.ok) {
-      if (authCheck.status === 403 && authCheck.code === 'account_banned') {
-        return jsonResponse(
-          {
-            code: authCheck.code,
-            error: authCheck.message,
-            ...(authCheck.banReason ? { reason: authCheck.banReason } : {}),
-          },
-          403,
-          cors
-        );
-      }
-    } else {
-      authedUid = authCheck.uid;
-      authedProfile = authCheck.profile;
-    }
-  }
-
-  const dbKey = supaCfg.serviceRoleKey || supaCfg.anonKey;
-  const dbAuthHeader = supaCfg.serviceRoleKey
-    ? `Bearer ${supaCfg.serviceRoleKey}`
-    : authHeader && /^Bearer\s+.+/i.test(authHeader)
-      ? authHeader
-      : `Bearer ${supaCfg.anonKey}`;
-  const readHeaders: Record<string, string> = {
-    apikey: dbKey,
-    Authorization: dbAuthHeader,
-    Accept: 'application/json',
-  };
-
-  try {
-    const [epRes, ecoRes] = await Promise.all([
-      fetch(
-        `${supaCfg.url}/rest/v1/episodes?id=eq.${encodeURIComponent(episodeId)}&select=*&limit=1`,
-        { headers: readHeaders }
-      ),
-      fetch(`${supaCfg.url}/rest/v1/economy_settings?id=eq.economy&select=*&limit=1`, {
-        headers: readHeaders,
-      }),
-    ]);
-
-    const epRows = epRes.ok ? ((await epRes.json()) as DbRow[]) : [];
-    const epRow = epRows[0];
-    if (!epRow || epRow.is_deleted === true) {
-      return jsonResponse({ code: 'episode_not_found', error: 'Episode not found.' }, 404, cors);
-    }
-
-    const ecoRows = ecoRes.ok ? ((await ecoRes.json()) as DbRow[]) : [];
-    const episode = mapEpisodeRow(epRow);
-    const economySettings = mapEconomySettingsRow(ecoRows[0] ?? null);
-
-    let story: ReturnType<typeof mapStoryRow> | null = null;
-    if (episode.storyId) {
-      const storyRes = await fetch(
-        `${supaCfg.url}/rest/v1/stories?id=eq.${encodeURIComponent(episode.storyId)}&select=*&limit=1`,
-        { headers: readHeaders }
-      );
-      const storyRows = storyRes.ok ? ((await storyRes.json()) as DbRow[]) : [];
-      if (storyRows[0]?.is_deleted === true) {
-        return jsonResponse(
-          { code: 'episode_not_found', error: 'Story has been archived or removed.' },
-          404,
-          cors
-        );
-      }
-      if (storyRows[0]) {
-        story = mapStoryRow(storyRows[0]);
-      }
-    }
-
-    const { ref: driveRef, resolvedFormat } = resolveDriveRefForFormat(episode, format);
-    if (!driveRef) {
-      return jsonResponse(
-        {
-          code: 'file_not_found',
-          error: `This episode does not have a Google Drive ${format} file attached.`,
-        },
-        404,
-        cors
-      );
-    }
-
-    const effectivePrice = resolveEffectiveEpisodePrice(episode, story);
-    let episodeUnlocks: ReturnType<typeof mapUnlockRow>[] = [];
-    let dailyUnlocks: ReturnType<typeof mapDailyUnlockRow>[] = [];
-
-    if (authedUid) {
-      const [unlRes, dailyRes] = await Promise.all([
-        fetch(
-          `${supaCfg.url}/rest/v1/unlocks?user_id=eq.${encodeURIComponent(authedUid)}&episode_id=eq.${encodeURIComponent(episode.id)}&select=*&limit=1`,
-          { headers: readHeaders }
-        ),
-        fetch(
-          `${supaCfg.url}/rest/v1/daily_unlocks?user_id=eq.${encodeURIComponent(authedUid)}&select=*&limit=100`,
-          { headers: readHeaders }
-        ),
-      ]);
-      const unlRows = unlRes.ok ? ((await unlRes.json()) as DbRow[]) : [];
-      const dailyRows = dailyRes.ok ? ((await dailyRes.json()) as DbRow[]) : [];
-      episodeUnlocks = unlRows.map(mapUnlockRow);
-      dailyUnlocks = dailyRows.map(mapDailyUnlockRow);
-    } else if (effectivePrice > 0) {
-      return jsonResponse(
-        {
-          code: 'unauthenticated',
-          priceCoins: effectivePrice,
-          error: 'Sign in and unlock this episode with stars to play it.',
-        },
-        401,
-        cors
-      );
-    }
-
-    const access = canAccessEpisode(authedProfile, episode, {
-      story,
-      episodeUnlocks,
-      dailyUnlocks,
-      economySettings,
-    });
-
-    if (!access.allowed) {
-      return jsonResponse(
-        {
-          code: 'no_access',
-          reason: access.reason,
-          priceCoins: access.effectivePriceCoins,
-          error: `Unlock this episode for ${access.effectivePriceCoins} stars to watch or listen.`,
-        },
-        authedUid ? 403 : 401,
-        cors
-      );
-    }
-
-    const expiresAt = Date.now() + PROXY_TOKEN_TTL_MS;
-    const token = await signEdgeProxyToken(
-      { kind: 'drive', target: driveRef.id, format: resolvedFormat, exp: expiresAt },
-      env
-    );
-    const streamUrl = `/api/media/stream?token=${encodeURIComponent(token)}`;
-    return jsonResponse(
-      {
-        ok: true,
-        url: streamUrl,
-        streamUrl,
-        expiresAt,
-        format: resolvedFormat,
-        mimeType: getDefaultMimeTypeForFormat(resolvedFormat),
-      },
-      200,
-      cors
-    );
-  } catch {
-    return jsonResponse(
-      { code: 'internal_error', error: 'Unable to authorize media playback right now.' },
-      500,
-      cors
-    );
-  }
-}
 
 async function handleCoinsAdminAdjustEdge(
   request: Request,
@@ -3343,20 +2925,11 @@ export async function handleUniversalEdgeApiRequest(
   if (path === '/api/admin/cms') {
     return handleAdminCmsEdge(request, env, cors);
   }
-  if (path === '/api/drive/resolve-path') {
-    return handleDriveResolvePath(request, env, cors);
-  }
-  if (path === '/api/drive/browse') {
-    return handleDriveBrowse(request, url, env, cors);
-  }
   if (path === '/api/media/authorize') {
-    return handleMediaAuthorizeEdge(request, env, cors);
+    return handleStorageApiRequest('playback-url', request, url, env, cors);
   }
   if (path === '/api/media/upload-cover') {
     return handleMediaUploadCoverEdge(request, env, cors);
-  }
-  if (path === '/api/media/stream') {
-    return handleProxyStream(request, url, env, cors);
   }
   if (path === '/api/media/proxy-token') {
     return handleProxyToken(request, env, cors);
@@ -3369,11 +2942,11 @@ export async function handleUniversalEdgeApiRequest(
     return handleStorageApiRequest(action, request, url, env, cors);
   }
   if (path === '/api/health') {
-    const [{ diagnostic }, razorpayConfigured, supaCfg] = await Promise.all([
-      resolveDriveServiceAccountCredsAsync(env),
+    const [razorpayConfigured, supaCfg] = await Promise.all([
       isRazorpayConfigured(env),
       resolveEdgeSupabaseConfig(env),
     ]);
+    const storageSummary = getStorageConfigSummary(env);
     return jsonResponse(
       {
         ok: true,
@@ -3381,10 +2954,12 @@ export async function handleUniversalEdgeApiRequest(
         proxy: true,
         supabaseConfigured: Boolean(supaCfg.url && (supaCfg.serviceRoleKey || supaCfg.anonKey)),
         supabaseAdminConfigured: Boolean(supaCfg.url && supaCfg.serviceRoleKey),
-        driveConfigured: diagnostic.configured,
-        driveServiceAccountConfigured: diagnostic.configured,
-        driveStatus: diagnostic.status,
-        runtimeBindingsCount: diagnostic.runtimeBindingsCount ?? 0,
+        storageProvider: storageSummary.storageProvider,
+        storageConfigured: storageSummary.storageConfigured,
+        cdnProvider: storageSummary.cdnProvider,
+        cdnConfigured: storageSummary.cdnConfigured,
+        cdnSigningConfigured: storageSummary.cdnSigningConfigured,
+        deliveryMode: storageSummary.deliveryMode,
         razorpayConfigured,
       },
       200,

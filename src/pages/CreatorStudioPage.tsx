@@ -12,7 +12,6 @@ import {
   Edit3,
   ExternalLink,
   Film,
-  FolderOpen,
   GitBranch,
   Layers,
   Loader2,
@@ -21,7 +20,6 @@ import {
   Play,
   Plus,
   RefreshCw,
-  Search,
   ShieldCheck,
   Star,
   Trash2,
@@ -31,10 +29,14 @@ import {
 import { AutoResizeTextarea } from '../components/AutoResizeTextarea';
 import { CoverImageUploader } from '../components/CoverImageUploader';
 import { PortraitVideoFrame } from '../components/PortraitVideoFrame';
-import { DriveFolderPicker } from '../components/studio/DriveFolderPicker';
 import { StorageUploadButton } from '../components/studio/StorageUploadButton';
 import { StoryTrailerSection } from '../components/studio/StoryTrailerSection';
 import { getStoryTrailer } from '../services/media/trailerStore';
+import {
+  hasAnyUnavailableEpisodeMedia,
+  isMediaRefUnavailable,
+  MEDIA_UNAVAILABLE_SHORT,
+} from '../utils/mediaAvailability';
 import { useAudioPlayer } from '../hooks/useAudioPlayer';
 import { useAppData } from '../hooks/useAuthAndActivity';
 import { useLanguage } from '../hooks/useLanguage';
@@ -54,11 +56,6 @@ import {
   SUPPORTED_AUDIO_FORMAT_LABEL,
   SUPPORTED_VIDEO_FORMAT_LABEL,
 } from '../services/media';
-import {
-  formatBytesReadable,
-  resolveDrivePathWithServiceAccount,
-  type DriveBrowseFileItem,
-} from '../services/media/drivePathClient';
 import {
   detectVideoAspectFormat,
   formatVideoDimensions,
@@ -195,7 +192,7 @@ export const CreatorStudioPage: React.FC = () => {
   const [studioPreviewUrl, setStudioPreviewUrl] = useState<string | null>(null);
   const [studioPreviewLoading, setStudioPreviewLoading] = useState(false);
 
-  // Service Account Google Drive Path state & automatic real duration/dimension detection
+  // Storage upload & relative object path metadata state
   type SlotProbeState = {
     status: 'idle' | 'probing' | 'verified' | 'unverified';
     durationSec?: number | null;
@@ -210,7 +207,6 @@ export const CreatorStudioPage: React.FC = () => {
   const [audioProbe, setAudioProbe] = useState<SlotProbeState>({ status: 'idle' });
   const [videoPathInput, setVideoPathInput] = useState('');
   const [videoProbe, setVideoProbe] = useState<SlotProbeState>({ status: 'idle' });
-  const [driveBrowserSlot, setDriveBrowserSlot] = useState<'audio' | 'video' | null>(null);
   const [durationDetected, setDurationDetected] = useState(false);
   const audioProbeSeqRef = useRef(0);
   const videoProbeSeqRef = useRef(0);
@@ -218,7 +214,7 @@ export const CreatorStudioPage: React.FC = () => {
   // Delete story confirmation
   const [deleteStoryTarget, setDeleteStoryTarget] = useState<Story | null>(null);
 
-  // Resolve inline Studio preview URL (prefers encrypted proxy URL returned by Drive path resolver)
+  // Resolve inline Studio preview URL (Backblaze B2 / Gcore CDN or authenticated stream proxy)
   useEffect(() => {
     let cancelled = false;
     const videoRef = episodeForm?.videoMediaRef;
@@ -498,123 +494,14 @@ export const CreatorStudioPage: React.FC = () => {
     }
   };
 
-  // --- Service Account Drive Path Resolution & Real Duration Detection ---
-  const resolveDriveSlot = useCallback(
-    async (
-      slot: 'audio' | 'video',
-      input: { path?: string; fileId?: string }
-    ): Promise<{ ok: true; mediaRef: MediaRef; durationSec?: number } | { ok: false; error: string }> => {
-      const seqRef = slot === 'audio' ? audioProbeSeqRef : videoProbeSeqRef;
-      const setProbe = slot === 'audio' ? setAudioProbe : setVideoProbe;
-      const seq = ++seqRef.current;
-
-      const rawPath = input.path?.trim() ?? '';
-      let rawFileId = input.fileId?.trim() ?? '';
-
-      // If the creator pasted a Google Drive share URL, extract its File ID automatically
-      let effectivePath = rawPath;
-      if (rawPath && /^https?:\/\//i.test(rawPath)) {
-        const driveMatch =
-          rawPath.match(/\/file\/d\/([a-zA-Z0-9_-]{10,120})/i) ??
-          rawPath.match(/[?&]id=([a-zA-Z0-9_-]{10,120})/i);
-        if (driveMatch?.[1]) {
-          rawFileId = driveMatch[1];
-          effectivePath = '';
-        } else {
-          const msg =
-            'Paste a Google Drive file link (drive.google.com/file/d/...), type a path inside your Drive folder (e.g. Trinetra/EP_1.mp3), or click Browse Drive.';
-          setProbe({ status: 'unverified', message: msg });
-          return { ok: false, error: msg };
-        }
-      }
-
-      setProbe({
-        status: 'probing',
-        message: effectivePath
-          ? `Locating "${effectivePath}" via Service Account & detecting real duration…`
-          : `Reading Google Drive ${slot} metadata via Service Account…`,
-      });
-
-      try {
-        const resolved = await resolveDrivePathWithServiceAccount({
-          ...(effectivePath ? { path: effectivePath } : { fileId: rawFileId }),
-          slot,
-        });
-        if (seqRef.current !== seq) {
-          return { ok: false, error: 'Superseded by newer lookup.' };
-        }
-
-        const mediaRef: MediaRef = {
-          provider: 'drive',
-          id: resolved.fileId,
-          type: slot,
-        };
-
-        setEpisodeForm((prev) => {
-          if (!prev) return prev;
-          const nextDur =
-            resolved.durationSec && resolved.durationSec > 0
-              ? resolved.durationSec
-              : prev.durationSec;
-          return slot === 'video'
-            ? { ...prev, videoMediaRef: mediaRef, durationSec: nextDur }
-            : { ...prev, audioRef: mediaRef, durationSec: nextDur };
-        });
-
-        if (resolved.durationSec && resolved.durationSec > 0) {
-          setDurationDetected(true);
-        }
-
-        if (slot === 'video' && resolved.width && resolved.height) {
-          setVideoDetectedDimensions({ width: resolved.width, height: resolved.height });
-          setStudioPreviewAspect(detectVideoAspectFormat(resolved.width, resolved.height));
-          setStudioPreviewNaturalAspect(resolved.width / resolved.height);
-        }
-
-        const detailParts = [
-          resolved.name,
-          slot === 'video' && resolved.width && resolved.height
-            ? `${formatVideoDimensions(resolved.width, resolved.height)} (original)`
-            : '',
-          resolved.durationSec ? `Real duration: ${formatRealDuration(resolved.durationSec)}` : '',
-          resolved.sizeBytes ? formatBytesReadable(resolved.sizeBytes) : '',
-        ].filter(Boolean);
-
-        setProbe({
-          status: 'verified',
-          durationSec: resolved.durationSec ?? null,
-          width: resolved.width,
-          height: resolved.height,
-          resolvedUrl: resolved.previewProxyUrl,
-          fileName: resolved.name,
-          sizeBytes: resolved.sizeBytes,
-          message: `Found in Google Drive · ${detailParts.join(' · ')}`,
-        });
-
-        return { ok: true, mediaRef, durationSec: resolved.durationSec };
-      } catch (err) {
-        if (seqRef.current !== seq) {
-          return { ok: false, error: 'Superseded by newer lookup.' };
-        }
-        const msg =
-          err instanceof Error
-            ? err.message
-            : 'Could not find this path in Google Drive using the Service Account.';
-        setProbe({ status: 'unverified', message: msg });
-        return { ok: false, error: msg };
-      }
-    },
-    []
-  );
-
-  const handleDriveFilePicked = (slot: 'audio' | 'video', file: DriveBrowseFileItem) => {
-    setDriveBrowserSlot(null);
-    if (slot === 'audio') {
-      setAudioPathInput(file.path);
-    } else {
-      setVideoPathInput(file.path);
-    }
-    void resolveDriveSlot(slot, { path: file.path });
+  // --- Episode Storage Object Path Helper (Backblaze B2 / S3-compatible) ---
+  const isValidRelativeStoragePath = (rawPath: string): boolean => {
+    const trimmed = rawPath.trim();
+    return (
+      /^(audio|video|trailers|demos|thumbnails)\/[a-zA-Z0-9._-]+\/[a-zA-Z0-9._/-]+$/.test(
+        trimmed
+      ) && !trimmed.includes('..')
+    );
   };
 
   // --- Episode CRUD & Reorder Handlers ---
@@ -623,7 +510,6 @@ export const CreatorStudioPage: React.FC = () => {
     setBanner(null);
     audioProbeSeqRef.current += 1;
     videoProbeSeqRef.current += 1;
-    setDriveBrowserSlot(null);
     setVideoDetectedDimensions(null);
     setStudioPreviewNaturalAspect(null);
     setDurationDetected(false);
@@ -664,7 +550,6 @@ export const CreatorStudioPage: React.FC = () => {
     setBanner(null);
     audioProbeSeqRef.current += 1;
     videoProbeSeqRef.current += 1;
-    setDriveBrowserSlot(null);
     setVideoDetectedDimensions(null);
     setStudioPreviewNaturalAspect(null);
     setAudioProbe({ status: 'idle' });
@@ -697,15 +582,25 @@ export const CreatorStudioPage: React.FC = () => {
               { id: `opt-${Date.now()}-2`, labelEn: '', labelHi: '', nextEpisodeId: '' },
             ],
     });
-    setAudioPathInput('');
-    setVideoPathInput('');
+    setAudioPathInput(existingAudio.provider === 's3' ? existingAudio.id : '');
+    setVideoPathInput(ep.videoMediaRef?.provider === 's3' ? ep.videoMediaRef.id : '');
     setEpisodeModalOpen(true);
 
-    if (existingAudio.provider === 'drive' && !isPlaceholderMediaRef(existingAudio)) {
-      void resolveDriveSlot('audio', { fileId: existingAudio.id });
+    if (existingAudio.provider === 's3' && !isPlaceholderMediaRef(existingAudio)) {
+      setAudioProbe({
+        status: 'verified',
+        fileName: existingAudio.id,
+        durationSec: ep.durationSec > 1 ? ep.durationSec : null,
+        message: `Storage object: ${existingAudio.id}`,
+      });
     }
-    if (ep.videoMediaRef && ep.videoMediaRef.provider === 'drive' && !isPlaceholderMediaRef(ep.videoMediaRef)) {
-      void resolveDriveSlot('video', { fileId: ep.videoMediaRef.id });
+    if (ep.videoMediaRef && ep.videoMediaRef.provider === 's3' && !isPlaceholderMediaRef(ep.videoMediaRef)) {
+      setVideoProbe({
+        status: 'verified',
+        fileName: ep.videoMediaRef.id,
+        durationSec: ep.durationSec > 1 ? ep.durationSec : null,
+        message: `Storage object: ${ep.videoMediaRef.id}`,
+      });
     }
   };
 
@@ -747,38 +642,28 @@ export const CreatorStudioPage: React.FC = () => {
         ? episodeForm.durationSec
         : 1);
 
-    // If creator typed a Drive path without clicking Find first, resolve it now automatically via Service Account!
-    const isAudioS3Path =
-      episodeForm.audioRef?.provider === 's3' &&
-      audioPathInput.trim() === episodeForm.audioRef.id;
-    if (audioPathInput.trim() && audioProbe.status !== 'verified' && !isAudioS3Path) {
-      setBusy(true);
-      const res = await resolveDriveSlot('audio', { path: audioPathInput.trim() });
-      setBusy(false);
-      if (!res.ok) {
-        setBanner({ type: 'error', text: res.error });
+    // Accept relative Backblaze B2 / S3 object paths entered directly
+    if (audioPathInput.trim() && audioPathInput.trim() !== episodeForm.audioRef?.id) {
+      if (isValidRelativeStoragePath(audioPathInput)) {
+        resolvedAudioRef = { provider: 's3', id: audioPathInput.trim(), type: 'audio' };
+      } else {
+        setBanner({
+          type: 'error',
+          text: 'Please upload an audio file directly or enter a valid relative storage path (e.g. audio/story-id/ep-1.mp3).',
+        });
         return;
-      }
-      resolvedAudioRef = res.mediaRef;
-      if (res.durationSec && res.durationSec > 0) {
-        resolvedDuration = res.durationSec;
       }
     }
 
-    const isVideoS3Path =
-      episodeForm.videoMediaRef?.provider === 's3' &&
-      videoPathInput.trim() === episodeForm.videoMediaRef.id;
-    if (videoPathInput.trim() && videoProbe.status !== 'verified' && !isVideoS3Path) {
-      setBusy(true);
-      const res = await resolveDriveSlot('video', { path: videoPathInput.trim() });
-      setBusy(false);
-      if (!res.ok) {
-        setBanner({ type: 'error', text: res.error });
+    if (videoPathInput.trim() && videoPathInput.trim() !== episodeForm.videoMediaRef?.id) {
+      if (isValidRelativeStoragePath(videoPathInput)) {
+        resolvedVideoRef = { provider: 's3', id: videoPathInput.trim(), type: 'video' };
+      } else {
+        setBanner({
+          type: 'error',
+          text: 'Please upload a video file directly or enter a valid relative storage path (e.g. video/story-id/ep-1.mp4).',
+        });
         return;
-      }
-      resolvedVideoRef = res.mediaRef;
-      if (res.durationSec && res.durationSec > 0) {
-        resolvedDuration = res.durationSec;
       }
     }
 
@@ -789,7 +674,7 @@ export const CreatorStudioPage: React.FC = () => {
     if (!hasRealAudio && !hasRealVideo) {
       setBanner({
         type: 'error',
-        text: 'Enter a Google Drive file path (for example: Trinetra/EP_1.wav) or pick a file using Browse Drive before saving.',
+        text: 'Upload an audio or video file to Backblaze B2 storage (or enter a relative object path like audio/story-id/ep-1.mp3) before saving.',
       });
       return;
     }
@@ -996,7 +881,7 @@ export const CreatorStudioPage: React.FC = () => {
             <Layers className="w-4 h-4 text-[#E5A93C]" aria-hidden="true" />
           </div>
           <p className="font-display text-3xl font-semibold text-[#F5F3EE]">{stats.totalEpisodes}</p>
-          <p className="text-[11px] text-[#8A857B]">Google Drive (Service Account)</p>
+          <p className="text-[11px] text-[#8A857B]">Backblaze B2 + Gcore CDN</p>
         </div>
 
         <div className="rounded-2xl bg-[#141418] border border-white/[0.08] p-5 space-y-2">
@@ -1299,11 +1184,18 @@ export const CreatorStudioPage: React.FC = () => {
                         {ep.priceCoins === 0 ? t('common.free') : `${ep.priceCoins} ${t('coins.unit')}`}
                       </span>
                       <span className="text-[#55524B]">·</span>
-                      <span className="inline-flex items-center gap-1 text-[#A39E93]">
-                        <Mic className="w-3 h-3 text-[#E5A93C]" aria-hidden="true" />
-                        {(ep.audioRef ?? ep.mediaRef).provider}:{(ep.audioRef ?? ep.mediaRef).id.slice(0, 22)}
-                      </span>
-                      {ep.videoMediaRef && (
+                      {hasAnyUnavailableEpisodeMedia(ep) ? (
+                        <span className="inline-flex items-center gap-1 text-amber-300 font-medium">
+                          <AlertTriangle className="w-3 h-3" aria-hidden="true" />
+                          {MEDIA_UNAVAILABLE_SHORT}
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 text-[#A39E93]">
+                          <Mic className="w-3 h-3 text-[#E5A93C]" aria-hidden="true" />
+                          {(ep.audioRef ?? ep.mediaRef).provider}:{(ep.audioRef ?? ep.mediaRef).id.slice(0, 22)}
+                        </span>
+                      )}
+                      {ep.videoMediaRef && !isMediaRefUnavailable(ep.videoMediaRef) && (
                         <>
                           <span className="text-[#55524B]">·</span>
                           <span className="inline-flex items-center gap-1 text-[#F3C669]">
@@ -1348,7 +1240,7 @@ export const CreatorStudioPage: React.FC = () => {
                     >
                       <ArrowDown className="w-4 h-4" aria-hidden="true" />
                     </button>
-                    {ep.videoMediaRef && (
+                    {ep.videoMediaRef && !isMediaRefUnavailable(ep.videoMediaRef) && (
                       <button
                         type="button"
                         data-testid={`studio-preview-ep-${ep.episodeNumber}`}
@@ -1362,10 +1254,14 @@ export const CreatorStudioPage: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => openEditEpisode(ep)}
-                      className="min-h-[40px] px-3.5 rounded-xl bg-[#1C1C22] border border-white/10 text-xs font-medium text-[#F5F3EE] hover:border-[#E5A93C]/50 inline-flex items-center gap-1.5"
+                      className={`min-h-[40px] px-3.5 rounded-xl border text-xs font-medium inline-flex items-center gap-1.5 ${
+                        hasAnyUnavailableEpisodeMedia(ep)
+                          ? 'bg-amber-500/15 border-amber-400/40 text-amber-200 hover:bg-amber-500/25'
+                          : 'bg-[#1C1C22] border-white/10 text-[#F5F3EE] hover:border-[#E5A93C]/50'
+                      }`}
                     >
                       <Edit3 className="w-3.5 h-3.5" aria-hidden="true" />
-                      {t('common.edit')}
+                      {hasAnyUnavailableEpisodeMedia(ep) ? 'Replace Media' : t('common.edit')}
                     </button>
                     <button
                       type="button"
@@ -1964,12 +1860,12 @@ export const CreatorStudioPage: React.FC = () => {
               </div>
             </div>
 
-            {/* Google Drive Path Slots (Service Account Only — No Link Pasting) */}
+            {/* Backblaze B2 / S3 Direct Media Upload Slots */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 rounded-xl bg-[#0B0B0E] border border-white/[0.08] p-4">
               {/* AUDIO SLOT */}
               <div className="space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <p className="text-xs font-medium text-[#F5F3EE]">Audio File (Direct Upload or Drive)</p>
+                  <p className="text-xs font-medium text-[#F5F3EE]">Audio File (Backblaze B2)</p>
                   <div className="flex items-center gap-1.5 flex-wrap">
                     <StorageUploadButton
                       storyId={selectedStory?.id ?? ''}
@@ -1977,7 +1873,13 @@ export const CreatorStudioPage: React.FC = () => {
                       category="audio"
                       purpose="episode"
                       compact
-                      label="Upload MP3/M4A"
+                      label={
+                        episodeForm.id && !isPlaceholderMediaRef(episodeForm.audioRef)
+                          ? 'Replace Audio'
+                          : isMediaRefUnavailable(episodeForm.audioRef) && episodeForm.id
+                            ? 'Replace Audio'
+                            : 'Upload MP3/M4A'
+                      }
                       testId="studio-upload-audio-storage-btn"
                       onUploaded={(res) => {
                         setAudioPathInput(res.objectPath);
@@ -1991,71 +1893,51 @@ export const CreatorStudioPage: React.FC = () => {
                         });
                       }}
                     />
-                    <button
-                      type="button"
-                      data-testid="studio-browse-audio-drive-btn"
-                      onClick={() =>
-                        setDriveBrowserSlot((cur) => (cur === 'audio' ? null : 'audio'))
-                      }
-                      className="min-h-[30px] px-2.5 rounded-lg bg-[#141418] border border-[#E5A93C]/35 text-[11px] font-medium text-[#F3C669] hover:bg-[#E5A93C]/15 inline-flex items-center gap-1.5 transition-colors"
-                    >
-                      <FolderOpen className="w-3.5 h-3.5" aria-hidden="true" />
-                      Browse Drive
-                    </button>
                   </div>
                 </div>
+                {episodeForm.id && isMediaRefUnavailable(episodeForm.audioRef) && (
+                  <p className="text-[11px] leading-snug text-amber-300 inline-flex items-start gap-1.5">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+                    <span>
+                      Media unavailable — upload a replacement file. Existing episode ID, unlocks, and progress are preserved until replaced.
+                    </span>
+                  </p>
+                )}
 
                 <div className="space-y-1.5">
                   <label htmlFor="studio-audio-path-input" className="text-[11px] text-[#A39E93] block">
-                    Enter path inside your private Drive folder (no URL needed)
+                    Relative storage object path (auto-filled after upload)
                   </label>
-                  <div className="flex items-center gap-1.5">
-                    <input
-                      id="studio-audio-path-input"
-                      data-testid="studio-audio-path-input"
-                      type="text"
-                      value={audioPathInput}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        setAudioPathInput(val);
-                        if (!val.trim()) {
-                          audioProbeSeqRef.current += 1;
-                          setAudioProbe({ status: 'idle' });
-                        } else if (audioProbe.status !== 'idle') {
-                          setAudioProbe({ status: 'idle' });
-                        }
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' && audioPathInput.trim()) {
-                          e.preventDefault();
-                          void resolveDriveSlot('audio', { path: audioPathInput.trim() });
-                        }
-                      }}
-                      placeholder="e.g. Trinetra/EP_1.wav"
-                      className="flex-1 min-w-0 h-10 px-3 rounded-lg bg-[#141418] border border-white/15 text-xs text-[#F5F3EE] placeholder:text-[#66625B] focus:outline-none focus:border-[#E5A93C]"
-                    />
-                    <button
-                      type="button"
-                      data-testid="studio-find-audio-path-btn"
-                      disabled={!audioPathInput.trim() || audioProbe.status === 'probing'}
-                      onClick={() => void resolveDriveSlot('audio', { path: audioPathInput.trim() })}
-                      className="h-10 px-3 rounded-lg bg-[#E5A93C] text-[#0B0B0E] hover:bg-[#F3C669] disabled:opacity-45 text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 transition-colors"
-                    >
-                      {audioProbe.status === 'probing' ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                      ) : (
-                        <Search className="w-3.5 h-3.5" aria-hidden="true" />
-                      )}
-                      Find
-                    </button>
-                  </div>
+                  <input
+                    id="studio-audio-path-input"
+                    data-testid="studio-audio-path-input"
+                    type="text"
+                    value={audioPathInput}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setAudioPathInput(val);
+                      if (!val.trim()) {
+                        audioProbeSeqRef.current += 1;
+                        setAudioProbe({ status: 'idle' });
+                      } else if (isValidRelativeStoragePath(val)) {
+                        setEpisodeForm((prev) =>
+                          prev
+                            ? { ...prev, audioRef: { provider: 's3', id: val.trim(), type: 'audio' } }
+                            : prev
+                        );
+                        setAudioProbe({
+                          status: 'verified',
+                          fileName: val.trim(),
+                          message: `Storage object: ${val.trim()}`,
+                        });
+                      } else {
+                        setAudioProbe({ status: 'idle' });
+                      }
+                    }}
+                    placeholder="audio/story-id/episode-id.mp3"
+                    className="w-full h-10 px-3 rounded-lg bg-[#141418] border border-white/15 text-xs text-[#F5F3EE] placeholder:text-[#66625B] focus:outline-none focus:border-[#E5A93C]"
+                  />
 
-                  {audioProbe.status === 'probing' && (
-                    <p className="text-[11px] leading-snug text-[#F3C669] inline-flex items-center gap-1.5">
-                      <Loader2 className="w-3 h-3 animate-spin shrink-0" aria-hidden="true" />
-                      {audioProbe.message}
-                    </p>
-                  )}
                   {audioProbe.status === 'verified' && (
                     <p className="text-[11px] leading-snug text-emerald-300 inline-flex items-start gap-1.5">
                       <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5" aria-hidden="true" />
@@ -2071,12 +1953,12 @@ export const CreatorStudioPage: React.FC = () => {
                 </div>
 
                 <p className="text-[11px] text-[#8A857B] leading-relaxed">
-                  All audio formats supported: {SUPPORTED_AUDIO_FORMAT_LABEL}
+                  Supported audio formats: {SUPPORTED_AUDIO_FORMAT_LABEL}
                 </p>
 
                 {!isPlaceholderMediaRef(episodeForm.audioRef) && (
                   <p className="text-[11px] text-[#A39E93] truncate">
-                    Attached: {audioProbe.fileName || 'Google Drive audio file'}
+                    Attached: {audioProbe.fileName || episodeForm.audioRef.id}
                     {audioProbe.durationSec && audioProbe.durationSec > 0 && (
                       <span className="ml-1.5 text-emerald-400 font-mono-tabular">
                         · {formatRealDuration(audioProbe.durationSec)}
@@ -2123,7 +2005,9 @@ export const CreatorStudioPage: React.FC = () => {
                       category="video"
                       purpose="episode"
                       compact
-                      label="Upload MP4/WebM"
+                      label={
+                        episodeForm.videoMediaRef ? 'Replace Video' : 'Upload MP4/WebM'
+                      }
                       testId="studio-upload-video-storage-btn"
                       onUploaded={(res) => {
                         setVideoPathInput(res.objectPath);
@@ -2137,71 +2021,54 @@ export const CreatorStudioPage: React.FC = () => {
                         });
                       }}
                     />
-                    <button
-                      type="button"
-                      data-testid="studio-browse-video-drive-btn"
-                      onClick={() =>
-                        setDriveBrowserSlot((cur) => (cur === 'video' ? null : 'video'))
-                      }
-                      className="min-h-[30px] px-2.5 rounded-lg bg-[#141418] border border-[#E5A93C]/35 text-[11px] font-medium text-[#F3C669] hover:bg-[#E5A93C]/15 inline-flex items-center gap-1.5 transition-colors"
-                    >
-                      <FolderOpen className="w-3.5 h-3.5" aria-hidden="true" />
-                      Browse Drive
-                    </button>
                   </div>
                 </div>
+                {episodeForm.videoMediaRef && isMediaRefUnavailable(episodeForm.videoMediaRef) && (
+                  <p className="text-[11px] leading-snug text-amber-300 inline-flex items-start gap-1.5">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+                    <span>
+                      Media unavailable — upload a replacement video. Existing reference is kept until upload succeeds.
+                    </span>
+                  </p>
+                )}
 
                 <div className="space-y-1.5">
                   <label htmlFor="studio-video-path-input" className="text-[11px] text-[#A39E93] block">
-                    Enter path inside your private Drive folder (no URL needed)
+                    Relative storage object path (auto-filled after upload)
                   </label>
-                  <div className="flex items-center gap-1.5">
-                    <input
-                      id="studio-video-path-input"
-                      data-testid="studio-video-path-input"
-                      type="text"
-                      value={videoPathInput}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        setVideoPathInput(val);
-                        if (!val.trim()) {
-                          videoProbeSeqRef.current += 1;
-                          setVideoProbe({ status: 'idle' });
-                        } else if (videoProbe.status !== 'idle') {
-                          setVideoProbe({ status: 'idle' });
-                        }
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' && videoPathInput.trim()) {
-                          e.preventDefault();
-                          void resolveDriveSlot('video', { path: videoPathInput.trim() });
-                        }
-                      }}
-                      placeholder="e.g. Trinetra/EP_1.mp4"
-                      className="flex-1 min-w-0 h-10 px-3 rounded-lg bg-[#141418] border border-white/15 text-xs text-[#F5F3EE] placeholder:text-[#66625B] focus:outline-none focus:border-[#E5A93C]"
-                    />
-                    <button
-                      type="button"
-                      data-testid="studio-find-video-path-btn"
-                      disabled={!videoPathInput.trim() || videoProbe.status === 'probing'}
-                      onClick={() => void resolveDriveSlot('video', { path: videoPathInput.trim() })}
-                      className="h-10 px-3 rounded-lg bg-[#E5A93C] text-[#0B0B0E] hover:bg-[#F3C669] disabled:opacity-45 text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 transition-colors"
-                    >
-                      {videoProbe.status === 'probing' ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                      ) : (
-                        <Search className="w-3.5 h-3.5" aria-hidden="true" />
-                      )}
-                      Find
-                    </button>
-                  </div>
+                  <input
+                    id="studio-video-path-input"
+                    data-testid="studio-video-path-input"
+                    type="text"
+                    value={videoPathInput}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setVideoPathInput(val);
+                      if (!val.trim()) {
+                        videoProbeSeqRef.current += 1;
+                        setVideoProbe({ status: 'idle' });
+                      } else if (isValidRelativeStoragePath(val)) {
+                        setEpisodeForm((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                videoMediaRef: { provider: 's3', id: val.trim(), type: 'video' },
+                              }
+                            : prev
+                        );
+                        setVideoProbe({
+                          status: 'verified',
+                          fileName: val.trim(),
+                          message: `Storage object: ${val.trim()}`,
+                        });
+                      } else {
+                        setVideoProbe({ status: 'idle' });
+                      }
+                    }}
+                    placeholder="video/story-id/episode-id.mp4"
+                    className="w-full h-10 px-3 rounded-lg bg-[#141418] border border-white/15 text-xs text-[#F5F3EE] placeholder:text-[#66625B] focus:outline-none focus:border-[#E5A93C]"
+                  />
 
-                  {videoProbe.status === 'probing' && (
-                    <p className="text-[11px] leading-snug text-[#F3C669] inline-flex items-center gap-1.5">
-                      <Loader2 className="w-3 h-3 animate-spin shrink-0" aria-hidden="true" />
-                      {videoProbe.message}
-                    </p>
-                  )}
                   {videoProbe.status === 'verified' && (
                     <p className="text-[11px] leading-snug text-emerald-300 inline-flex items-start gap-1.5">
                       <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5" aria-hidden="true" />
@@ -2220,7 +2087,7 @@ export const CreatorStudioPage: React.FC = () => {
                   data-testid="studio-video-instruction"
                   className="text-[11px] text-[#8A857B] leading-relaxed"
                 >
-                  All video formats supported: {SUPPORTED_VIDEO_FORMAT_LABEL}. Plays in original size and full duration.
+                  Supported video formats: {SUPPORTED_VIDEO_FORMAT_LABEL}. Plays in original size and full duration.
                 </p>
 
                 <div className="flex items-center justify-between gap-2">
@@ -2229,7 +2096,7 @@ export const CreatorStudioPage: React.FC = () => {
                     className="text-[11px] text-[#A39E93] truncate"
                   >
                     {episodeForm.videoMediaRef
-                      ? `Attached: ${videoProbe.fileName || 'Google Drive video file'}`
+                      ? `Attached: ${videoProbe.fileName || episodeForm.videoMediaRef.id}`
                       : 'None attached'}
                     {videoDetectedDimensions && (
                       <span className="ml-1.5 text-emerald-400 font-mono-tabular">
@@ -2255,17 +2122,6 @@ export const CreatorStudioPage: React.FC = () => {
                   )}
                 </div>
               </div>
-
-              {/* Inline Service Account Google Drive Folder Browser */}
-              {driveBrowserSlot && (
-                <div className="sm:col-span-2">
-                  <DriveFolderPicker
-                    slot={driveBrowserSlot}
-                    onSelectFile={(file) => handleDriveFilePicked(driveBrowserSlot, file)}
-                    onClose={() => setDriveBrowserSlot(null)}
-                  />
-                </div>
-              )}
 
               {/* Original-Format Studio Video Preview */}
               {episodeForm.videoMediaRef && (

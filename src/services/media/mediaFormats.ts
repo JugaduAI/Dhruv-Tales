@@ -1,10 +1,9 @@
 import type { MediaRef } from '../../types';
-import { resolveApiUrl } from '../api/apiClient';
 import {
-  buildDirectDrivePlaybackUrl,
-  extractDriveFileId,
-  normalizeDirectMediaUrl,
-} from './driveFallback';
+  isLegacyDriveUrl,
+  isUnavailableMediaProvider,
+} from '../../utils/mediaAvailability';
+import { resolveApiUrl } from '../api/apiClient';
 
 export const ALL_AUDIO_MIME_BY_EXT: Record<string, string> = {
   mp3: 'audio/mpeg',
@@ -68,30 +67,41 @@ export function inferMimeTypeFromUrl(
 }
 
 /**
- * Returns an ordered list of direct stream URLs to attempt for a Google Drive file ID
- * before falling back to Google Drive's universal embedded `/preview` player.
+ * Validates and normalizes a direct HTTPS media URL.
  */
-export function buildDriveCandidateUrls(fileId: string): string[] {
-  const cleanId = extractDriveFileId(fileId) ?? fileId.trim();
-  const encoded = encodeURIComponent(cleanId);
-  return [
-    buildDirectDrivePlaybackUrl(cleanId),
-    `https://drive.google.com/uc?export=open&id=${encoded}`,
-    `https://docs.google.com/uc?export=open&id=${encoded}`,
-  ];
+export function normalizeDirectMediaUrl(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || isLegacyDriveUrl(trimmed)) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:') return null;
+  if (parsed.username || parsed.password) return null;
+  if (/^www\.dropbox\.com$/i.test(parsed.hostname)) {
+    parsed.hostname = 'dl.dropboxusercontent.com';
+    parsed.searchParams.delete('dl');
+    parsed.searchParams.set('raw', '1');
+    return parsed.toString();
+  }
+  return parsed.toString();
 }
 
 /**
- * Returns true if the MediaRef is an unattached placeholder or expired temporary local preview.
+ * Returns true if the MediaRef is an unattached placeholder, expired temporary local preview,
+ * or unavailable legacy reference that needs re-uploading.
  */
 export function isPlaceholderMediaRef(ref: MediaRef | null | undefined): boolean {
   if (!ref || !ref.id.trim()) return true;
+  if (isUnavailableMediaProvider(ref.provider) || isLegacyDriveUrl(ref.id)) return true;
   const id = ref.id.trim();
   if (ref.provider === 'demo') {
     if (id.startsWith('demo-audio-') || id.startsWith('demo-video-') || id.startsWith('local-')) {
       return true;
     }
-    return !/^https:\/\//i.test(id) && !extractDriveFileId(id);
+    return !/^https:\/\//i.test(id);
   }
   return false;
 }
@@ -118,7 +128,7 @@ export interface ProtectedProxyStreamInfo {
 }
 
 /**
- * Exchanges a Google Drive ID/link or external HTTPS media URL for a short-lived,
+ * Exchanges an external HTTPS media URL for a short-lived,
  * HMAC-signed same-origin `/api/media/proxy?token=...` stream URL.
  * Works on both Node/Vercel/Cloud Run (`server.ts`) and Cloudflare Workers (`worker.ts`).
  */
@@ -274,13 +284,16 @@ export async function probeMediaMetadata(
   mediaRef: MediaRef,
   timeoutPerCandidateMs = 9000
 ): Promise<MediaProbeResult> {
-  const driveId =
-    mediaRef.provider === 'drive'
-      ? extractDriveFileId(mediaRef.id) ?? mediaRef.id.trim()
-      : extractDriveFileId(mediaRef.id);
+  const normalizedUrl = normalizeDirectMediaUrl(mediaRef.id);
+  if (!normalizedUrl) {
+    return {
+      status: 'unverified',
+      reason: 'Enter a valid https:// audio/video URL or upload directly to Backblaze B2 storage.',
+    };
+  }
 
-  // 1. Prefer probing through our protected same-origin Range proxy (reads real duration & dimensions for Drive & external URLs!)
-  const proxied = await requestProtectedProxyUrl(driveId ?? mediaRef.id, mediaRef.type);
+  // 1. Prefer probing through our protected same-origin Range proxy when available
+  const proxied = await requestProtectedProxyUrl(normalizedUrl, mediaRef.type);
   if (proxied?.url) {
     try {
       const meta = await probeSingleUrlInBrowser(
@@ -296,30 +309,8 @@ export async function probeMediaMetadata(
         resolvedUrl: proxied.url,
       };
     } catch {
-      if (driveId) {
-        return {
-          status: 'unverified',
-          reason:
-            'Could not read audio/video metadata from this Google Drive file. Make sure sharing is set to "Anyone with the link" (Viewer) and that it is a real audio or video file.',
-        };
-      }
+      // Fall through to direct browser probe below
     }
-  }
-
-  if (driveId) {
-    return {
-      status: 'unverified',
-      reason:
-        'Could not inspect this Google Drive file. Confirm the file is shared as "Anyone with the link" and is a valid audio or video file.',
-    };
-  }
-
-  const normalizedUrl = normalizeDirectMediaUrl(mediaRef.id);
-  if (!normalizedUrl) {
-    return {
-      status: 'unverified',
-      reason: 'Enter a valid https:// audio/video URL or shared Google Drive file link.',
-    };
   }
 
   try {

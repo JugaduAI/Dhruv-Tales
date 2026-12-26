@@ -30,6 +30,10 @@ import type {
   UserProfile,
   UserRole,
 } from '../../types';
+import {
+  isLegacyDriveUrl,
+  isUnavailableMediaProvider,
+} from '../../utils/mediaAvailability';
 
 export type DbRow = Record<string, unknown>;
 
@@ -250,13 +254,16 @@ export function mapStoryRow(row: DbRow): Story {
 function parseMediaRef(raw: unknown): MediaRef | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const r = raw as Record<string, unknown>;
-  const provider =
-    r.provider === 'drive' || r.provider === 'youtube' || r.provider === 'gcs' || r.provider === 's3'
-      ? r.provider
-      : 'demo';
   const id = typeof r.id === 'string' ? r.id.trim() : '';
   const type = r.type === 'video' ? 'video' : 'audio';
   if (!id) return undefined;
+  if (isUnavailableMediaProvider(r.provider) || isLegacyDriveUrl(id)) {
+    return { provider: 'unavailable', id, type };
+  }
+  const provider =
+    r.provider === 'youtube' || r.provider === 'gcs' || r.provider === 's3'
+      ? r.provider
+      : 'demo';
   return { provider, id, type };
 }
 

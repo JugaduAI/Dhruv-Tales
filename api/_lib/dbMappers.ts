@@ -25,6 +25,10 @@ import type {
   UserProfile,
   UserRole,
 } from '../../src/types/index.js';
+import {
+  isLegacyDriveUrl,
+  isUnavailableMediaProvider,
+} from '../../src/utils/mediaAvailability.js';
 
 export type DbRow = Record<string, unknown>;
 
@@ -251,13 +255,16 @@ export function mapStoryRow(row: DbRow): Story {
 function parseMediaRef(raw: unknown): MediaRef | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const r = raw as Record<string, unknown>;
-  const provider =
-    r.provider === 'drive' || r.provider === 'youtube' || r.provider === 'gcs' || r.provider === 's3'
-      ? r.provider
-      : 'demo';
   const id = typeof r.id === 'string' ? r.id.trim() : '';
   const type = r.type === 'video' ? 'video' : 'audio';
   if (!id) return undefined;
+  if (isUnavailableMediaProvider(r.provider) || isLegacyDriveUrl(id)) {
+    return { provider: 'unavailable', id, type };
+  }
+  const provider =
+    r.provider === 'youtube' || r.provider === 'gcs' || r.provider === 's3'
+      ? r.provider
+      : 'demo';
   return { provider, id, type };
 }
 
@@ -472,47 +479,6 @@ export function mapSiteSettingsRow(row: DbRow): Partial<SiteSettings> {
     updatedAt: row.updated_at ? toMillis(row.updated_at, 0) : undefined,
     updatedByUid: typeof row.updated_by_uid === 'string' ? row.updated_by_uid : undefined,
   };
-}
-
-export function resolveDriveRefForFormat(
-  episode: Episode,
-  format: 'audio' | 'video'
-): { ref: MediaRef | null; resolvedFormat: 'audio' | 'video' } {
-  if (format === 'video') {
-    if (episode.videoMediaRef?.provider === 'drive' && episode.videoMediaRef.id) {
-      return { ref: episode.videoMediaRef, resolvedFormat: 'video' };
-    }
-    if (episode.mediaRef?.provider === 'drive' && episode.mediaRef.type === 'video' && episode.mediaRef.id) {
-      return { ref: episode.mediaRef, resolvedFormat: 'video' };
-    }
-    if (episode.audioRef?.provider === 'drive' && episode.audioRef.id) {
-      return { ref: episode.audioRef, resolvedFormat: 'audio' };
-    }
-    if (episode.mediaRef?.provider === 'drive' && episode.mediaRef.id) {
-      return {
-        ref: episode.mediaRef,
-        resolvedFormat: episode.mediaRef.type === 'video' ? 'video' : 'audio',
-      };
-    }
-    return { ref: null, resolvedFormat: 'video' };
-  }
-
-  if (episode.audioRef?.provider === 'drive' && episode.audioRef.id) {
-    return { ref: episode.audioRef, resolvedFormat: 'audio' };
-  }
-  if (episode.mediaRef?.provider === 'drive' && episode.mediaRef.type === 'audio' && episode.mediaRef.id) {
-    return { ref: episode.mediaRef, resolvedFormat: 'audio' };
-  }
-  if (episode.videoMediaRef?.provider === 'drive' && episode.videoMediaRef.id) {
-    return { ref: episode.videoMediaRef, resolvedFormat: 'video' };
-  }
-  if (episode.mediaRef?.provider === 'drive' && episode.mediaRef.id) {
-    return {
-      ref: episode.mediaRef,
-      resolvedFormat: episode.mediaRef.type === 'video' ? 'video' : 'audio',
-    };
-  }
-  return { ref: null, resolvedFormat: 'audio' };
 }
 
 export function resolveS3RefForFormat(

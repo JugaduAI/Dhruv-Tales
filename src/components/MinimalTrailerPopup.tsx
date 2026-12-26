@@ -1,11 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Loader2, Play, X } from 'lucide-react';
+import { AlertCircle, Loader2, Play, X } from 'lucide-react';
 import { StoryArtwork } from './StoryArtwork';
 import { useAudioPlayer } from '../hooks/useAudioPlayer';
 import { useAppData } from '../hooks/useAuthAndActivity';
 import { useLanguage } from '../hooks/useLanguage';
 import { getMediaProvider } from '../services/media';
 import { getStoryTrailer, TRAILERS_UPDATED_EVENT } from '../services/media/trailerStore';
+import { isMediaRefUnavailable, MEDIA_UNAVAILABLE_SHORT } from '../utils/mediaAvailability';
 import { resolveStoryTrailerMediaRef } from '../utils/shortsReelLogic';
 import type { Episode, MediaRef, Story } from '../types';
 
@@ -48,6 +49,7 @@ export const MinimalTrailerPopup: React.FC<MinimalTrailerPopupProps> = ({
   const [mediaKind, setMediaKind] = useState<'video' | 'audio'>('audio');
   const [streamUrl, setStreamUrl] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [unavailable, setUnavailable] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
@@ -83,6 +85,7 @@ export const MinimalTrailerPopup: React.FC<MinimalTrailerPopupProps> = ({
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
+    setUnavailable(false);
     setStreamUrl(null);
     setCurrentTime(0);
     setDuration(0);
@@ -99,10 +102,16 @@ export const MinimalTrailerPopup: React.FC<MinimalTrailerPopupProps> = ({
         mediaRefOverride !== undefined ? mediaRefOverride : resolvedFromStore.mediaRef;
       const targetEp = episodeOverride ?? resolvedFromStore.episode;
 
+      if (preferredRef && isMediaRefUnavailable(preferredRef)) {
+        if (!cancelled) {
+          setUnavailable(true);
+          setLoading(false);
+        }
+        return;
+      }
+
       const requiresAuthStream =
-        preferredRef !== null &&
-        (preferredRef.provider === 'drive' ||
-          /drive\.google\.com|docs\.google\.com/i.test(preferredRef.id));
+        preferredRef !== null && preferredRef.provider === 's3';
 
       if (preferredRef && (profile || !requiresAuthStream)) {
         try {
@@ -115,28 +124,27 @@ export const MinimalTrailerPopup: React.FC<MinimalTrailerPopupProps> = ({
             return;
           }
         } catch {
-          // Fall through seamlessly to demo preview audio below
+          if (!cancelled) {
+            setUnavailable(true);
+            setLoading(false);
+          }
+          return;
         }
       }
 
-      // Seamless offline/guest demo trailer preview so the user always gets working audio + scrubber
-      try {
-        const demoProvider = getMediaProvider('demo');
-        const synthPreset = (story.genreId || 'mythology').toLowerCase();
-        const fallback = await demoProvider.getPlaybackUrl(
-          { provider: 'demo', id: `demo-synth:${synthPreset}`, type: 'audio' },
-          profile,
-          targetEp
-        );
+      // When no media ref is attached at all, show clean unavailable state instead of fake stream
+      if (!preferredRef) {
         if (!cancelled) {
-          setMediaKind('audio');
-          setStreamUrl(fallback.url);
+          setUnavailable(true);
           setLoading(false);
         }
-      } catch {
-        if (!cancelled) {
-          setLoading(false);
-        }
+        return;
+      }
+
+      // Guest attempted to open a private S3 reel before signing in
+      if (!cancelled) {
+        setUnavailable(true);
+        setLoading(false);
       }
     };
 
@@ -183,21 +191,11 @@ export const MinimalTrailerPopup: React.FC<MinimalTrailerPopupProps> = ({
     }
   };
 
-  const handleMediaError = async () => {
-    // If real video/audio stream errors mid-load (e.g. CORS/auth), swap cleanly to demo preview audio
-    if (mediaKind === 'video' || (streamUrl && !streamUrl.startsWith('blob:'))) {
-      try {
-        const demoProvider = getMediaProvider('demo');
-        const fallback = await demoProvider.getPlaybackUrl(
-          { provider: 'demo', id: `demo-synth:${story.genreId || 'mythology'}`, type: 'audio' },
-          profile
-        );
-        setMediaKind('audio');
-        setStreamUrl(fallback.url);
-      } catch {
-        // Ignore
-      }
-    }
+  const handleMediaError = () => {
+    setIsPlaying(false);
+    setLoading(false);
+    setUnavailable(true);
+    setStreamUrl(null);
   };
 
   const safeDuration = Number.isFinite(duration) && duration > 0 ? duration : 1;
@@ -302,10 +300,25 @@ export const MinimalTrailerPopup: React.FC<MinimalTrailerPopupProps> = ({
             </div>
           )}
 
-          {/* Subtle center indicator only while loading or paused */}
+          {/* Subtle center indicator for loading, unavailable, or paused */}
           {loading ? (
             <div className="absolute inset-0 flex items-center justify-center bg-black/35">
               <Loader2 className="w-8 h-8 text-[#F3C669] animate-spin" aria-hidden="true" />
+            </div>
+          ) : unavailable ? (
+            <div
+              data-testid="minimal-trailer-unavailable"
+              className="absolute inset-0 flex flex-col items-center justify-center bg-black/80 p-6 text-center space-y-2.5"
+            >
+              <AlertCircle className="w-8 h-8 text-amber-400" aria-hidden="true" />
+              <p className="text-sm font-semibold text-[#F5F3EE]">
+                {lang === 'hi' ? 'मीडिया उपलब्ध नहीं है' : MEDIA_UNAVAILABLE_SHORT}
+              </p>
+              <p className="text-xs text-[#A39E93] max-w-[260px] leading-relaxed">
+                {lang === 'hi'
+                  ? 'यह रील अभी उपलब्ध नहीं है। क्रिएटर स्टूडियो से नई फ़ाइल अपलोड करें।'
+                  : 'This preview cannot be played right now. Replace it in Creator Studio.'}
+              </p>
             </div>
           ) : !isPlaying ? (
             <div className="absolute inset-0 flex items-center justify-center bg-black/25">
