@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import {
   AlertTriangle,
   ArrowRight,
+  Camera,
   Check,
   CheckCircle2,
   Copy,
@@ -20,6 +21,8 @@ import {
   Trash2,
 } from 'lucide-react';
 import { AutoResizeTextarea } from '../components/AutoResizeTextarea';
+import { AvatarPickerModal } from '../components/profile/AvatarPickerModal';
+import { UserAvatar } from '../components/UserAvatar';
 import { useAppData } from '../hooks/useAuthAndActivity';
 import { useLanguage } from '../hooks/useLanguage';
 import { resolveDisplayIdentity } from '../services/supabase/activityPersistence';
@@ -81,6 +84,7 @@ export const ProfilePage: React.FC = () => {
   const [verifyMessage, setVerifyMessage] = useState<string | null>(null);
   const [refreshingProfile, setRefreshingProfile] = useState(false);
   const [copiedUserId, setCopiedUserId] = useState(false);
+  const [avatarPickerOpen, setAvatarPickerOpen] = useState(false);
 
   // Become a Creator form state
   const [studioName, setStudioName] = useState('');
@@ -546,9 +550,25 @@ export const ProfilePage: React.FC = () => {
           <section className="rounded-2xl bg-[#141418] border border-white/[0.08] p-6 space-y-6">
             <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/[0.08] pb-5">
               <div className="flex items-center gap-4 min-w-0">
-                <div className="w-14 h-14 rounded-2xl bg-[#E5A93C]/15 border border-[#E5A93C]/40 text-[#F3C669] font-display text-xl font-semibold flex items-center justify-center shrink-0">
-                  {identity.avatarInitials}
-                </div>
+                <button
+                  type="button"
+                  data-testid="open-avatar-picker-btn"
+                  aria-label={lang === 'hi' ? 'प्रोफ़ाइल फ़ोटो बदलें' : 'Change profile picture'}
+                  onClick={() => setAvatarPickerOpen(true)}
+                  className="relative group rounded-full focus-visible:outline-none shrink-0"
+                >
+                  <UserAvatar
+                    src={identity.avatarUrl}
+                    initials={identity.avatarInitials}
+                    alt={identity.displayName}
+                    sizeClassName="w-16 h-16"
+                    textClassName="text-xl"
+                    ringClassName="ring-2 ring-[#E5A93C]/50 group-hover:ring-[#E5A93C] transition-all"
+                  />
+                  <span className="absolute -bottom-0.5 -right-0.5 w-6 h-6 rounded-full bg-[#E5A93C] text-[#0B0B0E] flex items-center justify-center shadow-md ring-2 ring-[#141418] group-hover:scale-105 transition-transform">
+                    <Camera className="w-3 h-3" aria-hidden="true" />
+                  </span>
+                </button>
                 <div className="min-w-0">
                   <h2 className="font-display text-xl font-semibold text-[#F5F3EE] truncate">
                     {identity.displayName}
@@ -1023,6 +1043,28 @@ export const ProfilePage: React.FC = () => {
             </div>
           </div>
         </div>
+      )}
+      {/* Avatar Picker & Circular Custom Cropper Modal */}
+      {avatarPickerOpen && (
+        <AvatarPickerModal
+          currentAvatarUrl={identity.avatarUrl}
+          initials={identity.avatarInitials}
+          onClose={() => setAvatarPickerOpen(false)}
+          onSave={async (nextAvatarUrl) => {
+            await updateProfile({
+              displayName: identity.displayName,
+              bio: profile?.bio ?? '',
+              preferredLanguage: profile?.preferredLanguage ?? lang,
+              preferredFormat: profile?.preferredFormat ?? preferredFormat,
+              avatarUrl: nextAvatarUrl,
+            });
+            setProfileStatus(
+              lang === 'hi'
+                ? 'प्रोफ़ाइल फ़ोटो सफलतापूर्वक अपडेट हो गई।'
+                : 'Profile picture updated successfully.'
+            );
+          }}
+        />
       )}
     </div>
   );

@@ -48,9 +48,19 @@ import {
   REWARDED_AD_UPDATED_EVENT,
 } from '../services/ads/rewardedAdService';
 import { getEpisodeFormats } from '../services/interactive/storyGraph';
+import {
+  ENGAGEMENT_UPDATED_EVENT,
+  getEpisodeEngagement,
+  setEpisodeEmojiReaction,
+  subscribeEpisodeEngagementRealtime,
+  type EpisodeEngagementSnapshot,
+} from '../services/engagement/episodeEngagementService';
 import type { Episode } from '../types';
 import {
   canWatchRewardedAd,
+  DEFAULT_LIKE_EMOJI,
+  EPISODE_REACTIONS,
+  EXTENDED_REACTION_EMOJIS,
   sanitizeRewardedAdConfig,
 } from '../utils/retentionLogic';
 import {
@@ -151,6 +161,32 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
   const [detailsEpisode, setDetailsEpisode] = useState<Episode | null>(null);
   const [moreMenuEpisode, setMoreMenuEpisode] = useState<Episode | null>(null);
   const [engagementEpisode, setEngagementEpisode] = useState<Episode | null>(null);
+  const [reactionPickerEpId, setReactionPickerEpId] = useState<string | null>(null);
+  const [reactionMoreEmojisOpen, setReactionMoreEmojisOpen] = useState(false);
+  const [reactionBurst, setReactionBurst] = useState<{
+    id: number;
+    emoji: string;
+    x: number;
+    y: number;
+    epId: string;
+  } | null>(null);
+  const [activeEngagement, setActiveEngagement] = useState<EpisodeEngagementSnapshot>(() =>
+    currentEpisode
+      ? getEpisodeEngagement(currentEpisode.id, authUser?.id ?? null)
+      : {
+          counts: { love: 0, fire: 0, goosebumps: 0, mindblown: 0 },
+          emojiCounts: {},
+          totalReactions: 0,
+          myReaction: null,
+          myEmoji: null,
+          comments: [],
+        }
+  );
+  const singleTapTimerRef = useRef<number | null>(null);
+  const lastStageTapRef = useRef<{ time: number; x: number; y: number }>({ time: 0, x: 0, y: 0 });
+  const longPressTimerRef = useRef<number | null>(null);
+  const longPressTriggeredRef = useRef(false);
+  const burstTimerRef = useRef<number | null>(null);
   const [showAdModal, setShowAdModal] = useState(false);
   const [isScrubbing, setIsScrubbing] = useState(false);
   const [isIdle, setIsIdle] = useState(false);
@@ -502,15 +538,115 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
     resetIdleTimer,
   ]);
 
-  const handleStageTap = useCallback(() => {
-    if (activeChoicePoint) return;
-    resetIdleTimer();
-    const nextVisual = isPlaying ? 'pause' : 'play';
-    setTapFeedback(nextVisual);
-    if (feedbackTimerRef.current) window.clearTimeout(feedbackTimerRef.current);
-    feedbackTimerRef.current = window.setTimeout(() => setTapFeedback(null), 480);
-    void togglePlayPause();
-  }, [activeChoicePoint, isPlaying, togglePlayPause, resetIdleTimer]);
+  // Sync live comments & emoji reactions for the active episode
+  useEffect(() => {
+    if (!currentEpisode?.id) return;
+    const epId = currentEpisode.id;
+    const uid = authUser?.id ?? null;
+    setActiveEngagement(getEpisodeEngagement(epId, uid));
+    const onLocalUpdate = () => setActiveEngagement(getEpisodeEngagement(epId, uid));
+    window.addEventListener(ENGAGEMENT_UPDATED_EVENT, onLocalUpdate);
+    const unsub = subscribeEpisodeEngagementRealtime(epId, uid, (next) => {
+      setActiveEngagement(next);
+    });
+    return () => {
+      window.removeEventListener(ENGAGEMENT_UPDATED_EVENT, onLocalUpdate);
+      unsub();
+    };
+  }, [currentEpisode?.id, authUser?.id]);
+
+  // Close reaction popover when switching episodes or pressing Escape
+  useEffect(() => {
+    setReactionPickerEpId(null);
+    setReactionMoreEmojisOpen(false);
+  }, [focusedIndex]);
+
+  useEffect(() => {
+    if (!reactionPickerEpId) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setReactionPickerEpId(null);
+        setReactionMoreEmojisOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [reactionPickerEpId]);
+
+  const triggerReactionBurst = useCallback((epId: string, emoji: string, x: number, y: number) => {
+    setReactionBurst({ id: Date.now(), emoji, x, y, epId });
+    if (burstTimerRef.current) window.clearTimeout(burstTimerRef.current);
+    burstTimerRef.current = window.setTimeout(() => setReactionBurst(null), 820);
+  }, []);
+
+  const applyMergedReaction = useCallback(
+    (ep: Episode, emoji: string, opts?: { forceSet?: boolean; burstCoords?: { x: number; y: number } }) => {
+      const uid = authUser?.id ?? null;
+      if (!uid) {
+        setEngagementEpisode(ep);
+        return;
+      }
+      const res = setEpisodeEmojiReaction(ep.id, uid, emoji, { forceSet: opts?.forceSet });
+      if (res.snapshot) {
+        setActiveEngagement(res.snapshot);
+      }
+      const epTargetId = getEpisodeBookmarkTargetId(ep.id);
+      const currentlyLiked = isBookmarked('story_favorite', epTargetId);
+      if (res.activeEmoji && !currentlyLiked) {
+        void toggleBookmark('story_favorite', epTargetId);
+      } else if (!res.activeEmoji && currentlyLiked) {
+        void toggleBookmark('story_favorite', epTargetId);
+      }
+      if (opts?.burstCoords) {
+        triggerReactionBurst(ep.id, emoji, opts.burstCoords.x, opts.burstCoords.y);
+      }
+    },
+    [authUser?.id, isBookmarked, toggleBookmark, triggerReactionBurst]
+  );
+
+  const handleStageTap = useCallback(
+    (e: React.MouseEvent<HTMLButtonElement>) => {
+      if (activeChoicePoint) return;
+      if (reactionPickerEpId) {
+        setReactionPickerEpId(null);
+        setReactionMoreEmojisOpen(false);
+        return;
+      }
+      resetIdleTimer();
+
+      const now = Date.now();
+      const rect = e.currentTarget.getBoundingClientRect();
+      const relX = e.clientX > 0 ? e.clientX - rect.left : rect.width / 2;
+      const relY = e.clientY > 0 ? e.clientY - rect.top : rect.height / 2;
+      const elapsed = now - lastStageTapRef.current.time;
+
+      if (elapsed > 0 && elapsed < 260 && currentEpisode) {
+        // Double-tap / double-click anywhere → Like by default with floating heart burst!
+        if (singleTapTimerRef.current) {
+          window.clearTimeout(singleTapTimerRef.current);
+          singleTapTimerRef.current = null;
+        }
+        lastStageTapRef.current = { time: 0, x: 0, y: 0 };
+        applyMergedReaction(currentEpisode, DEFAULT_LIKE_EMOJI, {
+          forceSet: true,
+          burstCoords: { x: relX, y: relY },
+        });
+        return;
+      }
+
+      lastStageTapRef.current = { time: now, x: relX, y: relY };
+      if (singleTapTimerRef.current) window.clearTimeout(singleTapTimerRef.current);
+      singleTapTimerRef.current = window.setTimeout(() => {
+        singleTapTimerRef.current = null;
+        const nextVisual = isPlaying ? 'pause' : 'play';
+        setTapFeedback(nextVisual);
+        if (feedbackTimerRef.current) window.clearTimeout(feedbackTimerRef.current);
+        feedbackTimerRef.current = window.setTimeout(() => setTapFeedback(null), 480);
+        void togglePlayPause();
+      }, 240);
+    },
+    [activeChoicePoint, reactionPickerEpId, resetIdleTimer, currentEpisode, applyMergedReaction, isPlaying, togglePlayPause]
+  );
 
   const handleInlineCoinUnlock = async (ep: Episode) => {
     if (!currentStory || unlockBusyEpId) return;
@@ -775,6 +911,18 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
                   </button>
                 )}
 
+                {/* DOUBLE-TAP HEART / EMOJI BURST OVERLAY */}
+                {reactionBurst && reactionBurst.epId === ep.id && (
+                  <div
+                    key={reactionBurst.id}
+                    aria-hidden="true"
+                    style={{ left: reactionBurst.x, top: reactionBurst.y }}
+                    className="pointer-events-none absolute z-30 text-6xl drop-shadow-[0_8px_24px_rgba(0,0,0,0.65)] dt-reaction-burst select-none"
+                  >
+                    {reactionBurst.emoji}
+                  </div>
+                )}
+
                 {/* TOP FLOATING BAR (fades away after 12s idle playback) */}
                 <div
                   className={`absolute inset-x-0 top-0 z-20 flex items-center justify-between gap-2 px-3 pt-3 safe-top pointer-events-none ${chromeFadeClass}`}
@@ -996,45 +1144,177 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
                 <div
                   className={`absolute right-2.5 bottom-[114px] z-20 flex flex-col items-center gap-2 ${chromeFadeClass}`}
                 >
-                  {/* Per-Episode Favorite / Like (scoped strictly to THIS episode) */}
-                  <button
-                    type="button"
-                    data-testid={`shorts-like-btn-${ep.episodeNumber}`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      resetIdleTimer();
-                      void toggleBookmark('story_favorite', epTargetId);
-                    }}
-                    aria-pressed={epLiked}
-                    aria-label={
-                      epLiked
-                        ? `${t('story.favorited')} Ep ${ep.episodeNumber}`
-                        : `${t('story.favorite')} Ep ${ep.episodeNumber}`
-                    }
-                    className="min-w-[44px] min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-white group"
-                  >
-                    <span
-                      className={`w-10 h-10 rounded-full backdrop-blur-md border flex items-center justify-center shadow-lg transition-colors ${
-                        epLiked
-                          ? 'bg-rose-500/35 border-rose-400/75 text-rose-300'
-                          : 'bg-black/60 border-white/20 text-white group-hover:bg-black/80'
-                      }`}
+                  {/* Merged Per-Episode Like + Reaction Button (tap = like, hold = 4 emojis + ⌄ picker) */}
+                  <div className="relative flex flex-col items-center">
+                    {reactionPickerEpId === ep.id && (
+                      <div
+                        data-testid="shorts-reaction-popover"
+                        onClick={(e) => e.stopPropagation()}
+                        className="absolute right-[54px] top-1/2 z-40 dt-reaction-popover flex flex-col items-end gap-2"
+                      >
+                        <div className="flex items-center gap-1 px-2 py-1.5 rounded-full bg-[#121218]/95 backdrop-blur-xl border border-white/15 shadow-2xl">
+                          {EPISODE_REACTIONS.map((item) => {
+                            const selected = activeEngagement.myEmoji === item.emoji;
+                            return (
+                              <button
+                                key={item.kind}
+                                type="button"
+                                data-testid={`shorts-react-emoji-${item.kind}`}
+                                aria-label={lang === 'hi' ? item.labelHi : item.labelEn}
+                                onClick={() => {
+                                  applyMergedReaction(ep, item.emoji, { forceSet: true });
+                                  setReactionPickerEpId(null);
+                                  setReactionMoreEmojisOpen(false);
+                                }}
+                                className={`w-10 h-10 rounded-full text-xl flex items-center justify-center transition-transform hover:scale-125 ${
+                                  selected ? 'bg-[#E5A93C]/25 ring-1 ring-[#E5A93C]' : 'hover:bg-white/10'
+                                }`}
+                              >
+                                {item.emoji}
+                              </button>
+                            );
+                          })}
+                          <button
+                            type="button"
+                            data-testid="shorts-react-more-chevron"
+                            aria-expanded={reactionMoreEmojisOpen}
+                            aria-label={lang === 'hi' ? 'और इमोजी चुनें' : 'Choose any emoji'}
+                            onClick={() => setReactionMoreEmojisOpen((prev) => !prev)}
+                            className={`w-9 h-9 rounded-full flex items-center justify-center transition-colors ${
+                              reactionMoreEmojisOpen
+                                ? 'bg-[#E5A93C]/25 text-[#F3C669]'
+                                : 'bg-white/[0.06] text-white/85 hover:bg-white/15'
+                            }`}
+                          >
+                            <ChevronDown
+                              className={`w-4 h-4 transition-transform ${reactionMoreEmojisOpen ? 'rotate-180' : ''}`}
+                              aria-hidden="true"
+                            />
+                          </button>
+                        </div>
+
+                        {reactionMoreEmojisOpen && (
+                          <div
+                            data-testid="shorts-extended-emoji-picker"
+                            className="grid grid-cols-6 gap-1 p-2 rounded-2xl bg-[#121218]/95 backdrop-blur-xl border border-white/15 shadow-2xl"
+                          >
+                            {EXTENDED_REACTION_EMOJIS.map((emoji) => {
+                              const selected = activeEngagement.myEmoji === emoji;
+                              return (
+                                <button
+                                  key={emoji}
+                                  type="button"
+                                  aria-label={`React with ${emoji}`}
+                                  onClick={() => {
+                                    applyMergedReaction(ep, emoji, { forceSet: true });
+                                    setReactionPickerEpId(null);
+                                    setReactionMoreEmojisOpen(false);
+                                  }}
+                                  className={`w-9 h-9 rounded-xl text-lg flex items-center justify-center transition-transform hover:scale-125 ${
+                                    selected ? 'bg-[#E5A93C]/25 ring-1 ring-[#E5A93C]' : 'hover:bg-white/10'
+                                  }`}
+                                >
+                                  {emoji}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    <button
+                      type="button"
+                      data-testid={`shorts-like-btn-${ep.episodeNumber}`}
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        resetIdleTimer();
+                        longPressTriggeredRef.current = false;
+                        if (longPressTimerRef.current) window.clearTimeout(longPressTimerRef.current);
+                        longPressTimerRef.current = window.setTimeout(() => {
+                          longPressTriggeredRef.current = true;
+                          setReactionPickerEpId(ep.id);
+                          setReactionMoreEmojisOpen(false);
+                        }, 420);
+                      }}
+                      onPointerUp={() => {
+                        if (longPressTimerRef.current) {
+                          window.clearTimeout(longPressTimerRef.current);
+                          longPressTimerRef.current = null;
+                        }
+                      }}
+                      onPointerCancel={() => {
+                        if (longPressTimerRef.current) {
+                          window.clearTimeout(longPressTimerRef.current);
+                          longPressTimerRef.current = null;
+                        }
+                      }}
+                      onPointerLeave={() => {
+                        if (longPressTimerRef.current) {
+                          window.clearTimeout(longPressTimerRef.current);
+                          longPressTimerRef.current = null;
+                        }
+                      }}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        setReactionPickerEpId(ep.id);
+                        setReactionMoreEmojisOpen(false);
+                      }}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        resetIdleTimer();
+                        if (longPressTriggeredRef.current) {
+                          longPressTriggeredRef.current = false;
+                          return;
+                        }
+                        if (reactionPickerEpId === ep.id) {
+                          setReactionPickerEpId(null);
+                          setReactionMoreEmojisOpen(false);
+                          return;
+                        }
+                        const targetEmoji =
+                          isCurrentEp && activeEngagement.myEmoji
+                            ? activeEngagement.myEmoji
+                            : DEFAULT_LIKE_EMOJI;
+                        applyMergedReaction(ep, targetEmoji);
+                      }}
+                      aria-pressed={Boolean(isCurrentEp && (activeEngagement.myEmoji || epLiked))}
+                      aria-label={
+                        lang === 'hi'
+                          ? `एपिसोड ${ep.episodeNumber} लाइक या रिएक्ट करें (दबाए रखें)`
+                          : `Like or hold to react to Ep ${ep.episodeNumber}`
+                      }
+                      className="min-w-[44px] min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-white group select-none"
                     >
-                      <Heart
-                        className={`w-4 h-4 ${epLiked ? 'fill-current' : ''}`}
-                        aria-hidden="true"
-                      />
-                    </span>
-                    <span className="text-[10px] font-semibold text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]">
-                      {epLiked
-                        ? lang === 'hi'
-                          ? 'पसंद'
-                          : 'Liked'
-                        : lang === 'hi'
-                          ? 'लाइक'
-                          : 'Like'}
-                    </span>
-                  </button>
+                      <span
+                        className={`w-10 h-10 rounded-full backdrop-blur-md border flex items-center justify-center shadow-lg transition-colors ${
+                          isCurrentEp && (activeEngagement.myEmoji || epLiked)
+                            ? 'bg-rose-500/35 border-rose-400/75 text-rose-300'
+                            : 'bg-black/60 border-white/20 text-white group-hover:bg-black/80'
+                        }`}
+                      >
+                        {isCurrentEp && activeEngagement.myEmoji && activeEngagement.myEmoji !== DEFAULT_LIKE_EMOJI ? (
+                          <span className="text-lg leading-none">{activeEngagement.myEmoji}</span>
+                        ) : (
+                          <Heart
+                            className={`w-4 h-4 ${isCurrentEp && (activeEngagement.myEmoji || epLiked) ? 'fill-current' : ''}`}
+                            aria-hidden="true"
+                          />
+                        )}
+                      </span>
+                      <span className="text-[10px] font-semibold text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)] tabular-nums">
+                        {isCurrentEp && activeEngagement.totalReactions > 0
+                          ? activeEngagement.totalReactions
+                          : epLiked
+                            ? lang === 'hi'
+                              ? 'पसंद'
+                              : 'Liked'
+                            : lang === 'hi'
+                              ? 'लाइक'
+                              : 'Like'}
+                      </span>
+                    </button>
+                  </div>
 
                   {/* Per-Episode Comments & Reactions (Sign-In Required to react/comment) */}
                   <button

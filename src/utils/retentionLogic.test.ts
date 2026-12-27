@@ -3,8 +3,14 @@ import { describe, it } from 'node:test';
 import {
   buildEpisodeEngagementKey,
   canWatchRewardedAd,
+  DEFAULT_LIKE_EMOJI,
   DEFAULT_REWARDED_AD_CONFIG,
+  emojiToReactionKind,
+  EPISODE_REACTIONS,
+  EXTENDED_REACTION_EMOJIS,
+  isValidReactionEmoji,
   isValidReactionKind,
+  reactionKindToEmoji,
   sanitizeRewardedAdConfig,
   shouldShowAutoPlayCountdown,
   validateEpisodeComment,
@@ -103,5 +109,42 @@ describe('retentionLogic', () => {
     assert.equal(isValidReactionKind('goosebumps'), true);
     assert.equal(isValidReactionKind('invalid'), false);
     assert.equal(buildEpisodeEngagementKey('ep-1'), 'ep:ep-1');
+  });
+
+  it('supports default and extended emoji reactions with strict validation', () => {
+    assert.equal(DEFAULT_LIKE_EMOJI, '❤️');
+    assert.equal(EPISODE_REACTIONS.length, 4);
+    assert.equal(EXTENDED_REACTION_EMOJIS.length, 24);
+    assert.equal(new Set(EXTENDED_REACTION_EMOJIS).size, 24);
+
+    assert.equal(reactionKindToEmoji('love'), '❤️');
+    assert.equal(reactionKindToEmoji('fire'), '🔥');
+    assert.equal(reactionKindToEmoji('goosebumps'), '✨');
+    assert.equal(reactionKindToEmoji('mindblown'), '🤯');
+
+    assert.equal(emojiToReactionKind('❤️'), 'love');
+    assert.equal(emojiToReactionKind('🔥'), 'fire');
+    assert.equal(emojiToReactionKind('✨'), 'goosebumps');
+    assert.equal(emojiToReactionKind('🤯'), 'mindblown');
+    assert.equal(emojiToReactionKind('😍'), null);
+
+    for (const r of EPISODE_REACTIONS) {
+      assert.equal(isValidReactionEmoji(r.emoji), true, `Default emoji should be valid: ${r.emoji}`);
+    }
+    for (const emoji of EXTENDED_REACTION_EMOJIS) {
+      assert.equal(isValidReactionEmoji(emoji), true, `Extended emoji should be valid: ${emoji}`);
+    }
+    assert.equal(isValidReactionEmoji('🎉'), true);
+    assert.equal(isValidReactionEmoji('🫶'), true);
+
+    assert.equal(isValidReactionEmoji(''), false);
+    assert.equal(isValidReactionEmoji('   '), false);
+    assert.equal(isValidReactionEmoji('hello'), false);
+    assert.equal(isValidReactionEmoji('<script>'), false);
+    assert.equal(isValidReactionEmoji('❤️a'), false);
+    assert.equal(isValidReactionEmoji('123'), false);
+    assert.equal(isValidReactionEmoji('🎉'.repeat(10)), false);
+    assert.equal(isValidReactionEmoji(null), false);
+    assert.equal(isValidReactionEmoji(42), false);
   });
 });

@@ -196,6 +196,7 @@ interface AppDataContextValue {
     bio: string;
     preferredLanguage: LanguageCode;
     preferredFormat?: PlaybackFormat;
+    avatarUrl?: string | null;
   }) => Promise<void>;
   preferredFormat: PlaybackFormat;
   setPreferredFormat: (format: PlaybackFormat) => Promise<void>;
@@ -1202,6 +1203,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
       bio: string;
       preferredLanguage: LanguageCode;
       preferredFormat?: PlaybackFormat;
+      avatarUrl?: string | null;
     }) => {
       if (!authUser) throw new Error('You must be signed in to update your profile.');
       const trimmedName = updates.displayName.trim();
@@ -1211,6 +1213,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
         bio: trimmedBio,
         preferredLanguage: updates.preferredLanguage,
         preferredFormat: updates.preferredFormat,
+        avatarUrl: updates.avatarUrl,
       });
       setLang(updates.preferredLanguage);
       setProfile((prev) =>
@@ -1222,6 +1225,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
               preferredLanguage: updates.preferredLanguage,
               preferredFormat: updates.preferredFormat ?? prev.preferredFormat,
               avatarInitials: computeInitials(trimmedName),
+              avatarUrl: updates.avatarUrl !== undefined ? updates.avatarUrl : prev.avatarUrl,
             }
           : prev
       );

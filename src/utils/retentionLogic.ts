@@ -27,6 +27,37 @@ export const EPISODE_REACTIONS: EpisodeReactionMeta[] = [
   { kind: 'mindblown', emoji: '🤯', labelEn: 'Twist', labelHi: 'धमाका' },
 ];
 
+export const DEFAULT_LIKE_EMOJI = '❤️';
+
+export const EXTENDED_REACTION_EMOJIS: readonly string[] = [
+  '😍', '😂', '👏', '🥲', '🙏', '🤩',
+  '💯', '😮', '🥹', '🥳', '👑', '🎯',
+  '💫', '🌟', '⚡', '💔', '😢', '🤔',
+  '🫡', '🙌', '🫶', '😎', '😭', '🥰',
+];
+
+export function reactionKindToEmoji(kind: EpisodeReactionKind): string {
+  const match = EPISODE_REACTIONS.find((r) => r.kind === kind);
+  return match?.emoji ?? DEFAULT_LIKE_EMOJI;
+}
+
+export function emojiToReactionKind(emoji: string): EpisodeReactionKind | null {
+  const match = EPISODE_REACTIONS.find((r) => r.emoji === emoji);
+  return match?.kind ?? null;
+}
+
+/**
+ * Validates any reaction emoji (the 4 defaults, extended picker emojis,
+ * or any safe Unicode pictograph without ASCII markup/control chars).
+ */
+export function isValidReactionEmoji(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 16) return false;
+  if (/[<>'"`\\;=(){}[\]a-zA-Z0-9]/.test(trimmed)) return false;
+  return /\p{Extended_Pictographic}|\p{Emoji_Presentation}/u.test(trimmed);
+}
+
 export const MAX_COMMENT_LENGTH = 500;
 export const MIN_COMMENT_LENGTH = 2;
 

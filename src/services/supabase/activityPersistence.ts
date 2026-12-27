@@ -13,6 +13,7 @@ export interface DisplayIdentity {
   displayName: string;
   email: string;
   avatarInitials: string;
+  avatarUrl: string | null;
   isSignedIn: boolean;
 }
 
@@ -55,6 +56,7 @@ export function resolveDisplayIdentity(
     displayName,
     email,
     avatarInitials,
+    avatarUrl: profile?.avatarUrl ?? null,
     isSignedIn: Boolean(profile || authUser),
   };
 }

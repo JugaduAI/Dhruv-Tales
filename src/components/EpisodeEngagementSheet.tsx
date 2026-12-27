@@ -1,6 +1,6 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Lock, MessageCircle, Send, Trash2, X } from 'lucide-react';
+import { ChevronDown, Lock, MessageCircle, Send, Trash2, X } from 'lucide-react';
 import { useAppData } from '../hooks/useAuthAndActivity';
 import { useLanguage } from '../hooks/useLanguage';
 import {
@@ -8,15 +8,17 @@ import {
   deleteEpisodeComment,
   ENGAGEMENT_UPDATED_EVENT,
   getEpisodeEngagement,
-  toggleEpisodeReaction,
+  setEpisodeEmojiReaction,
+  subscribeEpisodeEngagementRealtime,
   type EpisodeEngagementSnapshot,
 } from '../services/engagement/episodeEngagementService';
 import type { Episode } from '../types';
 import {
   EPISODE_REACTIONS,
+  EXTENDED_REACTION_EMOJIS,
   MAX_COMMENT_LENGTH,
-  type EpisodeReactionKind,
 } from '../utils/retentionLogic';
+import { UserAvatar } from './UserAvatar';
 
 interface EpisodeEngagementSheetProps {
   episode: Episode;
@@ -37,12 +39,22 @@ export const EpisodeEngagementSheet: React.FC<EpisodeEngagementSheetProps> = ({
   const [commentText, setCommentText] = useState('');
   const [authPromptVisible, setAuthPromptVisible] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [moreEmojisOpen, setMoreEmojisOpen] = useState(false);
 
+  // Real-time subscription so every user sees each other's comments & reactions live
   useEffect(() => {
     setSnapshot(getEpisodeEngagement(episode.id, currentUserId));
-    const onUpdate = () => setSnapshot(getEpisodeEngagement(episode.id, currentUserId));
-    window.addEventListener(ENGAGEMENT_UPDATED_EVENT, onUpdate);
-    return () => window.removeEventListener(ENGAGEMENT_UPDATED_EVENT, onUpdate);
+    const onLocalUpdate = () => setSnapshot(getEpisodeEngagement(episode.id, currentUserId));
+    window.addEventListener(ENGAGEMENT_UPDATED_EVENT, onLocalUpdate);
+    const unsubscribeRealtime = subscribeEpisodeEngagementRealtime(
+      episode.id,
+      currentUserId,
+      (next) => setSnapshot(next)
+    );
+    return () => {
+      window.removeEventListener(ENGAGEMENT_UPDATED_EVENT, onLocalUpdate);
+      unsubscribeRealtime();
+    };
   }, [episode.id, currentUserId]);
 
   useEffect(() => {
@@ -53,9 +65,9 @@ export const EpisodeEngagementSheet: React.FC<EpisodeEngagementSheetProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [onClose]);
 
-  const handleReact = (kind: EpisodeReactionKind) => {
+  const handleReactEmoji = (emoji: string) => {
     setErrorMsg(null);
-    const res = toggleEpisodeReaction(episode.id, currentUserId, kind);
+    const res = setEpisodeEmojiReaction(episode.id, currentUserId, emoji);
     if (res.requiresSignIn) {
       setAuthPromptVisible(true);
       return;
@@ -77,6 +89,7 @@ export const EpisodeEngagementSheet: React.FC<EpisodeEngagementSheetProps> = ({
       userId: currentUserId,
       authorName: profile?.displayName || authUser?.email?.split('@')[0] || 'Listener',
       authorInitials: profile?.avatarInitials || 'DT',
+      authorAvatarUrl: profile?.avatarUrl ?? null,
       text: commentText,
     });
     if (res.requiresSignIn) {
@@ -106,6 +119,14 @@ export const EpisodeEngagementSheet: React.FC<EpisodeEngagementSheetProps> = ({
     setSnapshot(next);
   };
 
+  // Extra custom emojis that users reacted with outside the 4 defaults
+  const extraActiveEmojis = useMemo(() => {
+    const defaults = new Set(EPISODE_REACTIONS.map((r) => r.emoji));
+    return Object.entries(snapshot.emojiCounts)
+      .filter(([emoji, count]) => !defaults.has(emoji) && count > 0)
+      .sort((a, b) => b[1] - a[1]);
+  }, [snapshot.emojiCounts]);
+
   const epTitle = lang === 'hi' ? episode.titleHi : episode.title;
 
   return (
@@ -117,7 +138,7 @@ export const EpisodeEngagementSheet: React.FC<EpisodeEngagementSheetProps> = ({
       <div
         role="dialog"
         aria-modal="true"
-        aria-label={lang === 'hi' ? 'कमेंट और रिएक्शन' : 'Comments & Reactions'}
+        aria-label={lang === 'hi' ? 'लाइव चर्चा और रिएक्शन' : 'Live Discussion & Reactions'}
         data-testid="episode-engagement-sheet"
         onClick={(e) => e.stopPropagation()}
         className="w-full md:w-[400px] max-h-[82dvh] md:h-full md:max-h-full bg-[#121218] border-t md:border-t-0 md:border-l border-white/12 rounded-t-3xl md:rounded-none flex flex-col overflow-hidden shadow-2xl"
@@ -127,7 +148,7 @@ export const EpisodeEngagementSheet: React.FC<EpisodeEngagementSheetProps> = ({
           <div className="min-w-0">
             <p className="text-[11px] uppercase tracking-[0.14em] text-[#E5A93C] font-semibold inline-flex items-center gap-1.5">
               <MessageCircle className="w-3.5 h-3.5" aria-hidden="true" />
-              {lang === 'hi' ? 'कमेंट और रिएक्शन' : 'Comments & Reactions'}
+              {lang === 'hi' ? 'लाइव चर्चा और रिएक्शन' : 'Live Discussion & Reactions'}
             </p>
             <h3 className="font-display text-base font-semibold text-[#F5F3EE] truncate">
               Ep {episode.episodeNumber} · {epTitle}
@@ -144,23 +165,31 @@ export const EpisodeEngagementSheet: React.FC<EpisodeEngagementSheetProps> = ({
           </button>
         </div>
 
-        {/* Reactions Bar */}
-        <div className="px-5 py-3.5 border-b border-white/[0.06] space-y-2 shrink-0">
-          <p className="text-[11px] text-[#A39E93] font-medium">
-            {lang === 'hi' ? 'इस एपिसोड पर रिएक्ट करें' : 'React to this episode'}
-          </p>
-          <div className="grid grid-cols-4 gap-2">
+        {/* Merged Like + 4 Default Reactions + ⌄ More Emojis */}
+        <div className="px-5 py-3.5 border-b border-white/[0.06] space-y-2.5 shrink-0">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-[11px] text-[#A39E93] font-medium">
+              {lang === 'hi' ? 'इस एपिसोड पर रिएक्ट करें' : 'React to this episode'}
+            </p>
+            {snapshot.totalReactions > 0 && (
+              <span className="text-[11px] text-[#E5A93C] font-semibold tabular-nums">
+                {snapshot.totalReactions} {lang === 'hi' ? 'रिएक्शन' : snapshot.totalReactions === 1 ? 'reaction' : 'reactions'}
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1.5">
             {EPISODE_REACTIONS.map((item) => {
-              const count = snapshot.counts[item.kind] ?? 0;
-              const active = snapshot.myReaction === item.kind;
+              const count = snapshot.emojiCounts[item.emoji] ?? 0;
+              const active = snapshot.myEmoji === item.emoji;
               return (
                 <button
                   key={item.kind}
                   type="button"
                   data-testid={`reaction-btn-${item.kind}`}
                   aria-pressed={active}
-                  onClick={() => handleReact(item.kind)}
-                  className={`min-h-[46px] px-2 py-1.5 rounded-xl border text-center flex flex-col items-center justify-center gap-0.5 transition-colors ${
+                  onClick={() => handleReactEmoji(item.emoji)}
+                  className={`flex-1 min-h-[46px] px-1.5 py-1.5 rounded-xl border text-center flex flex-col items-center justify-center gap-0.5 transition-colors ${
                     active
                       ? 'bg-[#E5A93C]/20 border-[#E5A93C]/70 text-[#F3C669]'
                       : 'bg-[#181820] border-white/10 text-[#D6D2C9] hover:border-white/25'
@@ -174,7 +203,82 @@ export const EpisodeEngagementSheet: React.FC<EpisodeEngagementSheetProps> = ({
                 </button>
               );
             })}
+
+            {/* Chevron ⌄ to expand any emoji */}
+            <button
+              type="button"
+              data-testid="sheet-more-emojis-btn"
+              aria-expanded={moreEmojisOpen}
+              aria-label={lang === 'hi' ? 'और इमोजी चुनें' : 'More reaction emojis'}
+              onClick={() => setMoreEmojisOpen((prev) => !prev)}
+              className={`min-w-[40px] min-h-[46px] rounded-xl border flex items-center justify-center transition-colors shrink-0 ${
+                moreEmojisOpen
+                  ? 'bg-[#E5A93C]/20 border-[#E5A93C]/70 text-[#F3C669]'
+                  : 'bg-[#181820] border-white/10 text-[#D6D2C9] hover:border-white/25'
+              }`}
+            >
+              <ChevronDown
+                className={`w-4 h-4 transition-transform ${moreEmojisOpen ? 'rotate-180' : ''}`}
+                aria-hidden="true"
+              />
+            </button>
           </div>
+
+          {/* Active custom emoji counts */}
+          {extraActiveEmojis.length > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              {extraActiveEmojis.map(([emoji, count]) => {
+                const active = snapshot.myEmoji === emoji;
+                return (
+                  <button
+                    key={emoji}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => handleReactEmoji(emoji)}
+                    className={`px-2 py-1 rounded-lg border text-[11px] inline-flex items-center gap-1 tabular-nums transition-colors ${
+                      active
+                        ? 'bg-[#E5A93C]/20 border-[#E5A93C]/70 text-[#F3C669]'
+                        : 'bg-[#181820] border-white/10 text-[#D6D2C9] hover:border-white/25'
+                    }`}
+                  >
+                    <span>{emoji}</span>
+                    <span>{count}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Expandable Full Emoji Palette */}
+          {moreEmojisOpen && (
+            <div
+              data-testid="sheet-emoji-palette"
+              className="grid grid-cols-8 gap-1 p-2 rounded-xl bg-[#0B0B0E] border border-white/10"
+            >
+              {EXTENDED_REACTION_EMOJIS.map((emoji) => {
+                const active = snapshot.myEmoji === emoji;
+                return (
+                  <button
+                    key={emoji}
+                    type="button"
+                    aria-label={`React with ${emoji}`}
+                    aria-pressed={active}
+                    onClick={() => {
+                      handleReactEmoji(emoji);
+                      setMoreEmojisOpen(false);
+                    }}
+                    className={`h-9 rounded-lg text-lg flex items-center justify-center transition-colors ${
+                      active
+                        ? 'bg-[#E5A93C]/25 ring-1 ring-[#E5A93C]'
+                        : 'hover:bg-white/10'
+                    }`}
+                  >
+                    {emoji}
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         {/* Sign-in gate banner triggered when a guest tries to react or comment */}
@@ -202,7 +306,7 @@ export const EpisodeEngagementSheet: React.FC<EpisodeEngagementSheetProps> = ({
           </div>
         )}
 
-        {/* Comments List */}
+        {/* Live Comments List */}
         <div className="flex-1 overflow-y-auto px-5 py-4 space-y-3">
           {snapshot.comments.length === 0 ? (
             <div className="py-10 text-center space-y-1.5">
@@ -226,9 +330,13 @@ export const EpisodeEngagementSheet: React.FC<EpisodeEngagementSheetProps> = ({
                 >
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2 min-w-0">
-                      <span className="w-6 h-6 rounded-full bg-[#E5A93C]/20 text-[#F3C669] text-[10px] font-bold flex items-center justify-center shrink-0">
-                        {cmt.authorInitials}
-                      </span>
+                      <UserAvatar
+                        src={cmt.authorAvatarUrl}
+                        initials={cmt.authorInitials}
+                        alt={cmt.authorName}
+                        sizeClassName="w-7 h-7"
+                        textClassName="text-[10px]"
+                      />
                       <span className="text-xs font-semibold text-[#F5F3EE] truncate">
                         {cmt.authorName}
                       </span>
@@ -263,6 +371,15 @@ export const EpisodeEngagementSheet: React.FC<EpisodeEngagementSheetProps> = ({
         >
           {errorMsg && <p className="text-[11px] text-rose-300">{errorMsg}</p>}
           <div className="flex items-center gap-2">
+            {currentUserId && (
+              <UserAvatar
+                src={profile?.avatarUrl}
+                initials={profile?.avatarInitials || 'DT'}
+                alt="Your avatar"
+                sizeClassName="w-8 h-8"
+                textClassName="text-[10px]"
+              />
+            )}
             <input
               type="text"
               data-testid="engagement-comment-input"

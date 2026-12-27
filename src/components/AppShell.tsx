@@ -8,6 +8,7 @@ import { useOnlineStatus, usePWAInstall } from '../hooks/usePWAInstall';
 import { resolveDisplayIdentity } from '../services/supabase/activityPersistence';
 import { canAccessAdminPanel, canAccessCreatorStudio } from '../utils/roleHierarchy';
 import { AudioPlayerBar } from './AudioPlayerBar';
+import { UserAvatar } from './UserAvatar';
 
 export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { lang, supportedLanguages, setLang, toggleLang, t } = useLanguage();
@@ -182,9 +183,24 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                   ? `Account profile (${identity.displayName})`
                   : t('nav.signIn')
               }
-              className="min-h-[44px] min-w-[44px] px-3.5 rounded-lg bg-[#E5A93C] text-[#0B0B0E] text-xs font-semibold hover:bg-[#F3C669] transition-colors inline-flex items-center justify-center whitespace-nowrap shrink-0"
+              className={
+                identity.isSignedIn
+                  ? 'min-h-[44px] min-w-[44px] rounded-full inline-flex items-center justify-center shrink-0 hover:opacity-90 transition-opacity'
+                  : 'min-h-[44px] min-w-[44px] px-3.5 rounded-lg bg-[#E5A93C] text-[#0B0B0E] text-xs font-semibold hover:bg-[#F3C669] transition-colors inline-flex items-center justify-center whitespace-nowrap shrink-0'
+              }
             >
-              {identity.isSignedIn ? identity.avatarInitials : t('nav.signIn')}
+              {identity.isSignedIn ? (
+                <UserAvatar
+                  src={identity.avatarUrl}
+                  initials={identity.avatarInitials}
+                  alt={identity.displayName}
+                  sizeClassName="w-9 h-9"
+                  textClassName="text-xs"
+                  ringClassName="ring-2 ring-[#E5A93C]/65"
+                />
+              ) : (
+                t('nav.signIn')
+              )}
             </Link>
           </div>
         </div>
