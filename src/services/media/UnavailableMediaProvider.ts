@@ -34,6 +34,6 @@ export class UnavailableMediaProvider implements MediaProvider {
   }
 
   async upload(_file: File, _metadata?: MediaUploadMetadata): Promise<MediaRef> {
-    throw new Error('Upload new media to Backblaze B2 storage to replace this unavailable item.');
+    throw new Error('Upload a new media file to replace this unavailable item.');
   }
 }

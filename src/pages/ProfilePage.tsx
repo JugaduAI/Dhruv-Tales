@@ -182,9 +182,7 @@ export const ProfilePage: React.FC = () => {
     } catch (err) {
       const raw = err instanceof Error ? err.message : '';
       if (raw.toLowerCase().includes('email logins are disabled') || raw.includes('operation-not-allowed')) {
-        setAuthError(
-          'Email/Password sign-in is disabled in Supabase Auth settings. Enable Email provider in your Supabase Dashboard → Authentication → Providers.'
-        );
+        setAuthError('Email/Password sign-in is currently unavailable. Please continue with Google.');
       } else {
         setAuthError(getSafeErrorMessage(err, 'Authentication failed.'));
       }
@@ -530,16 +528,10 @@ export const ProfilePage: React.FC = () => {
                 <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" aria-hidden="true" />
                 <div className="space-y-1 text-xs leading-relaxed">
                   <p className="text-sm font-semibold text-amber-200">
-                    Could not read your latest role from Supabase
-                  </p>
-                  <p className="text-amber-100/85">
-                    Supabase returned: <code className="text-amber-300">{profileSyncError}</code>
+                    Could not refresh your account details
                   </p>
                   <p className="text-[#D6D2C9]">
-                    If you changed your role to <strong className="text-[#F5F3EE]">admin</strong> in
-                    Supabase, make sure you have run the table <code className="text-amber-300">GRANT</code>{' '}
-                    statements from <code className="text-amber-300">supabase/schema.sql</code> in the
-                    Supabase SQL Editor, then click <strong className="text-[#F5F3EE]">Refresh</strong> above.
+                    Please try clicking <strong className="text-[#F5F3EE]">Refresh</strong> above in a moment.
                   </p>
                 </div>
               </div>

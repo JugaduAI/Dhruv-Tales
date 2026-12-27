@@ -333,3 +333,64 @@ export function formatRelativeLastSeen(
   const diffDay = Math.floor(diffHr / 24);
   return lang === 'hi' ? `${diffDay} दिन पहले` : `${diffDay}d ago`;
 }
+
+export type ServerPlatformRoleTier =
+  | 'chief'
+  | 'co_chief'
+  | 'incharge'
+  | 'kalakaar'
+  | 'chaska';
+
+const SERVER_ROLE_RANKS: Record<ServerPlatformRoleTier, number> = {
+  chief: 5,
+  co_chief: 4,
+  incharge: 3,
+  kalakaar: 2,
+  chaska: 1,
+};
+
+export function normalizeServerRoleTier(value: unknown): ServerPlatformRoleTier | null {
+  if (typeof value !== 'string') return null;
+  const v = value.trim().toLowerCase();
+  if (v === 'chief' || v === 'sovereign') return 'chief';
+  if (v === 'co_chief' || v === 'co-chief') return 'co_chief';
+  if (v === 'incharge' || v === 'sutradhar' || v === 'sentinel') return 'incharge';
+  if (v === 'kalakaar' || v === 'creator') return 'kalakaar';
+  if (v === 'chaska' || v === 'voyager' || v === 'listener') return 'chaska';
+  return null;
+}
+
+export function resolveServerRoleTier(params: {
+  uid: string;
+  dbRole?: string | null;
+  roleDirectory?: Record<string, unknown> | null;
+}): ServerPlatformRoleTier {
+  const role = String(params.dbRole ?? '').trim().toLowerCase();
+  if (role === 'listener') return 'chaska';
+  if (role === 'admin') {
+    const rawMapped =
+      params.roleDirectory && typeof params.roleDirectory === 'object'
+        ? params.roleDirectory[params.uid]
+        : null;
+    const mapped = normalizeServerRoleTier(rawMapped);
+    if (mapped && (mapped === 'chief' || mapped === 'co_chief' || mapped === 'incharge')) {
+      return mapped;
+    }
+    return 'chief';
+  }
+  if (role === 'creator') return 'kalakaar';
+  return 'chaska';
+}
+
+export function getServerRoleRank(tier: ServerPlatformRoleTier): number {
+  return SERVER_ROLE_RANKS[tier];
+}
+
+/**
+ * Device warning immunity applies STRICTLY to Chief (Owner) and Co-Chief (Co-owner).
+ * Incharge (Admin), Kalakaar (Creator), and Chaska (Listener) remain subject to single-device limits.
+ */
+export function isDeviceWarningImmuneRole(tier: ServerPlatformRoleTier): boolean {
+  return tier === 'chief' || tier === 'co_chief';
+}
+

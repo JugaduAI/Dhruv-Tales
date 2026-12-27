@@ -40,6 +40,9 @@ import {
   checkSingleDeviceConflict,
   doesLogoutOwnSession,
   evaluateMultiDeviceStrike,
+  getServerRoleRank,
+  isDeviceWarningImmuneRole,
+  resolveServerRoleTier,
 } from './sessionPresenceCore.js';
 import {
   DEFAULT_COIN_PACKAGES,
@@ -1016,19 +1019,36 @@ async function handleCoinsWalletEdge(
 
     const walletRows = walletResp.ok ? ((await walletResp.json()) as DbRow[]) : [];
     const txRows = txResp.ok ? ((await txResp.json()) as DbRow[]) : [];
-    const unlockRows = unlocksResp.ok ? ((await unlocksResp.json()) as DbRow[]) : [];
+
+    let unlockRows: DbRow[] = [];
+    let unlocksOk = unlocksResp.ok;
+    if (unlocksResp.ok) {
+      const parsedUnlocks = await unlocksResp.json().catch(() => []);
+      unlockRows = Array.isArray(parsedUnlocks) ? (parsedUnlocks as DbRow[]) : [];
+    } else {
+      const retryResp = await fetch(
+        `${supabaseUrl}/rest/v1/unlocks?user_id=eq.${encUid}&select=*&limit=500`,
+        { headers }
+      );
+      if (retryResp.ok) {
+        const parsedRetry = await retryResp.json().catch(() => []);
+        unlockRows = Array.isArray(parsedRetry) ? (parsedRetry as DbRow[]) : [];
+        unlocksOk = true;
+      }
+    }
+
     const pkgRows = pkgResp.ok ? ((await pkgResp.json()) as DbRow[]) : [];
     const ecoRows = ecoResp.ok ? ((await ecoResp.json()) as DbRow[]) : [];
 
     const wallet = mapWalletRow(uid, walletRows[0] ?? null);
     const transactions = (Array.isArray(txRows) ? txRows : []).map(mapTransactionRow);
-    const unlocks = (Array.isArray(unlockRows) ? unlockRows : []).map(mapUnlockRow);
+    const unlocks = unlockRows.map(mapUnlockRow).filter((u) => Boolean(u.episodeId));
     const dbPackages = (Array.isArray(pkgRows) ? pkgRows : []).map(mapCoinPackageRow);
     const packages = dbPackages.length > 0 ? dbPackages : DEFAULT_COIN_PACKAGES;
     const economySettings = mapEconomySettingsRow(ecoRows[0] ?? null);
 
     return jsonResponse(
-      { wallet, transactions, unlocks, packages, economySettings },
+      { wallet, transactions, unlocks, unlocksOk, packages, economySettings },
       200,
       cors
     );
@@ -1383,16 +1403,102 @@ async function handleSessionRegisterEdge(
   const nowIso = new Date(nowMs).toISOString();
 
   try {
-    // Enforce strict single-device login: block if a DIFFERENT device is currently active
-    const existingRes = await fetch(
-      `${authCheck.supabaseUrl}/rest/v1/sessions?user_id=eq.${encodeURIComponent(authCheck.uid)}&select=session_id,device_info,updated_at&limit=1`,
-      { headers: supabaseServiceHeaders(authCheck.serviceRoleKey) }
-    );
+    const [existingRes, settingsRes] = await Promise.all([
+      fetch(
+        `${authCheck.supabaseUrl}/rest/v1/sessions?user_id=eq.${encodeURIComponent(authCheck.uid)}&select=session_id,device_info,updated_at&limit=1`,
+        { headers: supabaseServiceHeaders(authCheck.serviceRoleKey) }
+      ),
+      fetch(
+        `${authCheck.supabaseUrl}/rest/v1/site_settings?id=eq.main&select=branding&limit=1`,
+        { headers: supabaseServiceHeaders(authCheck.serviceRoleKey) }
+      ),
+    ]);
     const existingRows = existingRes.ok
       ? ((await existingRes.json()) as Array<Record<string, unknown>>)
       : [];
     const existingSession = existingRows[0] ?? null;
 
+    const settingsRows = settingsRes.ok
+      ? ((await settingsRes.json()) as Array<Record<string, unknown>>)
+      : [];
+    const branding =
+      settingsRows[0]?.branding && typeof settingsRows[0].branding === 'object'
+        ? (settingsRows[0].branding as Record<string, unknown>)
+        : null;
+    const roleDirectory =
+      branding?.roleDirectory && typeof branding.roleDirectory === 'object'
+        ? (branding.roleDirectory as Record<string, unknown>)
+        : null;
+    const actorTier = resolveServerRoleTier({
+      uid: authCheck.uid,
+      dbRole: authCheck.profile?.role,
+      roleDirectory,
+    });
+    const isImmune = isDeviceWarningImmuneRole(actorTier);
+
+    if (isImmune) {
+      const deviceInfo = {
+        ...baseDeviceInfo,
+        deviceId,
+        presence: 'active' as const,
+        lastInteractionAt: nowMs,
+      };
+      const existingSid =
+        typeof existingSession?.session_id === 'string'
+          ? existingSession.session_id.trim()
+          : '';
+      if (!existingSid || existingSid.startsWith('revoked_')) {
+        await fetch(`${authCheck.supabaseUrl}/rest/v1/sessions?on_conflict=user_id`, {
+          method: 'POST',
+          headers: supabaseServiceHeaders(authCheck.serviceRoleKey, {
+            'Content-Type': 'application/json',
+            Prefer: 'resolution=merge-duplicates,return=minimal',
+          }),
+          body: JSON.stringify({
+            user_id: authCheck.uid,
+            session_id: sessionId,
+            device_info: deviceInfo,
+            updated_at: nowIso,
+          }),
+        }).catch(() => undefined);
+      }
+      await fetch(
+        `${authCheck.supabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(authCheck.uid)}`,
+        {
+          method: 'PATCH',
+          headers: supabaseServiceHeaders(authCheck.serviceRoleKey, {
+            'Content-Type': 'application/json',
+            Prefer: 'return=minimal',
+          }),
+          body: JSON.stringify({ last_seen: nowIso, updated_at: nowIso }),
+        }
+      ).catch(() => undefined);
+
+      return jsonResponse(
+        {
+          ok: true,
+          status: 'registered',
+          immune: true,
+          warningCount: 0,
+          sessionId,
+          replacedPrevious: false,
+          profile: authCheck.profile,
+          activeDevice: {
+            deviceId,
+            sessionId,
+            deviceInfo,
+            presence: 'active',
+            lastInteractionAt: nowMs,
+            registeredAt: nowMs,
+            lastSeen: nowMs,
+          },
+        },
+        200,
+        cors
+      );
+    }
+
+    // Enforce strict single-device login: block if a DIFFERENT device is currently active
     const conflict = checkSingleDeviceConflict({
       existingSession,
       incomingDeviceId: deviceId,
@@ -1647,18 +1753,42 @@ async function handleSessionHeartbeatEdge(
   }
 
   try {
-    const existingRes = await fetch(
-      `${authCheck.supabaseUrl}/rest/v1/sessions?user_id=eq.${encodeURIComponent(authCheck.uid)}&select=session_id,device_info,updated_at&limit=1`,
-      { headers: supabaseServiceHeaders(authCheck.serviceRoleKey) }
-    );
+    const [existingRes, settingsRes] = await Promise.all([
+      fetch(
+        `${authCheck.supabaseUrl}/rest/v1/sessions?user_id=eq.${encodeURIComponent(authCheck.uid)}&select=session_id,device_info,updated_at&limit=1`,
+        { headers: supabaseServiceHeaders(authCheck.serviceRoleKey) }
+      ),
+      fetch(
+        `${authCheck.supabaseUrl}/rest/v1/site_settings?id=eq.main&select=branding&limit=1`,
+        { headers: supabaseServiceHeaders(authCheck.serviceRoleKey) }
+      ),
+    ]);
     const rows = existingRes.ok
       ? ((await existingRes.json()) as Array<Record<string, unknown>>)
       : [];
     const existing = rows[0] ?? null;
+    const settingsRows = settingsRes.ok
+      ? ((await settingsRes.json()) as Array<Record<string, unknown>>)
+      : [];
+    const branding =
+      settingsRows[0]?.branding && typeof settingsRows[0].branding === 'object'
+        ? (settingsRows[0].branding as Record<string, unknown>)
+        : null;
+    const roleDirectory =
+      branding?.roleDirectory && typeof branding.roleDirectory === 'object'
+        ? (branding.roleDirectory as Record<string, unknown>)
+        : null;
+    const actorTier = resolveServerRoleTier({
+      uid: authCheck.uid,
+      dbRole: authCheck.profile?.role,
+      roleDirectory,
+    });
+    const isImmune = isDeviceWarningImmuneRole(actorTier);
+
     const currentSid =
       typeof existing?.session_id === 'string' ? existing.session_id.trim() : '';
 
-    if (!currentSid || currentSid.startsWith('revoked_') || currentSid !== sessionId) {
+    if (!isImmune && (!currentSid || currentSid.startsWith('revoked_') || currentSid !== sessionId)) {
       return jsonResponse(
         {
           ok: false,
@@ -1667,6 +1797,29 @@ async function handleSessionHeartbeatEdge(
             'Your session ended because this account was signed in on another device or signed out.',
         },
         401,
+        cors
+      );
+    }
+
+    if (isImmune && currentSid !== sessionId) {
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      if (presence === 'active') {
+        await fetch(
+          `${authCheck.supabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(authCheck.uid)}`,
+          {
+            method: 'PATCH',
+            headers: supabaseServiceHeaders(authCheck.serviceRoleKey, {
+              'Content-Type': 'application/json',
+              Prefer: 'return=minimal',
+            }),
+            body: JSON.stringify({ last_seen: nowIso }),
+          }
+        ).catch(() => undefined);
+      }
+      return jsonResponse(
+        { ok: true, immune: true, sessionId, presence, updatedAt: nowMs },
+        200,
         cors
       );
     }
@@ -2291,14 +2444,52 @@ async function handleSessionAdminEdge(
   }
 
   try {
-    const targetRes = await fetch(
-      `${admin.supabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(targetUid)}&select=*&limit=1`,
-      { headers: supabaseServiceHeaders(admin.serviceRoleKey) }
-    );
+    const [targetRes, settingsRes] = await Promise.all([
+      fetch(
+        `${admin.supabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(targetUid)}&select=*&limit=1`,
+        { headers: supabaseServiceHeaders(admin.serviceRoleKey) }
+      ),
+      fetch(
+        `${admin.supabaseUrl}/rest/v1/site_settings?id=eq.main&select=branding&limit=1`,
+        { headers: supabaseServiceHeaders(admin.serviceRoleKey) }
+      ),
+    ]);
     const targetRows = targetRes.ok ? ((await targetRes.json()) as DbRow[]) : [];
     const targetProfile = targetRows[0];
     if (!targetProfile) {
       return jsonResponse({ code: 'user_not_found', error: 'User profile not found.' }, 404, cors);
+    }
+
+    const settingsRows = settingsRes.ok
+      ? ((await settingsRes.json()) as Array<Record<string, unknown>>)
+      : [];
+    const branding =
+      settingsRows[0]?.branding && typeof settingsRows[0].branding === 'object'
+        ? (settingsRows[0].branding as Record<string, unknown>)
+        : null;
+    const roleDirectory =
+      branding?.roleDirectory && typeof branding.roleDirectory === 'object'
+        ? (branding.roleDirectory as Record<string, unknown>)
+        : null;
+    const actorTier = resolveServerRoleTier({
+      uid: admin.uid,
+      dbRole: admin.profile?.role,
+      roleDirectory,
+    });
+    const targetTier = resolveServerRoleTier({
+      uid: targetUid,
+      dbRole: String(targetProfile.role ?? 'listener'),
+      roleDirectory,
+    });
+    if (targetUid !== admin.uid && getServerRoleRank(actorTier) <= getServerRoleRank(targetTier)) {
+      return jsonResponse(
+        {
+          code: 'forbidden_hierarchy',
+          error: 'You cannot moderate a user with an equal or higher role.',
+        },
+        403,
+        cors
+      );
     }
 
     const targetLabel = String(

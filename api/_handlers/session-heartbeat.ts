@@ -2,6 +2,10 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { requireAuth, sendAuthErrorResponse } from '../_lib/auth.js';
 import { applyCorsHeaders } from '../_lib/cors.js';
 import { sanitizeDeviceInfo } from '../_lib/dbMappers.js';
+import {
+  isDeviceWarningImmuneRole,
+  resolveServerRoleTier,
+} from '../_lib/sessionPresenceCore.js';
 
 function parseBody(req: VercelRequest): Record<string, unknown> {
   if (!req.body) return {};
@@ -22,6 +26,7 @@ function parseBody(req: VercelRequest): Record<string, unknown> {
  * in `public.sessions` and verifies that the current browser still owns the active
  * single-device session. If another device took over or an admin revoked the session,
  * returns HTTP 401 `SESSION_REPLACED` so the displaced device logs out immediately.
+ * Chief (Owner) and Co-Chief (Co-owner) are exempt from single-device displacement.
  */
 export default async function handler(req: VercelRequest, res: VercelResponse): Promise<void> {
   if (applyCorsHeaders(req, res)) return;
@@ -50,24 +55,62 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
       return;
     }
 
-    const { data: existing, error: existingErr } = await supabase
-      .from('sessions')
-      .select('user_id, session_id, device_info, updated_at')
-      .eq('user_id', uid)
-      .maybeSingle();
+    const [{ data: existing, error: existingErr }, { data: settingsRow }] = await Promise.all([
+      supabase
+        .from('sessions')
+        .select('user_id, session_id, device_info, updated_at')
+        .eq('user_id', uid)
+        .maybeSingle(),
+      supabase
+        .from('site_settings')
+        .select('branding')
+        .eq('id', 'main')
+        .maybeSingle(),
+    ]);
 
     if (existingErr) {
       throw new Error(`Failed to read session: ${existingErr.message}`);
     }
 
+    const branding =
+      settingsRow?.branding && typeof settingsRow.branding === 'object'
+        ? (settingsRow.branding as Record<string, unknown>)
+        : null;
+    const roleDirectory =
+      branding?.roleDirectory && typeof branding.roleDirectory === 'object'
+        ? (branding.roleDirectory as Record<string, unknown>)
+        : null;
+    const actorTier = resolveServerRoleTier({
+      uid,
+      dbRole: auth.profile.role,
+      roleDirectory,
+    });
+    const isImmune = isDeviceWarningImmuneRole(actorTier);
+
     const currentSid =
       typeof existing?.session_id === 'string' ? existing.session_id.trim() : '';
-    if (!currentSid || currentSid.startsWith('revoked_') || currentSid !== sessionId) {
+    if (!isImmune && (!currentSid || currentSid.startsWith('revoked_') || currentSid !== sessionId)) {
       res.status(401).json({
         ok: false,
         code: 'SESSION_REPLACED',
         error:
           'Your session ended because this account was signed in on another device or signed out.',
+      });
+      return;
+    }
+
+    if (isImmune && currentSid !== sessionId) {
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      if (presence === 'active') {
+        await supabase.from('profiles').update({ last_seen: nowIso }).eq('id', uid);
+      }
+      res.status(200).json({
+        ok: true,
+        immune: true,
+        sessionId,
+        presence,
+        updatedAt: nowMs,
       });
       return;
     }

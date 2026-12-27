@@ -22,6 +22,7 @@ export interface WalletBundle {
   wallet: CoinWallet;
   transactions: CoinTransaction[];
   unlocks: EpisodeUnlockRecord[];
+  unlocksOk?: boolean;
   packages: CoinPackage[];
   economySettings: EconomySettings;
   mode: CoinRuntimeMode;
@@ -60,6 +61,69 @@ function isoToMs(val: unknown, fallback = 0): number {
     if (Number.isFinite(parsed)) return parsed;
   }
   return fallback;
+}
+
+function normalizeUnlockRecord(
+  raw: Record<string, unknown>,
+  fallbackUid: string
+): EpisodeUnlockRecord {
+  const rawEpisodeId = raw.episodeId ?? raw.episode_id ?? '';
+  const rawStoryId = raw.storyId ?? raw.story_id ?? '';
+  const rawUid = raw.uid ?? raw.user_id ?? fallbackUid;
+  const rawCreatorId = raw.creatorId ?? raw.creator_id ?? '';
+  const rawTxId = raw.transactionId ?? raw.transaction_id ?? '';
+  const rawPrice = raw.pricePaidCoins ?? raw.price_paid_stars ?? 0;
+  return {
+    id: String(raw.id ?? '').trim(),
+    uid: String(rawUid).trim(),
+    episodeId: String(rawEpisodeId).trim(),
+    storyId: String(rawStoryId).trim(),
+    creatorId: String(rawCreatorId).trim(),
+    pricePaidCoins:
+      typeof rawPrice === 'number' && Number.isFinite(rawPrice)
+        ? Math.max(0, Math.floor(rawPrice))
+        : 0,
+    transactionId: String(rawTxId).trim(),
+    unlockedAt: isoToMs(raw.unlockedAt ?? raw.unlocked_at),
+  };
+}
+
+async function fetchDirectUnlocksForUser(
+  uid: string
+): Promise<{ ok: boolean; unlocks: EpisodeUnlockRecord[] }> {
+  try {
+    const primary = await supabase
+      .from('unlocks')
+      .select('*')
+      .eq('user_id', uid)
+      .order('unlocked_at', { ascending: false })
+      .limit(500);
+    if (!primary.error && Array.isArray(primary.data)) {
+      return {
+        ok: true,
+        unlocks: primary.data
+          .map((raw) => normalizeUnlockRecord(raw as Record<string, unknown>, uid))
+          .filter((u) => Boolean(u.episodeId)),
+      };
+    }
+
+    const fallback = await supabase
+      .from('unlocks')
+      .select('*')
+      .eq('user_id', uid)
+      .limit(500);
+    if (!fallback.error && Array.isArray(fallback.data)) {
+      return {
+        ok: true,
+        unlocks: fallback.data
+          .map((raw) => normalizeUnlockRecord(raw as Record<string, unknown>, uid))
+          .filter((u) => Boolean(u.episodeId)),
+      };
+    }
+    return { ok: false, unlocks: [] };
+  } catch {
+    return { ok: false, unlocks: [] };
+  }
 }
 
 /**
@@ -161,6 +225,7 @@ export async function fetchWalletBundle(user: User | null): Promise<WalletBundle
       wallet: createEmptyWallet(user?.id ?? 'guest'),
       transactions: [],
       unlocks: [],
+      unlocksOk: true,
       packages: publicConfig.packages,
       economySettings: publicConfig.economySettings,
       mode: 'supabase',
@@ -172,15 +237,34 @@ export async function fetchWalletBundle(user: User | null): Promise<WalletBundle
       wallet: CoinWallet;
       transactions?: CoinTransaction[];
       unlocks?: EpisodeUnlockRecord[];
+      unlocksOk?: boolean;
       packages?: CoinPackage[];
       economySettings?: EconomySettings;
     }>('/api/coins/wallet', { method: 'GET' });
 
     if (apiRes.ok && apiRes.data?.wallet) {
+      const transactions = Array.isArray(apiRes.data.transactions) ? apiRes.data.transactions : [];
+      let unlocks = (Array.isArray(apiRes.data.unlocks) ? apiRes.data.unlocks : [])
+        .map((raw) => normalizeUnlockRecord(raw as unknown as Record<string, unknown>, user.id))
+        .filter((u) => Boolean(u.episodeId));
+      let unlocksOk = apiRes.data.unlocksOk !== false;
+
+      const hasSpendTxForEpisode = transactions.some(
+        (tx) => tx.type === 'spend' && Boolean(tx.episodeId)
+      );
+      if (!unlocksOk || (unlocks.length === 0 && hasSpendTxForEpisode)) {
+        const directUnlocks = await fetchDirectUnlocksForUser(user.id);
+        if (directUnlocks.ok) {
+          unlocks = directUnlocks.unlocks;
+          unlocksOk = true;
+        }
+      }
+
       return {
         wallet: apiRes.data.wallet,
-        transactions: Array.isArray(apiRes.data.transactions) ? apiRes.data.transactions : [],
-        unlocks: Array.isArray(apiRes.data.unlocks) ? apiRes.data.unlocks : [],
+        transactions,
+        unlocks,
+        unlocksOk,
         packages:
           Array.isArray(apiRes.data.packages) && apiRes.data.packages.length > 0
             ? apiRes.data.packages
@@ -194,7 +278,7 @@ export async function fetchWalletBundle(user: User | null): Promise<WalletBundle
   }
 
   try {
-    const [walletRes, txRes, unlockRes] = await Promise.all([
+    const [walletRes, txRes, directUnlocks] = await Promise.all([
       supabase.from('wallets').select('*').eq('user_id', user.id).maybeSingle(),
       supabase
         .from('transactions')
@@ -202,11 +286,7 @@ export async function fetchWalletBundle(user: User | null): Promise<WalletBundle
         .eq('user_id', user.id)
         .order('created_at', { ascending: false })
         .limit(100),
-      supabase
-        .from('unlocks')
-        .select('*')
-        .eq('user_id', user.id)
-        .order('unlocked_at', { ascending: false }),
+      fetchDirectUnlocksForUser(user.id),
     ]);
 
     const rawW = walletRes.data;
@@ -233,21 +313,11 @@ export async function fetchWalletBundle(user: User | null): Promise<WalletBundle
       note: String(raw.note ?? ''),
     }));
 
-    const unlocks: EpisodeUnlockRecord[] = (unlockRes.data ?? []).map((raw) => ({
-      id: String(raw.id),
-      uid: String(raw.user_id ?? user.id),
-      episodeId: String(raw.episode_id ?? ''),
-      storyId: String(raw.story_id ?? ''),
-      creatorId: String(raw.creator_id ?? ''),
-      pricePaidCoins: Number(raw.price_paid_stars ?? 0),
-      transactionId: String(raw.transaction_id ?? ''),
-      unlockedAt: isoToMs(raw.unlocked_at),
-    }));
-
     return {
       wallet,
       transactions,
-      unlocks,
+      unlocks: directUnlocks.unlocks,
+      unlocksOk: directUnlocks.ok,
       packages: publicConfig.packages,
       economySettings: publicConfig.economySettings,
       mode: 'supabase',
@@ -257,6 +327,7 @@ export async function fetchWalletBundle(user: User | null): Promise<WalletBundle
       wallet: createEmptyWallet(user.id),
       transactions: [],
       unlocks: [],
+      unlocksOk: false,
       packages: publicConfig.packages,
       economySettings: publicConfig.economySettings,
       mode: 'supabase',

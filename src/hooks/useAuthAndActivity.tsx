@@ -12,6 +12,10 @@ import {
   SESSION_HEARTBEAT_INTERVAL_MS,
   USER_INACTIVE_TIMEOUT_MS,
 } from '../../api/_lib/sessionPresenceCore';
+import {
+  isDeviceWarningImmuneTier,
+  resolveUserRoleTier,
+} from '../utils/roleHierarchy';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import {
   DEFAULT_ECONOMY_SETTINGS,
@@ -310,6 +314,8 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
   // Live Catalog state
   const [categories, setCategories] = useState<Category[]>(DEFAULT_CATEGORIES);
   const [creators, setCreators] = useState<Creator[]>([]);
+  const creatorsRef = useRef<Creator[]>(creators);
+  creatorsRef.current = creators;
   const [stories, setStories] = useState<Story[]>([]);
   const [episodes, setEpisodes] = useState<Episode[]>([]);
   const [catalogLoading, setCatalogLoading] = useState(true);
@@ -607,7 +613,29 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const bundle = await fetchWalletBundle(user);
       setWallet(bundle.wallet);
       setCoinTransactions(bundle.transactions);
-      setEpisodeUnlocks(bundle.unlocks);
+      if (!user) {
+        setEpisodeUnlocks([]);
+      } else if (bundle.unlocksOk !== false) {
+        setEpisodeUnlocks(bundle.unlocks);
+        try {
+          localStorage.setItem(`dhruv_tales_unlocks_${user.id}`, JSON.stringify(bundle.unlocks));
+        } catch {
+          // Ignore storage quota errors
+        }
+      } else {
+        // Transient unlocks fetch failure: preserve existing/cached verified unlocks
+        try {
+          const cachedRaw = localStorage.getItem(`dhruv_tales_unlocks_${user.id}`);
+          if (cachedRaw) {
+            const cached = JSON.parse(cachedRaw) as EpisodeUnlockRecord[];
+            if (Array.isArray(cached) && cached.length > 0) {
+              setEpisodeUnlocks((prev) => (prev.length > 0 ? prev : cached));
+            }
+          }
+        } catch {
+          // Ignore malformed cache
+        }
+      }
       setCoinPackages(bundle.packages);
       setEconomySettings(bundle.economySettings);
       setWalletMode(bundle.mode);
@@ -767,12 +795,24 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
           saveCachedProfileForUser(resolvedProfile);
         }
 
-        // Keep authUser and profile strictly synchronized in the same render batch
+        // Keep authUser, profile, and walletLoading strictly synchronized before marking authReady
         authUserRef.current = user;
         setAuthUser(user);
         setProfile(resolvedProfile);
         setProfileSyncError(nextSyncError);
         setCreatorRequest(req);
+        setWalletLoading(true);
+        try {
+          const cachedRaw = localStorage.getItem(`dhruv_tales_unlocks_${user.id}`);
+          if (cachedRaw) {
+            const cached = JSON.parse(cachedRaw) as EpisodeUnlockRecord[];
+            if (Array.isArray(cached) && cached.length > 0) {
+              setEpisodeUnlocks((prev) => (prev.length > 0 ? prev : cached));
+            }
+          }
+        } catch {
+          // Ignore cache read error
+        }
         setAuthReady(true);
         if (resolvedProfile.preferredLanguage && resolvedProfile.preferredLanguage !== langRef.current) {
           setLang(resolvedProfile.preferredLanguage);
@@ -853,7 +893,6 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setAuthUser(nextUser);
 
       if (hydratingForUidRef.current === nextUser.id) {
-        setAuthReady(true);
         return;
       }
 
@@ -914,11 +953,11 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
           scheduleHydrate(sessionUser, false, data.session?.access_token ?? null);
         } else if (!authUserRef.current) {
           clearSignedOutState();
-        } else {
-          setAuthReady(true);
         }
+        // If authUserRef.current is already set (e.g. from onAuthStateChange), let hydrateAuthenticatedUser
+        // flip authReady=true once profile resolves so ProtectedRoute never flashes "Guest (Signed Out)".
       } catch {
-        if (active) setAuthReady(true);
+        if (active && !authUserRef.current) setAuthReady(true);
       }
     })();
 
@@ -1002,6 +1041,14 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
             );
             return;
           }
+          // Chief (Owner) & Co-Chief (Co-owner) are exempt from single-device displacement
+          const currentRoleTier = resolveUserRoleTier(
+            profile,
+            siteSettings.branding.roleDirectory
+          );
+          if (isDeviceWarningImmuneTier(currentRoleTier)) {
+            return;
+          }
           // Ignore echoes of our own recent session IDs or events arriving mid-registration
           if (
             isSessionRegistrationInFlight() ||
@@ -1020,7 +1067,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
     return () => {
       void supabase.removeChannel(channel);
     };
-  }, [authUser, triggerBannedNotice, triggerSessionReplaced]);
+  }, [authUser, profile, siteSettings.branding.roleDirectory, triggerBannedNotice, triggerSessionReplaced]);
 
   // Live user interaction & inactivity presence tracker + single-device heartbeat validation
   useEffect(() => {
@@ -1338,10 +1385,22 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
           ]);
         }
         if (result.unlock) {
-          setEpisodeUnlocks((prev) => [
-            result.unlock!,
-            ...prev.filter((u) => u.episodeId !== result.unlock!.episodeId),
-          ]);
+          setEpisodeUnlocks((prev) => {
+            const next = [
+              result.unlock!,
+              ...prev.filter((u) => u.episodeId.trim() !== result.unlock!.episodeId.trim()),
+            ];
+            if (authUser) {
+              try {
+                localStorage.setItem(`dhruv_tales_unlocks_${authUser.id}`, JSON.stringify(next));
+              } catch {
+                // Ignore storage quota errors
+              }
+            }
+            return next;
+          });
+        } else if (result.alreadyUnlocked && authUser) {
+          void loadWalletForUser(authUser);
         }
         return {
           unlocked: true,
@@ -1358,11 +1417,11 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
         insufficientBalance: result.insufficientBalance,
       };
     },
-    [authUser]
+    [authUser, loadWalletForUser]
   );
 
   const isEpisodeCoinUnlocked = useCallback(
-    (episodeId: string) => episodeUnlocks.some((u) => u.episodeId === episodeId),
+    (episodeId: string) => episodeUnlocks.some((u) => u.episodeId.trim() === episodeId.trim()),
     [episodeUnlocks]
   );
 
@@ -1402,6 +1461,15 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const toggleBookmark = useCallback(
     async (targetType: BookmarkTargetType, targetId: string): Promise<boolean> => {
       const uid = authUser?.id ?? 'guest';
+
+      // Guard: creators can never follow/subscribe to their own channel
+      if (targetType === 'creator_follow' && authUser?.id) {
+        const targetCreator = creatorsRef.current.find((c) => c.id === targetId);
+        if (targetCreator?.ownerUid && targetCreator.ownerUid === authUser.id) {
+          return false;
+        }
+      }
+
       const { currentlyActive, nextActive, nextBookmarks } = computeBookmarkToggle(
         activityRef.current.bookmarks,
         uid,
@@ -1416,6 +1484,16 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
           await toggleBookmarkInSupabase(authUser.id, targetType, targetId, currentlyActive);
         } catch (err) {
           console.warn('Could not persist bookmark toggle:', err);
+          // Revert optimistic local state if the server rejected the write (e.g. self-follow guard)
+          syncGuest({
+            bookmarks: computeBookmarkToggle(
+              activityRef.current.bookmarks,
+              uid,
+              targetType,
+              targetId
+            ).nextBookmarks,
+          });
+          return currentlyActive;
         }
       }
 

@@ -519,7 +519,11 @@ export const GenreRollSliderModal: React.FC<GenreRollSliderModalProps> = ({
                                 : 'Episodes'}
                           </span>
                           <span className="px-2.5 py-0.5 rounded-full bg-black/60 border border-white/15 backdrop-blur-sm text-[#F3C669]">
-                            ★ {story.rating.toFixed(1)}
+                            {story.rating > 0
+                              ? `★ ${story.rating.toFixed(1)}`
+                              : lang === 'hi'
+                                ? 'नया'
+                                : 'New'}
                           </span>
                         </div>
                       </div>

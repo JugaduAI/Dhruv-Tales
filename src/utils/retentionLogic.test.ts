@@ -8,6 +8,7 @@ import {
   emojiToReactionKind,
   EPISODE_REACTIONS,
   EXTENDED_REACTION_EMOJIS,
+  extractFirstReactionEmoji,
   isValidReactionEmoji,
   isValidReactionKind,
   reactionKindToEmoji,
@@ -114,8 +115,8 @@ describe('retentionLogic', () => {
   it('supports default and extended emoji reactions with strict validation', () => {
     assert.equal(DEFAULT_LIKE_EMOJI, '❤️');
     assert.equal(EPISODE_REACTIONS.length, 4);
-    assert.equal(EXTENDED_REACTION_EMOJIS.length, 24);
-    assert.equal(new Set(EXTENDED_REACTION_EMOJIS).size, 24);
+    assert.equal(EXTENDED_REACTION_EMOJIS.length, 30);
+    assert.equal(new Set(EXTENDED_REACTION_EMOJIS).size, 30);
 
     assert.equal(reactionKindToEmoji('love'), '❤️');
     assert.equal(reactionKindToEmoji('fire'), '🔥');
@@ -146,5 +147,13 @@ describe('retentionLogic', () => {
     assert.equal(isValidReactionEmoji('🎉'.repeat(10)), false);
     assert.equal(isValidReactionEmoji(null), false);
     assert.equal(isValidReactionEmoji(42), false);
+
+    assert.equal(extractFirstReactionEmoji('🎉'), '🎉');
+    assert.equal(extractFirstReactionEmoji('  wow 😍 nice'), '😍');
+    assert.equal(extractFirstReactionEmoji('🔥🚀'), '🔥');
+    assert.equal(extractFirstReactionEmoji('❤️'), '❤️');
+    assert.equal(extractFirstReactionEmoji('plain text'), null);
+    assert.equal(extractFirstReactionEmoji(''), null);
+    assert.equal(extractFirstReactionEmoji('<script>'), null);
   });
 });

@@ -30,11 +30,23 @@ export const EPISODE_REACTIONS: EpisodeReactionMeta[] = [
 export const DEFAULT_LIKE_EMOJI = '❤️';
 
 export const EXTENDED_REACTION_EMOJIS: readonly string[] = [
-  '😍', '😂', '👏', '🥲', '🙏', '🤩',
-  '💯', '😮', '🥹', '🥳', '👑', '🎯',
+  '😍', '😂', '👏', '😊', '🙏', '🤩',
+  '💯', '😮', '🤗', '🥳', '👑', '🎯',
   '💫', '🌟', '⚡', '💔', '😢', '🤔',
-  '🫡', '🙌', '🫶', '😎', '😭', '🥰',
+  '👌', '🙌', '💖', '😎', '😭', '🥰',
+  '👍', '🤣', '🎉', '💪', '😘', '😱',
 ];
+
+export function isLikelyTouchDevice(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const coarse = window.matchMedia('(pointer: coarse)').matches;
+    const hasTouch = (navigator.maxTouchPoints ?? 0) > 0;
+    return coarse && hasTouch;
+  } catch {
+    return false;
+  }
+}
 
 export function reactionKindToEmoji(kind: EpisodeReactionKind): string {
   const match = EPISODE_REACTIONS.find((r) => r.kind === kind);
@@ -47,8 +59,8 @@ export function emojiToReactionKind(emoji: string): EpisodeReactionKind | null {
 }
 
 /**
- * Validates any reaction emoji (the 4 defaults, extended picker emojis,
- * or any safe Unicode pictograph without ASCII markup/control chars).
+ * Validates any reaction emoji (the 4 defaults or any safe Unicode pictograph
+ * chosen from the user's keyboard without ASCII markup/control chars).
  */
 export function isValidReactionEmoji(value: unknown): value is string {
   if (typeof value !== 'string') return false;
@@ -56,6 +68,43 @@ export function isValidReactionEmoji(value: unknown): value is string {
   if (!trimmed || trimmed.length > 16) return false;
   if (/[<>'"`\\;=(){}[\]a-zA-Z0-9]/.test(trimmed)) return false;
   return /\p{Extended_Pictographic}|\p{Emoji_Presentation}/u.test(trimmed);
+}
+
+/**
+ * Extracts the first valid single emoji grapheme from arbitrary keyboard input.
+ * Safely handles variation selectors, skin tones, and ZWJ emoji sequences.
+ */
+export function extractFirstReactionEmoji(input: unknown): string | null {
+  if (typeof input !== 'string') return null;
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+
+  const SegmenterCtor = (
+    Intl as unknown as {
+      Segmenter?: new (
+        locales?: string | string[],
+        options?: { granularity: 'grapheme' }
+      ) => { segment(text: string): Iterable<{ segment: string }> };
+    }
+  ).Segmenter;
+
+  if (typeof SegmenterCtor === 'function') {
+    const segmenter = new SegmenterCtor(undefined, { granularity: 'grapheme' });
+    for (const part of segmenter.segment(trimmed)) {
+      const candidate = part.segment.trim();
+      if (isValidReactionEmoji(candidate)) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  for (const ch of Array.from(trimmed)) {
+    if (isValidReactionEmoji(ch)) {
+      return ch;
+    }
+  }
+  return null;
 }
 
 export const MAX_COMMENT_LENGTH = 500;

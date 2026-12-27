@@ -19,14 +19,21 @@ export const AutoResizeTextarea: React.FC<AutoResizeTextareaProps> = ({
   ...rest
 }) => {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const lastWidthRef = useRef<number>(0);
 
   const syncHeight = useCallback(() => {
     const el = textareaRef.current;
     if (!el) return;
+    const prevHeight = el.style.height;
     el.style.height = 'auto';
     const nextHeight = el.scrollHeight;
     if (nextHeight > 0) {
-      el.style.height = `${nextHeight}px`;
+      const target = `${nextHeight}px`;
+      if (target !== prevHeight || el.style.height !== target) {
+        el.style.height = target;
+      }
+    } else if (prevHeight) {
+      el.style.height = prevHeight;
     }
   }, []);
 
@@ -37,15 +44,34 @@ export const AutoResizeTextarea: React.FC<AutoResizeTextareaProps> = ({
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
-    const handleResize = () => syncHeight();
-    window.addEventListener('resize', handleResize);
+    lastWidthRef.current = el.clientWidth;
+    let rafId: number | null = null;
+    const scheduleSync = () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        syncHeight();
+      });
+    };
+    window.addEventListener('resize', scheduleSync);
     let observer: ResizeObserver | null = null;
     if (typeof ResizeObserver !== 'undefined') {
-      observer = new ResizeObserver(() => syncHeight());
+      observer = new ResizeObserver((entries) => {
+        const entry = entries[0];
+        const nextWidth = entry
+          ? Math.round(entry.contentRect.width)
+          : Math.round(el.clientWidth);
+        // Only recalculate height when width changes so height mutations never cause ResizeObserver loops
+        if (nextWidth !== lastWidthRef.current) {
+          lastWidthRef.current = nextWidth;
+          scheduleSync();
+        }
+      });
       observer.observe(el);
     }
     return () => {
-      window.removeEventListener('resize', handleResize);
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      window.removeEventListener('resize', scheduleSync);
       observer?.disconnect();
     };
   }, [syncHeight]);

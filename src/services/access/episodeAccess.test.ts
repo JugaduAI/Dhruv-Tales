@@ -75,6 +75,12 @@ test('canAccessEpisode allows permanent coin unlock, creator owner, and admin on
   assert.equal(unlockedRes.allowed, true);
   assert.equal(unlockedRes.reason, 'coin_unlocked');
 
+  const trimmedUnlockRes = canAccessEpisode(baseUser, paidEp, {
+    episodeUnlocks: [{ ...coinUnlock, episodeId: '  ep-paid  ' }],
+  });
+  assert.equal(trimmedUnlockRes.allowed, true);
+  assert.equal(trimmedUnlockRes.reason, 'coin_unlocked');
+
   assert.equal(canAccessEpisode(adminUser, paidEp).allowed, true);
   assert.equal(canAccessEpisode(adminUser, paidEp).reason, 'admin_or_creator_owner');
   assert.equal(canAccessEpisode(ownerCreator, paidEp).allowed, true);

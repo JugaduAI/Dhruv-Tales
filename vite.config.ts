@@ -66,10 +66,24 @@ export default defineConfig(({command}) => {
         workbox: {
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
-          globIgnores: ['**/version.json'],
+          globIgnores: ['**/version.json', '**/frames_like_*.png', '**/assets/aistudio/*_layer_*.png'],
           navigateFallback: '/index.html',
           navigateFallbackDenylist: [/^\/api/, /^\/auth\/callback/, /^\/version\.json$/],
           runtimeCaching: [
+            {
+              urlPattern: /\/assets\/aistudio\/.*_layer_.*\.png$/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'like3d-layers-cache',
+                expiration: {
+                  maxEntries: 10,
+                  maxAgeSeconds: 60 * 60 * 24 * 30,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
               handler: 'CacheFirst',

@@ -45,7 +45,26 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
 
     const wallet = mapWalletRow(uid, (walletRes.data as DbRow | null) ?? null);
     const transactions = ((txRes.data as DbRow[] | null) ?? []).map(mapTransactionRow);
-    const unlocks = ((unlocksRes.data as DbRow[] | null) ?? []).map(mapUnlockRow);
+
+    let rawUnlockRows: DbRow[] = [];
+    let unlocksOk = !unlocksRes.error;
+    if (!unlocksRes.error && Array.isArray(unlocksRes.data)) {
+      rawUnlockRows = unlocksRes.data as DbRow[];
+    } else {
+      const retryUnlocks = await supabase
+        .from('unlocks')
+        .select('*')
+        .eq('user_id', uid)
+        .limit(500);
+      if (!retryUnlocks.error && Array.isArray(retryUnlocks.data)) {
+        rawUnlockRows = retryUnlocks.data as DbRow[];
+        unlocksOk = true;
+      } else {
+        console.error('[api/coins/wallet] Failed to query unlocks:', unlocksRes.error ?? retryUnlocks.error);
+      }
+    }
+
+    const unlocks = rawUnlockRows.map(mapUnlockRow).filter((u) => Boolean(u.episodeId));
     const dbPackages = ((pkgRes.data as DbRow[] | null) ?? []).map(mapCoinPackageRow);
     const packages = dbPackages.length > 0 ? dbPackages : DEFAULT_COIN_PACKAGES;
     const economySettings = mapEconomySettingsRow((economyRes.data as DbRow | null) ?? null);
@@ -54,6 +73,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
       wallet,
       transactions,
       unlocks,
+      unlocksOk,
       packages,
       economySettings,
     });

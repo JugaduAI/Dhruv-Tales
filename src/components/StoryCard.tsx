@@ -85,7 +85,12 @@ export const StoryCard: React.FC<StoryCardProps> = memo(
           <span>{langLabel}</span>
           <span aria-hidden="true">·</span>
           <span>
-            {story.episodeCount} {t('common.episodes')}
+            {story.episodeCount}{' '}
+            {lang === 'hi'
+              ? t('common.episodes')
+              : story.episodeCount === 1
+                ? 'Episode'
+                : 'Episodes'}
           </span>
         </div>
         {progress ? (
@@ -94,7 +99,9 @@ export const StoryCard: React.FC<StoryCardProps> = memo(
           </p>
         ) : (
           <p className="text-[11px] text-[#9B968B] tabular-nums">
-            ★ {story.rating.toFixed(1)} · {formatPlayCount(story.totalPlays)} {t('common.plays')}
+            {story.rating > 0 ? `★ ${story.rating.toFixed(1)}` : lang === 'hi' ? 'नया' : 'New'}
+            {' · '}
+            {formatPlayCount(story.totalPlays)} {t('common.plays')}
           </p>
         )}
       </div>

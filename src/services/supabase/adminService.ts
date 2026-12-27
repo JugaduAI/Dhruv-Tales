@@ -206,8 +206,8 @@ export async function adminChangeUserRole(
     .eq('id', target.uid);
   if (error) throw new Error(error.message);
 
-  // Persist the exact 4-tier role assignment inside site_settings.branding.roleDirectory
-  // so Sovereign / Sutradhar / Sentinel / Voyager sync live across all devices without violating Postgres role checks.
+  // Persist the exact 5-tier role assignment inside site_settings.branding.roleDirectory
+  // so Chief / Co-Chief / Incharge / Kalakaar / Chaska sync live without violating Postgres role checks.
   const { data: settingsRow } = await supabase
     .from('site_settings')
     .select('branding')
@@ -223,7 +223,7 @@ export async function adminChangeUserRole(
       ? ({ ...(existingBranding.roleDirectory as Record<string, PlatformRoleTier>) })
       : ({ ...(currentRoleDirectory ?? {}) });
 
-  if (nextTier === 'voyager') {
+  if (nextTier === 'chaska') {
     delete existingDirectory[target.uid];
   } else {
     existingDirectory[target.uid] = nextTier;

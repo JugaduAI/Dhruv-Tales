@@ -221,7 +221,7 @@ export const AdminStorageDashboard: React.FC = () => {
     return (
       <div className="rounded-2xl bg-[#141418] border border-white/[0.08] p-10 flex items-center justify-center gap-3 text-sm text-[#A39E93]">
         <Loader2 className="w-5 h-5 animate-spin text-[#E5A93C]" aria-hidden="true" />
-        <span>{lang === 'hi' ? 'स्टोरेज व CDN डेटा लोड हो रहा है…' : 'Loading storage & CDN telemetry…'}</span>
+        <span>{lang === 'hi' ? 'मीडिया स्टोरेज डेटा लोड हो रहा है…' : 'Loading media storage usage…'}</span>
       </div>
     );
   }
@@ -233,12 +233,12 @@ export const AdminStorageDashboard: React.FC = () => {
         <div className="space-y-1">
           <h2 className="font-display text-2xl font-semibold text-[#F5F3EE] inline-flex items-center gap-2.5">
             <HardDrive className="w-6 h-6 text-[#E5A93C]" aria-hidden="true" />
-            {lang === 'hi' ? 'स्टोरेज व CDN प्रबंधन' : 'Storage & CDN'}
+            {lang === 'hi' ? 'मीडिया स्टोरेज' : 'Media Storage'}
           </h2>
           <p className="text-xs text-[#A39E93]">
             {lang === 'hi'
-              ? 'केवल वास्तविक मापा गया डेटा या स्पष्ट अनुमान। कोई भी आँकड़ा काल्पनिक नहीं है।'
-              : 'Measured telemetry from your storage registry and proxy logs. Never fabricated.'}
+              ? 'केवल वास्तविक मापा गया उपयोग और स्पष्ट अनुमान।'
+              : 'Real measured storage usage and bandwidth overview.'}
           </p>
         </div>
         <button
@@ -333,20 +333,17 @@ export const AdminStorageDashboard: React.FC = () => {
                   {data.config.storageConfigured ? 'Configured' : 'Needs Env Vars'}
                 </span>
               </div>
-              <p className="font-display text-lg font-semibold text-[#F5F3EE] uppercase">
-                {data.config.storageProvider || 'backblaze'}
+              <p className="font-display text-lg font-semibold text-[#F5F3EE]">
+                {data.config.storageConfigured ? 'Primary Cloud Storage' : 'Not Connected'}
               </p>
               <p className="text-[11px] text-[#9B968B] break-all">
                 Bucket: {data.config.storageBucket || '—'} · Region: {data.config.storageRegion || '—'}
-              </p>
-              <p className="text-[11px] text-[#7E7970] break-all">
-                Host: {data.config.storageEndpointHost || '—'}
               </p>
             </div>
 
             <div className="rounded-2xl bg-[#141418] border border-white/[0.08] p-5 space-y-2">
               <div className="flex items-center justify-between">
-                <span className="text-xs text-[#A39E93]">CDN Delivery</span>
+                <span className="text-xs text-[#A39E93]">Streaming Delivery</span>
                 <span
                   className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border ${
                     data.config.deliveryMode === 'cdn_signed_url'
@@ -357,20 +354,19 @@ export const AdminStorageDashboard: React.FC = () => {
                   }`}
                 >
                   {data.config.deliveryMode === 'cdn_signed_url'
-                    ? 'CDN Signed URL'
+                    ? 'Fast Edge Delivery'
                     : data.config.deliveryMode === 'authenticated_proxy_stream'
-                      ? 'Secure Proxy Fallback'
+                      ? 'Secure Stream'
                       : 'Unconfigured'}
                 </span>
               </div>
-              <p className="font-display text-lg font-semibold text-[#F5F3EE] uppercase">
-                {data.config.cdnProvider || 'gcore'}
-              </p>
-              <p className="text-[11px] text-[#9B968B] break-all">
-                Host: {data.config.cdnHost || 'Not set (using proxy fallback)'}
+              <p className="font-display text-lg font-semibold text-[#F5F3EE]">
+                {data.config.deliveryMode === 'cdn_signed_url'
+                  ? 'Accelerated Delivery'
+                  : 'Direct Secure Stream'}
               </p>
               <p className="text-[11px] text-[#7E7970]">
-                Origin Shield: {data.config.originShieldEnabled ? `Enabled (${data.config.originShieldLocation || 'auto'})` : 'Off'}
+                Protected streaming links are active for paid episodes.
               </p>
             </div>
 
@@ -385,7 +381,7 @@ export const AdminStorageDashboard: React.FC = () => {
                   : 'Cache ratio pending'}
               </p>
               <p className="text-[11px] text-[#9B968B] tabular-nums">
-                Origin: {formatBytes(data.usage.originTrafficBytes)} · CDN: {formatBytes(data.usage.cdnTrafficBytes)}
+                Origin: {formatBytes(data.usage.originTrafficBytes)} · Fast Edge: {formatBytes(data.usage.cdnTrafficBytes)}
               </p>
               <p className="text-[11px] text-[#7E7970] tabular-nums">
                 {data.usage.estimatedRemainingDaysAtCurrentRate !== null
@@ -399,9 +395,7 @@ export const AdminStorageDashboard: React.FC = () => {
             <div className="rounded-xl bg-[#141418] border border-[#E5A93C]/35 px-4 py-3 text-xs text-[#E8D5A8] flex items-start gap-2.5">
               <Database className="w-4 h-4 text-[#E5A93C] shrink-0 mt-0.5" aria-hidden="true" />
               <span>
-                Run the additive SQL migration{' '}
-                <code className="text-[#F3C669]">supabase/migrations/20261225_storage_b2_gcore.sql</code>{' '}
-                in your Supabase SQL editor to enable persistent storage object tracking, daily bandwidth counters, hard limits, and migration history.
+                Detailed storage tracking and daily bandwidth counters are not enabled yet. Once enabled, replaced files and quota alerts will appear here automatically.
               </span>
             </div>
           )}
@@ -585,10 +579,10 @@ export const AdminStorageDashboard: React.FC = () => {
                   }
                   className="w-full h-10 px-3 rounded-lg bg-[#0B0B0E] border border-white/15 text-[#F5F3EE]"
                 >
-                  <option value="r2">Cloudflare R2</option>
-                  <option value="s3">AWS S3</option>
-                  <option value="backblaze">Backblaze B2</option>
-                  <option value="minio">MinIO / Custom S3</option>
+                  <option value="r2">Provider A (Edge Storage)</option>
+                  <option value="s3">Provider B (Standard Cloud)</option>
+                  <option value="backblaze">Provider C (Archive Cloud)</option>
+                  <option value="minio">Custom Compatible Host</option>
                 </select>
               </label>
 
@@ -719,7 +713,7 @@ export const AdminStorageDashboard: React.FC = () => {
                   <p className="text-[11px] text-[#A39E93]">
                     {lang === 'hi'
                       ? 'जब क्रिएटर कोई एपिसोड बदलता है तो पुराना v1/v2 सुरक्षित रहता है। 10 GB फ़्री लिमिट बचाने के लिए केवल ज़रूरत होने पर मैन्युअल हटाएँ।'
-                      : 'Replaced v1/v2 files stay safely in Backblaze B2 (never auto-deleted). Delete manually only when freeing space within your 10 GB tier.'}
+                      : 'Replaced v1/v2 files stay safely stored (never auto-deleted). Delete manually only when freeing space within your 10 GB tier.'}
                   </p>
                 </div>
                 <span className="text-[11px] font-mono-tabular text-amber-300">

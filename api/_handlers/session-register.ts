@@ -9,6 +9,8 @@ import { sanitizeDeviceInfo } from '../_lib/dbMappers.js';
 import {
   checkSingleDeviceConflict,
   evaluateMultiDeviceStrike,
+  isDeviceWarningImmuneRole,
+  resolveServerRoleTier,
 } from '../_lib/sessionPresenceCore.js';
 
 function parseBody(req: VercelRequest): Record<string, unknown> {
@@ -35,9 +37,8 @@ function sanitizeSessionId(raw: unknown): string | null {
 /**
  * POST /api/session/register
  * Called after login with a fresh client-generated sessionId + persistent deviceId.
- * Enforces strict single-device login with 3-strike warning & auto-ban:
- * - Strikes 1 & 2: increment warning_count and return 409 DEVICE_ALREADY_ACTIVE (keeping Device 1 active)
- * - Strike 3: auto-ban account, revoke Device 1 session immediately, and return 403 account_banned
+ * Enforces strict single-device login with 3-strike warning & auto-ban for Incharge,
+ * Kalakaar, and Chaska accounts. Chief (Owner) and Co-Chief (Co-owner) are strictly immune.
  */
 export default async function handler(req: VercelRequest, res: VercelResponse): Promise<void> {
   if (applyCorsHeaders(req, res)) return;
@@ -67,13 +68,84 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
 
-    // Enforce strict single-device login: block if a DIFFERENT device holds an active session lock
-    const { data: existingSession } = await supabase
-      .from('sessions')
-      .select('session_id, device_info, updated_at')
-      .eq('user_id', uid)
-      .maybeSingle();
+    const [{ data: existingSession }, { data: settingsRow }] = await Promise.all([
+      supabase
+        .from('sessions')
+        .select('session_id, device_info, updated_at')
+        .eq('user_id', uid)
+        .maybeSingle(),
+      supabase
+        .from('site_settings')
+        .select('branding')
+        .eq('id', 'main')
+        .maybeSingle(),
+    ]);
 
+    const branding =
+      settingsRow?.branding && typeof settingsRow.branding === 'object'
+        ? (settingsRow.branding as Record<string, unknown>)
+        : null;
+    const roleDirectory =
+      branding?.roleDirectory && typeof branding.roleDirectory === 'object'
+        ? (branding.roleDirectory as Record<string, unknown>)
+        : null;
+    const actorTier = resolveServerRoleTier({
+      uid,
+      dbRole: auth.profile.role,
+      roleDirectory,
+    });
+    const isImmune = isDeviceWarningImmuneRole(actorTier);
+
+    if (isImmune) {
+      const deviceInfo = {
+        ...baseDeviceInfo,
+        deviceId,
+        presence: 'active' as const,
+        lastInteractionAt: nowMs,
+      };
+      const existingSid =
+        typeof existingSession?.session_id === 'string'
+          ? existingSession.session_id.trim()
+          : '';
+      // Keep an existing valid session row intact when another device connects for Chief/Co-Chief
+      // so neither device ever triggers a conflict or session-replaced popup.
+      if (!existingSid || existingSid.startsWith('revoked_')) {
+        await supabase.from('sessions').upsert(
+          {
+            user_id: uid,
+            session_id: sessionId,
+            device_info: deviceInfo,
+            updated_at: nowIso,
+          },
+          { onConflict: 'user_id' }
+        );
+      }
+      await supabase
+        .from('profiles')
+        .update({ last_seen: nowIso, updated_at: nowIso })
+        .eq('id', uid);
+
+      res.status(200).json({
+        status: 'active',
+        immune: true,
+        banned: false,
+        sessionId,
+        warningCount: 0,
+        profile: auth.profile,
+        activeDevice: {
+          deviceId,
+          sessionId,
+          deviceInfo,
+          presence: 'active',
+          lastInteractionAt: nowMs,
+          registeredAt: nowMs,
+          lastSeen: nowMs,
+        },
+      });
+      return;
+    }
+
+    // Enforce strict single-device login: block if a DIFFERENT device holds an active session lock
     const conflict = checkSingleDeviceConflict({
       existingSession: existingSession as Record<string, unknown> | null,
       incomingDeviceId: deviceId,

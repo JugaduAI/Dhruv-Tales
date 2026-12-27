@@ -233,16 +233,28 @@ export function sanitizeSiteSettings(raw: unknown): SiteSettings {
     ...(rawBrand.roleDirectory && typeof rawBrand.roleDirectory === 'object'
       ? {
           roleDirectory: Object.fromEntries(
-            Object.entries(rawBrand.roleDirectory as Record<string, unknown>).filter(
-              ([uid, tier]) =>
-                typeof uid === 'string' &&
-                uid.trim().length > 0 &&
-                (tier === 'sovereign' ||
-                  tier === 'sutradhar' ||
-                  tier === 'sentinel' ||
-                  tier === 'voyager')
-            )
-          ) as Record<string, 'sovereign' | 'sutradhar' | 'sentinel' | 'voyager'>,
+            Object.entries(rawBrand.roleDirectory as Record<string, unknown>)
+              .map(([uid, tier]) => {
+                const raw = typeof tier === 'string' ? tier.trim().toLowerCase() : '';
+                const normalized =
+                  raw === 'chief' || raw === 'sovereign'
+                    ? 'chief'
+                    : raw === 'co_chief' || raw === 'co-chief'
+                      ? 'co_chief'
+                      : raw === 'incharge' || raw === 'sutradhar' || raw === 'sentinel'
+                        ? 'incharge'
+                        : raw === 'kalakaar' || raw === 'creator'
+                          ? 'kalakaar'
+                          : raw === 'chaska' || raw === 'voyager' || raw === 'listener'
+                            ? 'chaska'
+                            : null;
+                return [uid, normalized] as const;
+              })
+              .filter(
+                (entry): entry is [string, 'chief' | 'co_chief' | 'incharge' | 'kalakaar' | 'chaska'] =>
+                  typeof entry[0] === 'string' && entry[0].trim().length > 0 && entry[1] !== null
+              )
+          ),
         }
       : {}),
     ...(rawBrand.rewardedAdConfig && typeof rawBrand.rewardedAdConfig === 'object'

@@ -23,6 +23,7 @@ import {
   Music2,
   Pause,
   Play,
+  Plus,
   RefreshCw,
   RotateCcw,
   RotateCw,
@@ -37,6 +38,11 @@ import {
 import { PLAYBACK_SPEEDS, useAudioPlayer } from '../hooks/useAudioPlayer';
 import { useAppData } from '../hooks/useAuthAndActivity';
 import { useLanguage } from '../hooks/useLanguage';
+import {
+  LIKE_3D_DURATION_MS,
+  LikeHeart3DBurst,
+  preloadLike3DLayers,
+} from './LikeHeart3DBurst';
 import {
   canAccessEpisode,
   formatDuration,
@@ -56,11 +62,14 @@ import {
   type EpisodeEngagementSnapshot,
 } from '../services/engagement/episodeEngagementService';
 import type { Episode } from '../types';
+import { prefetchMediaPlaybackUrl } from '../services/media';
 import {
   canWatchRewardedAd,
   DEFAULT_LIKE_EMOJI,
   EPISODE_REACTIONS,
   EXTENDED_REACTION_EMOJIS,
+  extractFirstReactionEmoji,
+  isLikelyTouchDevice,
   sanitizeRewardedAdConfig,
 } from '../utils/retentionLogic';
 import {
@@ -93,6 +102,7 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
     profile,
     creators,
     wallet,
+    walletLoading,
     dailyUnlocks,
     episodeUnlocks,
     economySettings,
@@ -163,6 +173,8 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
   const [engagementEpisode, setEngagementEpisode] = useState<Episode | null>(null);
   const [reactionPickerEpId, setReactionPickerEpId] = useState<string | null>(null);
   const [reactionMoreEmojisOpen, setReactionMoreEmojisOpen] = useState(false);
+  const [customEmojiInput, setCustomEmojiInput] = useState('');
+  const customEmojiInputRef = useRef<HTMLInputElement | null>(null);
   const [reactionBurst, setReactionBurst] = useState<{
     id: number;
     emoji: string;
@@ -573,11 +585,45 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
     return () => window.removeEventListener('keydown', onKey);
   }, [reactionPickerEpId]);
 
-  const triggerReactionBurst = useCallback((epId: string, emoji: string, x: number, y: number) => {
-    setReactionBurst({ id: Date.now(), emoji, x, y, epId });
-    if (burstTimerRef.current) window.clearTimeout(burstTimerRef.current);
-    burstTimerRef.current = window.setTimeout(() => setReactionBurst(null), 820);
+  useEffect(() => {
+    preloadLike3DLayers();
   }, []);
+
+  useEffect(() => {
+    if (!reactionPickerEpId) {
+      setCustomEmojiInput('');
+    }
+  }, [reactionPickerEpId]);
+
+  // Silently prefetch signed playback URLs for the focused & next accessible slide
+  useEffect(() => {
+    if (!isExpanded || !currentStory || slides.length === 0) return;
+    const targets = [slides[focusedIndex], slides[focusedIndex + 1]].filter(
+      (ep): ep is Episode => Boolean(ep)
+    );
+    for (const ep of targets) {
+      const access = checkEpisodeAccess(ep);
+      if (!access.allowed) continue;
+      const formats = getEpisodeFormats(ep);
+      const primaryRef =
+        activeFormat === 'video' && formats.videoRef
+          ? formats.videoRef
+          : formats.audioRef ?? ep.mediaRef;
+      if (primaryRef) {
+        void prefetchMediaPlaybackUrl(primaryRef, profile, ep);
+      }
+    }
+  }, [isExpanded, currentStory, slides, focusedIndex, activeFormat, profile, checkEpisodeAccess]);
+
+  const triggerReactionBurst = useCallback(
+    (epId: string, emoji: string, x?: number, y?: number) => {
+      setReactionBurst({ id: Date.now(), emoji, x: x ?? -1, y: y ?? -1, epId });
+      if (burstTimerRef.current) window.clearTimeout(burstTimerRef.current);
+      const ttl = emoji === DEFAULT_LIKE_EMOJI ? LIKE_3D_DURATION_MS + 60 : 820;
+      burstTimerRef.current = window.setTimeout(() => setReactionBurst(null), ttl);
+    },
+    []
+  );
 
   const applyMergedReaction = useCallback(
     (ep: Episode, emoji: string, opts?: { forceSet?: boolean; burstCoords?: { x: number; y: number } }) => {
@@ -599,6 +645,8 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
       }
       if (opts?.burstCoords) {
         triggerReactionBurst(ep.id, emoji, opts.burstCoords.x, opts.burstCoords.y);
+      } else if (res.activeEmoji === DEFAULT_LIKE_EMOJI) {
+        triggerReactionBurst(ep.id, DEFAULT_LIKE_EMOJI);
       }
     },
     [authUser?.id, isBookmarked, toggleBookmark, triggerReactionBurst]
@@ -697,6 +745,11 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
   const posterImageSrc = sanitizeSafeUrl(currentStory.coverUrl || currentStory.backdropUrl);
   const creatorAvatar = posterImageSrc;
   const followingCreator = isBookmarked('creator_follow', currentStory.creatorId);
+  const isOwnChannel = Boolean(
+    profile?.uid &&
+      ((creator?.ownerUid && creator.ownerUid === profile.uid) ||
+        (currentStory.creatorOwnerUid && currentStory.creatorOwnerUid === profile.uid))
+  );
 
   const idleInput = {
     isExpanded,
@@ -815,7 +868,7 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
                     ref={attachVideoElement}
                     src={activeVideoUrl ?? undefined}
                     playsInline
-                    preload="metadata"
+                    preload="auto"
                     controlsList="nodownload noplaybackrate"
                     disablePictureInPicture={false}
                     className={`w-full h-full bg-black block ${
@@ -911,16 +964,29 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
                   </button>
                 )}
 
-                {/* DOUBLE-TAP HEART / EMOJI BURST OVERLAY */}
+                {/* DOUBLE-TAP / LIKE 3D GLASS-HEART & EMOJI BURST OVERLAY */}
                 {reactionBurst && reactionBurst.epId === ep.id && (
-                  <div
-                    key={reactionBurst.id}
-                    aria-hidden="true"
-                    style={{ left: reactionBurst.x, top: reactionBurst.y }}
-                    className="pointer-events-none absolute z-30 text-6xl drop-shadow-[0_8px_24px_rgba(0,0,0,0.65)] dt-reaction-burst select-none"
-                  >
-                    {reactionBurst.emoji}
-                  </div>
+                  reactionBurst.emoji === DEFAULT_LIKE_EMOJI ? (
+                    <LikeHeart3DBurst
+                      burstKey={reactionBurst.id}
+                      size={260}
+                      centered={reactionBurst.x < 0 || reactionBurst.y < 0}
+                      x={reactionBurst.x >= 0 ? reactionBurst.x : undefined}
+                      y={reactionBurst.y >= 0 ? reactionBurst.y : undefined}
+                    />
+                  ) : (
+                    <div
+                      key={reactionBurst.id}
+                      aria-hidden="true"
+                      style={{
+                        left: reactionBurst.x >= 0 ? reactionBurst.x : '50%',
+                        top: reactionBurst.y >= 0 ? reactionBurst.y : '50%',
+                      }}
+                      className="pointer-events-none absolute z-30 text-6xl drop-shadow-[0_8px_24px_rgba(0,0,0,0.65)] dt-reaction-burst select-none"
+                    >
+                      {reactionBurst.emoji}
+                    </div>
+                  )
                 )}
 
                 {/* TOP FLOATING BAR (fades away after 12s idle playback) */}
@@ -993,7 +1059,14 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
                 </div>
 
                 {/* LOCKED EPISODE INLINE UNLOCK CARD (SEPARATE Watch Ad & Buy Stars buttons) */}
-                {!access.allowed && (
+                {!access.allowed && authUser && walletLoading && effectivePrice > 0 && (
+                    <div className="absolute inset-0 z-20 flex items-center justify-center">
+                      <div className="w-11 h-11 rounded-full bg-black/70 backdrop-blur-md border border-[#E5A93C]/35 flex items-center justify-center text-[#E5A93C]">
+                        <Loader2 className="w-5 h-5 animate-spin" aria-hidden="true" />
+                      </div>
+                    </div>
+                )}
+                {!access.allowed && !(authUser && walletLoading && effectivePrice > 0) && (
                     <div className="absolute inset-0 z-20 flex items-center justify-center pl-4 pr-16 sm:px-6">
                       <div
                         data-testid={`shorts-locked-card-${ep.episodeNumber}`}
@@ -1150,53 +1223,101 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
                       <div
                         data-testid="shorts-reaction-popover"
                         onClick={(e) => e.stopPropagation()}
-                        className="absolute right-[54px] top-1/2 z-40 dt-reaction-popover flex flex-col items-end gap-2"
+                        className="absolute right-[52px] top-0 z-40 h-10 dt-reaction-popover flex items-center gap-0.5 px-1 rounded-full bg-[#121218]/95 backdrop-blur-xl border border-white/15 shadow-2xl"
                       >
-                        <div className="flex items-center gap-1 px-2 py-1.5 rounded-full bg-[#121218]/95 backdrop-blur-xl border border-white/15 shadow-2xl">
-                          {EPISODE_REACTIONS.map((item) => {
-                            const selected = activeEngagement.myEmoji === item.emoji;
-                            return (
-                              <button
-                                key={item.kind}
-                                type="button"
-                                data-testid={`shorts-react-emoji-${item.kind}`}
-                                aria-label={lang === 'hi' ? item.labelHi : item.labelEn}
-                                onClick={() => {
-                                  applyMergedReaction(ep, item.emoji, { forceSet: true });
+                        {EPISODE_REACTIONS.map((item) => {
+                          const selected = activeEngagement.myEmoji === item.emoji;
+                          return (
+                            <button
+                              key={item.kind}
+                              type="button"
+                              data-testid={`shorts-react-emoji-${item.kind}`}
+                              aria-label={lang === 'hi' ? item.labelHi : item.labelEn}
+                              onClick={() => {
+                                applyMergedReaction(ep, item.emoji, { forceSet: true });
+                                setReactionPickerEpId(null);
+                                setReactionMoreEmojisOpen(false);
+                              }}
+                              className={`w-8 h-8 rounded-full flex items-center justify-center p-0 transition-transform hover:scale-115 active:scale-95 shrink-0 ${
+                                selected ? 'bg-[#E5A93C]/25 ring-1 ring-[#E5A93C]' : 'hover:bg-white/10'
+                              }`}
+                            >
+                              <span className="text-[19px] leading-none flex items-center justify-center select-none">
+                                {item.emoji}
+                              </span>
+                            </button>
+                          );
+                        })}
+                        {isLikelyTouchDevice() ? (
+                          <label
+                            data-testid="shorts-react-more-chevron"
+                            title={lang === 'hi' ? 'कीबोर्ड से इमोजी चुनें' : 'Pick emoji from keyboard'}
+                            className={`relative w-8 h-8 rounded-full border flex items-center justify-center transition-colors shrink-0 cursor-pointer focus-within:ring-2 focus-within:ring-[#E5A93C]/70 ${
+                              reactionMoreEmojisOpen
+                                ? 'bg-[#E5A93C]/30 border-[#F3C669] text-[#F3C669]'
+                                : 'bg-[#3C3019]/85 border-[#E5A93C]/85 text-[#F3C669] hover:bg-[#E5A93C]/25'
+                            }`}
+                          >
+                            <Plus
+                              className="w-4 h-4 stroke-[2.5] pointer-events-none"
+                              aria-hidden="true"
+                            />
+                            <input
+                              ref={customEmojiInputRef}
+                              type="text"
+                              data-testid="shorts-emoji-keyboard-input"
+                              value={customEmojiInput}
+                              onFocus={() => setReactionMoreEmojisOpen(true)}
+                              onBlur={() => setReactionMoreEmojisOpen(false)}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                const picked = extractFirstReactionEmoji(val);
+                                if (picked) {
+                                  applyMergedReaction(ep, picked, { forceSet: true });
+                                  setCustomEmojiInput('');
                                   setReactionPickerEpId(null);
                                   setReactionMoreEmojisOpen(false);
-                                }}
-                                className={`w-10 h-10 rounded-full text-xl flex items-center justify-center transition-transform hover:scale-125 ${
-                                  selected ? 'bg-[#E5A93C]/25 ring-1 ring-[#E5A93C]' : 'hover:bg-white/10'
-                                }`}
-                              >
-                                {item.emoji}
-                              </button>
-                            );
-                          })}
+                                } else {
+                                  setCustomEmojiInput('');
+                                }
+                              }}
+                              enterKeyHint="done"
+                              autoComplete="off"
+                              autoCorrect="off"
+                              spellCheck={false}
+                              aria-label={lang === 'hi' ? 'कीबोर्ड से इमोजी चुनें' : 'Pick emoji from keyboard'}
+                              className="absolute inset-0 w-full h-full opacity-0 cursor-pointer rounded-full text-transparent caret-transparent bg-transparent border-0 outline-none"
+                            />
+                          </label>
+                        ) : (
                           <button
                             type="button"
                             data-testid="shorts-react-more-chevron"
                             aria-expanded={reactionMoreEmojisOpen}
-                            aria-label={lang === 'hi' ? 'और इमोजी चुनें' : 'Choose any emoji'}
-                            onClick={() => setReactionMoreEmojisOpen((prev) => !prev)}
-                            className={`w-9 h-9 rounded-full flex items-center justify-center transition-colors ${
+                            aria-label={lang === 'hi' ? 'और इमोजी चुनें' : 'More emojis'}
+                            title={lang === 'hi' ? 'और इमोजी चुनें' : 'More emojis'}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setReactionMoreEmojisOpen((prev) => !prev);
+                            }}
+                            className={`w-8 h-8 rounded-full border flex items-center justify-center transition-colors shrink-0 cursor-pointer ${
                               reactionMoreEmojisOpen
-                                ? 'bg-[#E5A93C]/25 text-[#F3C669]'
-                                : 'bg-white/[0.06] text-white/85 hover:bg-white/15'
+                                ? 'bg-[#E5A93C]/30 border-[#F3C669] text-[#F3C669]'
+                                : 'bg-[#3C3019]/85 border-[#E5A93C]/85 text-[#F3C669] hover:bg-[#E5A93C]/25'
                             }`}
                           >
-                            <ChevronDown
-                              className={`w-4 h-4 transition-transform ${reactionMoreEmojisOpen ? 'rotate-180' : ''}`}
+                            <Plus
+                              className={`w-4 h-4 stroke-[2.5] transition-transform ${reactionMoreEmojisOpen ? 'rotate-45' : ''}`}
                               aria-hidden="true"
                             />
                           </button>
-                        </div>
+                        )}
 
-                        {reactionMoreEmojisOpen && (
+                        {reactionMoreEmojisOpen && !isLikelyTouchDevice() && (
                           <div
-                            data-testid="shorts-extended-emoji-picker"
-                            className="grid grid-cols-6 gap-1 p-2 rounded-2xl bg-[#121218]/95 backdrop-blur-xl border border-white/15 shadow-2xl"
+                            data-testid="shorts-desktop-emoji-picker"
+                            onClick={(e) => e.stopPropagation()}
+                            className="absolute right-0 bottom-[48px] z-50 w-[252px] p-2.5 rounded-2xl bg-[#121218]/98 backdrop-blur-xl border border-white/15 shadow-2xl grid grid-cols-6 gap-1"
                           >
                             {EXTENDED_REACTION_EMOJIS.map((emoji) => {
                               const selected = activeEngagement.myEmoji === emoji;
@@ -1204,17 +1325,19 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
                                 <button
                                   key={emoji}
                                   type="button"
-                                  aria-label={`React with ${emoji}`}
+                                  data-testid={`shorts-desktop-emoji-${emoji}`}
                                   onClick={() => {
                                     applyMergedReaction(ep, emoji, { forceSet: true });
                                     setReactionPickerEpId(null);
                                     setReactionMoreEmojisOpen(false);
                                   }}
-                                  className={`w-9 h-9 rounded-xl text-lg flex items-center justify-center transition-transform hover:scale-125 ${
+                                  className={`w-9 h-9 rounded-full flex items-center justify-center text-[20px] leading-none transition-transform hover:scale-115 active:scale-95 ${
                                     selected ? 'bg-[#E5A93C]/25 ring-1 ring-[#E5A93C]' : 'hover:bg-white/10'
                                   }`}
                                 >
-                                  {emoji}
+                                  <span className="leading-none flex items-center justify-center select-none">
+                                    {emoji}
+                                  </span>
                                 </button>
                               );
                             })}
@@ -1291,10 +1414,18 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
                           isCurrentEp && (activeEngagement.myEmoji || epLiked)
                             ? 'bg-rose-500/35 border-rose-400/75 text-rose-300'
                             : 'bg-black/60 border-white/20 text-white group-hover:bg-black/80'
+                        } ${
+                          reactionBurst &&
+                          reactionBurst.epId === ep.id &&
+                          reactionBurst.emoji === DEFAULT_LIKE_EMOJI
+                            ? 'dt-like-btn-pop'
+                            : ''
                         }`}
                       >
                         {isCurrentEp && activeEngagement.myEmoji && activeEngagement.myEmoji !== DEFAULT_LIKE_EMOJI ? (
-                          <span className="text-lg leading-none">{activeEngagement.myEmoji}</span>
+                          <span className="w-full h-full flex items-center justify-center text-[20px] leading-none select-none">
+                            {activeEngagement.myEmoji}
+                          </span>
                         ) : (
                           <Heart
                             className={`w-4 h-4 ${isCurrentEp && (activeEngagement.myEmoji || epLiked) ? 'fill-current' : ''}`}
@@ -1464,29 +1595,31 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
                         {creatorHandle}
                       </span>
 
-                      <button
-                        type="button"
-                        data-testid={isCurrentEp ? 'shorts-subscribe-btn' : undefined}
-                        aria-pressed={followingCreator}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          resetIdleTimer();
-                          void toggleBookmark('creator_follow', currentStory.creatorId);
-                        }}
-                        className={`min-h-[32px] px-3 py-1 rounded-full text-xs font-semibold transition-colors whitespace-nowrap ${
-                          followingCreator
-                            ? 'bg-white/20 backdrop-blur-md text-white border border-white/30 hover:bg-white/30'
-                            : 'bg-white text-[#0B0B0E] hover:bg-white/90 shadow-md'
-                        }`}
-                      >
-                        {followingCreator
-                          ? lang === 'hi'
-                            ? 'सब्सक्राइब्ड'
-                            : 'Subscribed'
-                          : lang === 'hi'
-                            ? 'सब्सक्राइब'
-                            : 'Subscribe'}
-                      </button>
+                      {!isOwnChannel && (
+                        <button
+                          type="button"
+                          data-testid={isCurrentEp ? 'shorts-subscribe-btn' : undefined}
+                          aria-pressed={followingCreator}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            resetIdleTimer();
+                            void toggleBookmark('creator_follow', currentStory.creatorId);
+                          }}
+                          className={`min-h-[32px] px-3 py-1 rounded-full text-xs font-semibold transition-colors whitespace-nowrap ${
+                            followingCreator
+                              ? 'bg-white/20 backdrop-blur-md text-white border border-white/30 hover:bg-white/30'
+                              : 'bg-white text-[#0B0B0E] hover:bg-white/90 shadow-md'
+                          }`}
+                        >
+                          {followingCreator
+                            ? lang === 'hi'
+                              ? 'सब्सक्राइब्ड'
+                              : 'Subscribed'
+                            : lang === 'hi'
+                              ? 'सब्सक्राइब'
+                              : 'Subscribe'}
+                        </button>
+                      )}
                     </div>
 
                     {/* Episode Title & Compact One-Line Hook */}

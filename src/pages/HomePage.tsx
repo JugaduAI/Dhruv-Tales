@@ -254,11 +254,12 @@ export const HomePage: React.FC = () => {
                 className="w-full h-full aspect-auto"
               />
             ) : null}
-            <div className="absolute inset-0 bg-gradient-to-t from-[#0B0B0E] via-[#0B0B0E]/65 to-[#0B0B0E]/20 sm:bg-gradient-to-r sm:from-[#0B0B0E] sm:via-[#0B0B0E]/82 sm:to-transparent" />
+            <div className="absolute inset-0 bg-gradient-to-t from-[#0B0B0E]/78 via-[#0B0B0E]/28 to-transparent sm:bg-gradient-to-r sm:from-[#0B0B0E]/66 sm:via-[#0B0B0E]/18 to-transparent" />
+            <div className="absolute inset-x-0 bottom-0 h-36 bg-gradient-to-t from-[#0B0B0E]/55 to-transparent sm:from-[#0B0B0E]/35 pointer-events-none" />
           </div>
 
           <div className="relative z-10 w-full max-w-2xl p-6 sm:p-10 lg:p-12 space-y-4">
-            <p className="text-xs font-medium text-[var(--accent-gold,#E5A93C)] tracking-wide">
+            <p className="text-xs font-medium text-[var(--accent-gold,#E5A93C)] tracking-wide drop-shadow-[0_1px_6px_rgba(0,0,0,0.95)]">
               {heroBadge}
               {heroGenre && (
                 <>
@@ -268,17 +269,17 @@ export const HomePage: React.FC = () => {
               )}
             </p>
 
-            <h1 className="font-display text-3xl sm:text-5xl font-semibold text-[#F5F3EE] leading-[1.1] text-balance">
+            <h1 className="font-display text-3xl sm:text-5xl font-semibold text-[#F5F3EE] leading-[1.1] text-balance drop-shadow-[0_2px_14px_rgba(0,0,0,0.9)]">
               {heroTitle}
             </h1>
 
-            <p className="text-sm sm:text-base text-[#D6D2C9] leading-relaxed line-clamp-3 max-w-xl">
+            <p className="text-sm sm:text-base text-[#F5F2EB] leading-relaxed line-clamp-3 max-w-xl drop-shadow-[0_1px_10px_rgba(0,0,0,0.92)]">
               {heroSubtitle}
             </p>
 
             {heroStory && (
-              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-[#A39E93] tabular-nums">
-                <span className="text-[#F5F3EE] font-medium">{heroStory.creatorName}</span>
+              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-[#F0ECE2]/92 tabular-nums drop-shadow-[0_1px_6px_rgba(0,0,0,0.95)]">
+                <span className="text-[#FFFFFF] font-semibold">{heroStory.creatorName}</span>
                 <span aria-hidden="true">·</span>
                 <span>
                   {heroStory.language === 'hi'
@@ -289,10 +290,15 @@ export const HomePage: React.FC = () => {
                 </span>
                 <span aria-hidden="true">·</span>
                 <span>
-                  {heroStory.episodeCount} {t('common.episodes')}
+                  {heroStory.episodeCount}{' '}
+                  {lang === 'en' && heroStory.episodeCount === 1
+                    ? 'Episode'
+                    : t('common.episodes')}
                 </span>
                 <span aria-hidden="true">·</span>
-                <span>★ {heroStory.rating.toFixed(1)}</span>
+                <span className="font-medium text-[#F5F3EE]">
+                  <span className="text-[#F3C669]">★</span> {heroStory.rating.toFixed(1)}
+                </span>
                 <span aria-hidden="true">·</span>
                 <span>
                   {formatPlayCount(heroStory.totalPlays)} {t('common.plays')}
@@ -342,8 +348,8 @@ export const HomePage: React.FC = () => {
           </h2>
           <p className="text-sm text-[#A39E93] max-w-xl mx-auto leading-relaxed">
             {lang === 'hi'
-              ? 'कैटलॉग अभी पूरी तरह स्वच्छ है और Supabase से जुड़ा हुआ है। जैसे ही कहानियाँ प्रकाशित की जाएँगी, वे यहाँ दिखाई देंगी।'
-              : 'Your Supabase catalog is completely clean and ready for launch. Stories published from Creator Studio or Admin Dashboard will appear here immediately.'}
+              ? 'कैटलॉग अभी तैयार है। जैसे ही क्रिएटर्स अपनी कहानियाँ प्रकाशित करेंगे, वे यहाँ तुरंत दिखाई देंगी।'
+              : 'Stories published by creators will appear here immediately.'}
           </p>
           {(role === 'admin' || role === 'creator') && (
             <div className="flex flex-wrap items-center justify-center gap-3 pt-2">

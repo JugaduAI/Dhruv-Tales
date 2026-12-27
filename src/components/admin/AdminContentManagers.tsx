@@ -463,7 +463,7 @@ export const AdminEpisodeEditorModal: React.FC<EpisodeModalProps> = ({
     }
     if (!mediaId.trim()) {
       setError(
-        'Upload a replacement file to Backblaze B2 storage or provide a valid relative object path (e.g. audio/story-id/ep-1.mp3).'
+        'Upload a replacement media file or provide a valid relative file path (e.g. audio/story-id/ep-1.mp3).'
       );
       return;
     }
@@ -667,7 +667,7 @@ export const AdminEpisodeEditorModal: React.FC<EpisodeModalProps> = ({
           </div>
 
           <label className="block space-y-1">
-            <span className="text-[#A39E93]">Storage Object Path (B2 / S3)</span>
+            <span className="text-[#A39E93]">Media File Path</span>
             <input
               value={mediaId}
               onChange={(e) => {

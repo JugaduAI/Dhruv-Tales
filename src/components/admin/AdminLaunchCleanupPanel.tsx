@@ -129,7 +129,7 @@ export const AdminLaunchCleanupPanel: React.FC<AdminLaunchCleanupPanelProps> = (
               Fresh Launch Reset — Clean All Test &amp; Demo Data
             </h3>
             <p className="text-xs text-[#A39E93] leading-relaxed">
-              Finished testing? Wipe selected test records from Supabase in one step before publishing.
+              Finished testing? Wipe selected test records in one step before publishing.
               Your Admin account, Genres, and Star Packages are always preserved.
             </p>
           </div>
@@ -286,7 +286,7 @@ export const AdminLaunchCleanupPanel: React.FC<AdminLaunchCleanupPanelProps> = (
               </button>
             </div>
             <p className="text-xs text-[#A39E93] leading-relaxed">
-              This permanently deletes all {auditLogCount} audit log entries from Supabase. Type{' '}
+              This permanently deletes all {auditLogCount} activity log entries. Type{' '}
               <strong className="text-[#F5F3EE]">CLEAR</strong> below to confirm.
             </p>
             <input
@@ -352,7 +352,7 @@ export const AdminLaunchCleanupPanel: React.FC<AdminLaunchCleanupPanelProps> = (
             </div>
 
             <p className="text-xs text-[#A39E93] leading-relaxed">
-              This permanently removes all selected test and demo tables from Supabase so your
+              This permanently removes all selected test and demo records so your
               platform launches completely clean. Your Admin account, Genres, and Star Packages will NOT be
               deleted. Type <strong className="text-[#F5F3EE]">RESET</strong> below to continue.
             </p>

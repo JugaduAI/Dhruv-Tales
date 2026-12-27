@@ -1,6 +1,6 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { ChevronDown, Lock, MessageCircle, Send, Trash2, X } from 'lucide-react';
+import { Lock, MessageCircle, Plus, Send, Trash2, X } from 'lucide-react';
 import { useAppData } from '../hooks/useAuthAndActivity';
 import { useLanguage } from '../hooks/useLanguage';
 import {
@@ -14,10 +14,18 @@ import {
 } from '../services/engagement/episodeEngagementService';
 import type { Episode } from '../types';
 import {
+  DEFAULT_LIKE_EMOJI,
   EPISODE_REACTIONS,
   EXTENDED_REACTION_EMOJIS,
+  extractFirstReactionEmoji,
+  isLikelyTouchDevice,
   MAX_COMMENT_LENGTH,
 } from '../utils/retentionLogic';
+import {
+  LIKE_3D_DURATION_MS,
+  LikeHeart3DBurst,
+  preloadLike3DLayers,
+} from './LikeHeart3DBurst';
 import { UserAvatar } from './UserAvatar';
 
 interface EpisodeEngagementSheetProps {
@@ -40,6 +48,31 @@ export const EpisodeEngagementSheet: React.FC<EpisodeEngagementSheetProps> = ({
   const [authPromptVisible, setAuthPromptVisible] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [moreEmojisOpen, setMoreEmojisOpen] = useState(false);
+  const [customEmojiText, setCustomEmojiText] = useState('');
+  const [customEmojiHint, setCustomEmojiHint] = useState<string | null>(null);
+  const [loveBurstKey, setLoveBurstKey] = useState<number | null>(null);
+  const customEmojiInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (moreEmojisOpen && isLikelyTouchDevice()) {
+      const id = window.setTimeout(() => customEmojiInputRef.current?.focus(), 20);
+      return () => window.clearTimeout(id);
+    }
+    if (!moreEmojisOpen) {
+      setCustomEmojiText('');
+      setCustomEmojiHint(null);
+    }
+  }, [moreEmojisOpen]);
+
+  useEffect(() => {
+    preloadLike3DLayers();
+  }, []);
+
+  useEffect(() => {
+    if (!loveBurstKey) return;
+    const timer = window.setTimeout(() => setLoveBurstKey(null), LIKE_3D_DURATION_MS + 60);
+    return () => window.clearTimeout(timer);
+  }, [loveBurstKey]);
 
   // Real-time subscription so every user sees each other's comments & reactions live
   useEffect(() => {
@@ -75,6 +108,38 @@ export const EpisodeEngagementSheet: React.FC<EpisodeEngagementSheetProps> = ({
     if (res.snapshot) {
       setSnapshot(res.snapshot);
     }
+    if (emoji === DEFAULT_LIKE_EMOJI && res.activeEmoji === DEFAULT_LIKE_EMOJI) {
+      setLoveBurstKey(Date.now());
+    }
+  };
+
+  const handleCustomEmojiChange = (value: string) => {
+    setCustomEmojiText(value);
+    setCustomEmojiHint(null);
+    const picked = extractFirstReactionEmoji(value);
+    if (picked) {
+      handleReactEmoji(picked);
+      setCustomEmojiText('');
+      setCustomEmojiHint(null);
+      setMoreEmojisOpen(false);
+    }
+  };
+
+  const handleCustomEmojiSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const picked = extractFirstReactionEmoji(customEmojiText);
+    if (!picked) {
+      setCustomEmojiHint(
+        lang === 'hi'
+          ? 'कृपया अपने कीबोर्ड से कोई एक इमोजी चुनें।'
+          : 'Please pick an emoji from your keyboard.'
+      );
+      return;
+    }
+    handleReactEmoji(picked);
+    setCustomEmojiText('');
+    setCustomEmojiHint(null);
+    setMoreEmojisOpen(false);
   };
 
   const handleSubmitComment = (e: React.FormEvent) => {
@@ -189,13 +254,22 @@ export const EpisodeEngagementSheet: React.FC<EpisodeEngagementSheetProps> = ({
                   data-testid={`reaction-btn-${item.kind}`}
                   aria-pressed={active}
                   onClick={() => handleReactEmoji(item.emoji)}
-                  className={`flex-1 min-h-[46px] px-1.5 py-1.5 rounded-xl border text-center flex flex-col items-center justify-center gap-0.5 transition-colors ${
+                  className={`relative overflow-visible flex-1 min-h-[46px] px-1.5 py-1.5 rounded-xl border text-center flex flex-col items-center justify-center gap-0.5 transition-colors ${
                     active
                       ? 'bg-[#E5A93C]/20 border-[#E5A93C]/70 text-[#F3C669]'
                       : 'bg-[#181820] border-white/10 text-[#D6D2C9] hover:border-white/25'
                   }`}
                 >
-                  <span className="text-base leading-none">{item.emoji}</span>
+                  {item.emoji === DEFAULT_LIKE_EMOJI && loveBurstKey && (
+                    <LikeHeart3DBurst burstKey={loveBurstKey} size={150} centered />
+                  )}
+                  <span
+                    className={`text-base leading-none ${
+                      item.emoji === DEFAULT_LIKE_EMOJI && loveBurstKey ? 'dt-like-btn-pop' : ''
+                    }`}
+                  >
+                    {item.emoji}
+                  </span>
                   <span className="text-[10px] font-medium tabular-nums">
                     {lang === 'hi' ? item.labelHi : item.labelEn}
                     {count > 0 ? ` · ${count}` : ''}
@@ -204,21 +278,22 @@ export const EpisodeEngagementSheet: React.FC<EpisodeEngagementSheetProps> = ({
               );
             })}
 
-            {/* Chevron ⌄ to expand any emoji */}
+            {/* Gold + button to pick ANY emoji directly from device keyboard */}
             <button
               type="button"
               data-testid="sheet-more-emojis-btn"
               aria-expanded={moreEmojisOpen}
-              aria-label={lang === 'hi' ? 'और इमोजी चुनें' : 'More reaction emojis'}
+              aria-label={lang === 'hi' ? 'कीबोर्ड से इमोजी चुनें' : 'Add emoji from keyboard'}
+              title={lang === 'hi' ? 'कीबोर्ड से इमोजी चुनें' : 'Add emoji from keyboard'}
               onClick={() => setMoreEmojisOpen((prev) => !prev)}
-              className={`min-w-[40px] min-h-[46px] rounded-xl border flex items-center justify-center transition-colors shrink-0 ${
+              className={`w-[42px] h-[42px] rounded-full border-2 flex items-center justify-center transition-colors shrink-0 ${
                 moreEmojisOpen
-                  ? 'bg-[#E5A93C]/20 border-[#E5A93C]/70 text-[#F3C669]'
-                  : 'bg-[#181820] border-white/10 text-[#D6D2C9] hover:border-white/25'
+                  ? 'bg-[#E5A93C]/30 border-[#F3C669] text-[#F3C669]'
+                  : 'bg-[#3C3019]/80 border-[#E5A93C] text-[#F3C669] hover:bg-[#E5A93C]/25'
               }`}
             >
-              <ChevronDown
-                className={`w-4 h-4 transition-transform ${moreEmojisOpen ? 'rotate-180' : ''}`}
+              <Plus
+                className={`w-4 h-4 stroke-[2.5] transition-transform ${moreEmojisOpen ? 'rotate-45' : ''}`}
                 aria-hidden="true"
               />
             </button>
@@ -249,34 +324,78 @@ export const EpisodeEngagementSheet: React.FC<EpisodeEngagementSheetProps> = ({
             </div>
           )}
 
-          {/* Expandable Full Emoji Palette */}
+          {/* Cross-device Emoji Picker: native keyboard on touch, clean universal emoji grid on desktop */}
           {moreEmojisOpen && (
             <div
-              data-testid="sheet-emoji-palette"
-              className="grid grid-cols-8 gap-1 p-2 rounded-xl bg-[#0B0B0E] border border-white/10"
+              data-testid="sheet-emoji-picker-panel"
+              className="rounded-xl bg-[#0B0B0E] border border-[#E5A93C]/35 p-2.5 space-y-2.5"
             >
-              {EXTENDED_REACTION_EMOJIS.map((emoji) => {
-                const active = snapshot.myEmoji === emoji;
-                return (
-                  <button
-                    key={emoji}
-                    type="button"
-                    aria-label={`React with ${emoji}`}
-                    aria-pressed={active}
-                    onClick={() => {
-                      handleReactEmoji(emoji);
-                      setMoreEmojisOpen(false);
-                    }}
-                    className={`h-9 rounded-lg text-lg flex items-center justify-center transition-colors ${
-                      active
-                        ? 'bg-[#E5A93C]/25 ring-1 ring-[#E5A93C]'
-                        : 'hover:bg-white/10'
-                    }`}
-                  >
-                    {emoji}
-                  </button>
-                );
-              })}
+              {isLikelyTouchDevice() ? (
+                <form
+                  data-testid="sheet-emoji-keyboard-form"
+                  onSubmit={handleCustomEmojiSubmit}
+                  className="space-y-1.5"
+                >
+                  <div className="flex items-center gap-2">
+                    <input
+                      ref={customEmojiInputRef}
+                      type="text"
+                      data-testid="sheet-emoji-keyboard-input"
+                      value={customEmojiText}
+                      onChange={(e) => handleCustomEmojiChange(e.target.value)}
+                      enterKeyHint="send"
+                      autoComplete="off"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      aria-label={lang === 'hi' ? 'कीबोर्ड से इमोजी चुनें' : 'Pick emoji from keyboard'}
+                      placeholder={
+                        lang === 'hi'
+                          ? 'कीबोर्ड से इमोजी चुनें…'
+                          : 'Select emoji from keyboard…'
+                      }
+                      className="flex-1 h-9 px-3 rounded-lg bg-[#181820] border border-white/10 text-sm text-[#F5F3EE] placeholder:text-[#8A857B] focus:outline-none focus:border-[#E5A93C]"
+                    />
+                    <button
+                      type="submit"
+                      className="h-9 px-3 rounded-lg bg-[#E5A93C] text-[#0B0B0E] text-xs font-semibold hover:bg-[#F3C669] transition-colors shrink-0"
+                    >
+                      {lang === 'hi' ? 'लगाएँ' : 'React'}
+                    </button>
+                  </div>
+                  {customEmojiHint && (
+                    <p className="text-[10px] text-amber-300">{customEmojiHint}</p>
+                  )}
+                </form>
+              ) : (
+                <div
+                  data-testid="sheet-desktop-emoji-grid"
+                  className="grid grid-cols-6 gap-1.5"
+                >
+                  {EXTENDED_REACTION_EMOJIS.map((emoji) => {
+                    const active = snapshot.myEmoji === emoji;
+                    return (
+                      <button
+                        key={emoji}
+                        type="button"
+                        data-testid={`sheet-desktop-emoji-${emoji}`}
+                        onClick={() => {
+                          handleReactEmoji(emoji);
+                          setMoreEmojisOpen(false);
+                        }}
+                        className={`h-9 rounded-lg flex items-center justify-center text-[20px] leading-none transition-transform hover:scale-110 active:scale-95 ${
+                          active
+                            ? 'bg-[#E5A93C]/25 ring-1 ring-[#E5A93C]'
+                            : 'bg-[#181820] hover:bg-white/10'
+                        }`}
+                      >
+                        <span className="leading-none flex items-center justify-center select-none">
+                          {emoji}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
         </div>

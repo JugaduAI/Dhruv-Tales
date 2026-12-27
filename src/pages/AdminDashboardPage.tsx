@@ -22,6 +22,7 @@ import {
   RotateCcw,
   ScrollText,
   Search,
+  Settings,
   ShieldCheck,
   Star,
   Trash2,
@@ -93,6 +94,7 @@ import {
   canActorChangeUserRole,
   canActorModerateUser,
   getAllowedAdminTabsForTier,
+  getAssignableRoleTiersForActor,
   getRoleDefinition,
   getRoleLabel,
   PLATFORM_ROLE_ORDER,
@@ -134,6 +136,7 @@ export const AdminDashboardPage: React.FC = () => {
     applyLocalSiteSettings,
     refreshCatalog,
     refreshWallet,
+    refreshProfileAndRequest,
   } = useAppData();
   const { playEpisode } = useAudioPlayer();
 
@@ -452,13 +455,17 @@ export const AdminDashboardPage: React.FC = () => {
     if (!profile) return;
     const currentTier = resolveUserRoleTier(target, roleDirectory);
     if (currentTier === nextTier) return;
-    if (!canActorChangeUserRole(actorTier, profile.uid, target.uid)) {
+    if (!canActorChangeUserRole(actorTier, profile.uid, target.uid, currentTier, nextTier)) {
       setFeedback({
         type: 'error',
         text:
-          lang === 'hi'
-            ? 'केवल सम्राट (Sovereign) अन्य खातों की भूमिका बदल सकते हैं।'
-            : 'Only a Sovereign (Owner) can assign or change platform roles for other accounts.',
+          actorTier === 'co_chief'
+            ? lang === 'hi'
+              ? 'को-चीफ़ (Co-Chief) मुख्य ओनर (Chief) की भूमिका नहीं बदल या सौंप सकते।'
+              : 'Co-Chief cannot modify or assign the Chief (Owner) role.'
+            : lang === 'hi'
+              ? 'केवल चीफ़ (Chief) या को-चीफ़ (Co-Chief) अन्य खातों की भूमिका बदल सकते हैं।'
+              : 'Only a Chief (Owner) or Co-Chief (Co-owner) can change platform roles.',
       });
       return;
     }
@@ -878,7 +885,12 @@ export const AdminDashboardPage: React.FC = () => {
       `creator-del-${creator.id}`,
       async () => {
         await adminDeleteCreatorCms(firebaseUser, profile, creator);
-        return { summary: `Deleted creator "${creator.name}"` };
+        if (creator.ownerUid === profile.uid) {
+          await refreshProfileAndRequest();
+        }
+        return {
+          summary: `Deleted creator "${creator.name}" and revoked Studio access if no other studios remain`,
+        };
       },
       true
     );
@@ -941,20 +953,32 @@ export const AdminDashboardPage: React.FC = () => {
       {/* Admin Header */}
       <header className="flex flex-wrap items-start justify-between gap-4">
         <div className="space-y-1.5">
-          <p className="text-xs font-medium text-[#E5A93C] tracking-wide">
-            {t('common.realBadge')} · Supabase Governance &amp; Audit Logs
-          </p>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span className="text-xs font-medium text-[#E5A93C] tracking-wide">
+              {lang === 'hi' ? 'ध्रुव टेल्स एडमिन' : 'Dhruv Tales Admin'}
+            </span>
+            <span
+              data-testid="admin-actor-role-badge"
+              className={`px-2.5 py-0.5 rounded-full border text-[11px] font-medium whitespace-nowrap ${actorRoleDef.badgeClass}`}
+            >
+              {getRoleLabel(actorTier, lang)}
+            </span>
+          </div>
           <h1 className="font-display text-3xl sm:text-4xl font-semibold text-[#F5F3EE]">
-            {t('admin.title')}
+            {lang === 'hi' ? 'एडमिन डैशबोर्ड' : 'Admin Dashboard'}
           </h1>
-          <p className="text-sm text-[#A39E93] max-w-2xl leading-relaxed">{t('admin.subtitle')}</p>
+          <p className="text-sm text-[#A39E93] max-w-2xl leading-relaxed">
+            {lang === 'hi'
+              ? 'कहानियाँ, क्रिएटर आवेदन, यूज़र, स्टार वॉलेट और ऐप की सेटिंग्स एक ही आसान जगह से संभालें।'
+              : 'Manage stories, people, stars, and app settings from one simple place.'}
+          </p>
         </div>
 
         <button
           type="button"
           onClick={() => void loadBundle()}
           disabled={loading}
-          className="min-h-[44px] px-4 rounded-xl bg-[#141418] border border-white/15 text-xs font-medium text-[#F5F3EE] hover:border-white/30 inline-flex items-center gap-2 transition-colors"
+          className="min-h-[42px] px-4 rounded-xl bg-[#141418] border border-white/15 text-xs font-medium text-[#F5F3EE] hover:border-white/30 inline-flex items-center gap-2 transition-colors"
         >
           <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
           {t('common.refresh')}
@@ -986,106 +1010,291 @@ export const AdminDashboardPage: React.FC = () => {
         </div>
       )}
 
-      {/* 4 Platform KPI Stat Cards */}
-      <section className="grid grid-cols-2 lg:grid-cols-4 gap-4 tabular-nums">
-        <div className="rounded-2xl bg-[#141418] border border-white/[0.08] p-5 space-y-2">
+      {/* 4 Clean Summary Cards */}
+      <section className="grid grid-cols-2 lg:grid-cols-4 gap-3.5 tabular-nums">
+        <div className="rounded-2xl bg-[#141418] border border-white/[0.08] p-4 sm:p-5 space-y-1.5">
           <div className="flex items-center justify-between text-xs text-[#A39E93]">
             <span>{t('admin.statUsers')}</span>
             <Users className="w-4 h-4 text-[#E5A93C]" aria-hidden="true" />
           </div>
           <div className="flex items-baseline justify-between gap-2">
-            <p className="font-display text-3xl font-semibold text-[#F5F3EE]">
+            <p className="font-display text-2xl sm:text-3xl font-semibold text-[#F5F3EE]">
               {bundle?.users.length ?? '—'}
             </p>
             {bundle && (
-              <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-emerald-400">
-                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" aria-hidden="true" />
-                {presenceSummary.activeCount} {lang === 'hi' ? 'सक्रिय' : 'active'}
+              <span className="text-[11px] font-medium text-emerald-400">
+                {presenceSummary.activeCount} {lang === 'hi' ? 'सक्रिय' : 'online'}
               </span>
             )}
           </div>
         </div>
 
-        <div className="rounded-2xl bg-[#141418] border border-white/[0.08] p-5 space-y-2">
+        <div className="rounded-2xl bg-[#141418] border border-white/[0.08] p-4 sm:p-5 space-y-1.5">
           <div className="flex items-center justify-between text-xs text-[#A39E93]">
             <span>{t('admin.statStories')}</span>
             <BookOpen className="w-4 h-4 text-[#E5A93C]" aria-hidden="true" />
           </div>
-          <p className="font-display text-3xl font-semibold text-[#F5F3EE]">
+          <p className="font-display text-2xl sm:text-3xl font-semibold text-[#F5F3EE]">
             {bundle ? activeStoriesCount : '—'}
           </p>
         </div>
 
-        <div className="rounded-2xl bg-[#141418] border border-white/[0.08] p-5 space-y-2">
+        <div className="rounded-2xl bg-[#141418] border border-white/[0.08] p-4 sm:p-5 space-y-1.5">
           <div className="flex items-center justify-between text-xs text-[#A39E93]">
             <span>{t('admin.statEpisodes')}</span>
             <Layers className="w-4 h-4 text-[#E5A93C]" aria-hidden="true" />
           </div>
-          <p className="font-display text-3xl font-semibold text-[#F5F3EE]">
+          <p className="font-display text-2xl sm:text-3xl font-semibold text-[#F5F3EE]">
             {bundle ? activeEpisodesCount : '—'}
           </p>
         </div>
 
-        <div className="rounded-2xl bg-[#141418] border border-white/[0.08] p-5 space-y-2">
+        <button
+          type="button"
+          disabled={!allowedTabs.includes('requests')}
+          onClick={() => allowedTabs.includes('requests') && setActiveTab('requests')}
+          className="text-left rounded-2xl bg-[#141418] border border-white/[0.08] hover:border-[#E5A93C]/40 disabled:hover:border-white/[0.08] p-4 sm:p-5 space-y-1.5 transition-colors"
+        >
           <div className="flex items-center justify-between text-xs text-[#A39E93]">
             <span>{t('admin.statPendingReqs')}</span>
             <ClipboardList className="w-4 h-4 text-[#E5A93C]" aria-hidden="true" />
           </div>
-          <p className="font-display text-3xl font-semibold text-[#F3C669]">
+          <p className="font-display text-2xl sm:text-3xl font-semibold text-[#F3C669]">
             {pendingRequestsCount}
           </p>
-        </div>
+        </button>
       </section>
 
-      {/* Admin Workspace Tabs (filtered strictly by role tier hierarchy) */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08]">
-        <div className="flex items-center gap-1 overflow-x-auto">
-          {(
-            [
-              { id: 'analytics', label: t('admin.tabAnalytics'), icon: BarChart3 },
-              { id: 'stories', label: t('admin.tabStories'), icon: BookOpen },
-              { id: 'site', label: t('admin.tabSiteSettings'), icon: Globe },
-              { id: 'economy', label: t('admin.tabEconomy'), icon: Star },
-              { id: 'users', label: t('admin.tabUsers'), icon: Users },
+      {/* Simplified 5-Group Navigation (strictly filtered by role permissions) */}
+      {(() => {
+        const allGroups: Array<{
+          id: string;
+          label: string;
+          icon: React.FC<{ className?: string }>;
+          tabs: Array<{ id: AdminTab; label: string; hint: string; icon: React.FC<{ className?: string }> }>;
+        }> = [
+          {
+            id: 'overview',
+            label: lang === 'hi' ? 'सारांश' : 'Overview',
+            icon: BarChart3,
+            tabs: [
+              {
+                id: 'analytics',
+                label: lang === 'hi' ? 'एनालिटिक्स' : 'Overview',
+                hint:
+                  lang === 'hi'
+                    ? 'प्लेटफ़ॉर्म की कुल गतिविधि, कमाई और सबसे ज़्यादा सुनी जाने वाली कहानियाँ देखें।'
+                    : 'Track total plays, star unlocks, and top-performing stories at a glance.',
+                icon: BarChart3,
+              },
+            ],
+          },
+          {
+            id: 'content',
+            label: lang === 'hi' ? 'कंटेंट' : 'Content',
+            icon: BookOpen,
+            tabs: [
+              {
+                id: 'stories',
+                label: lang === 'hi' ? 'कहानियाँ व एपिसोड' : 'Stories & Episodes',
+                hint:
+                  lang === 'hi'
+                    ? 'नई कहानियाँ जोड़ें, एपिसोड अपडेट करें, प्राइस सेट करें या ट्रैश से रीस्टोर करें।'
+                    : 'Publish, edit, price, hide, or restore stories and episodes.',
+                icon: BookOpen,
+              },
+              {
+                id: 'categories',
+                label: lang === 'hi' ? 'श्रेणियाँ' : 'Genres',
+                hint:
+                  lang === 'hi'
+                    ? 'होम पेज और एक्सप्लोर में दिखने वाली श्रेणियाँ जोड़ें या व्यवस्थित करें।'
+                    : 'Manage the genres and categories shown across Home and Explore.',
+                icon: FolderKanban,
+              },
+            ],
+          },
+          {
+            id: 'people',
+            label: lang === 'hi' ? 'लोग' : 'People',
+            icon: Users,
+            tabs: [
               {
                 id: 'requests',
-                label: `${t('admin.tabRequests')} (${pendingRequestsCount})`,
+                label:
+                  pendingRequestsCount > 0
+                    ? `${lang === 'hi' ? 'क्रिएटर आवेदन' : 'Creator Requests'} (${pendingRequestsCount})`
+                    : lang === 'hi'
+                      ? 'क्रिएटर आवेदन'
+                      : 'Creator Requests',
+                hint:
+                  lang === 'hi'
+                    ? 'नए क्रिएटर आवेदनों को मंज़ूर या अस्वीकार करें। अस्वीकार करने पर नाम व हैंडल फिर से उपलब्ध हो जाते हैं।'
+                    : 'Approve or reject new creator applications. Rejected names become available again.',
                 icon: UserCheck,
               },
-              { id: 'creators', label: t('admin.tabCreators'), icon: BadgeCheck },
-              { id: 'categories', label: t('admin.tabCategories'), icon: FolderKanban },
-              { id: 'storage', label: lang === 'hi' ? 'स्टोरेज व CDN' : 'Storage & CDN', icon: HardDrive },
-              { id: 'audit', label: t('admin.tabAudit'), icon: ScrollText },
-            ] as const
-          )
-            .filter((tab) => allowedTabs.includes(tab.id))
-            .map((tab) => {
-              const Icon = tab.icon;
-              const active = activeTab === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => setActiveTab(tab.id)}
-                  className={`min-h-[44px] px-4 py-2.5 text-xs sm:text-sm font-medium border-b-2 inline-flex items-center gap-2 whitespace-nowrap transition-colors ${
-                    active
-                      ? 'border-[#E5A93C] text-[#F5F3EE]'
-                      : 'border-transparent text-[#A39E93] hover:text-[#F5F3EE]'
-                  }`}
-                >
-                  <Icon className="w-4 h-4" aria-hidden="true" />
-                  {tab.label}
-                </button>
-              );
-            })}
-        </div>
-        <span
-          data-testid="admin-actor-role-badge"
-          className={`mb-1.5 px-3 py-1 rounded-full border text-[11px] font-semibold whitespace-nowrap ${actorRoleDef.badgeClass}`}
-        >
-          {getRoleLabel(actorTier, lang)} · {lang === 'hi' ? `स्तर ${actorRoleDef.rank}/4` : `Tier ${actorRoleDef.rank}/4`}
-        </span>
-      </div>
+              {
+                id: 'creators',
+                label: lang === 'hi' ? 'क्रिएटर्स' : 'Creators',
+                hint:
+                  lang === 'hi'
+                    ? 'क्रिएटर प्रोफ़ाइल, वेरिफ़िकेशन और उनके फ़ोल्डर यहाँ से प्रबंधित करें।'
+                    : 'View creators, toggle verification badges, and inspect follower counts.',
+                icon: BadgeCheck,
+              },
+              {
+                id: 'users',
+                label: lang === 'hi' ? 'यूज़र्स' : 'Users',
+                hint:
+                  lang === 'hi'
+                    ? 'यूज़र खाते खोजें, रोल बदलें, डिवाइस लॉगआउट करें या बैन/अनबैन संभालें।'
+                    : 'Search listener accounts, manage roles, force logout, or handle bans.',
+                icon: Users,
+              },
+            ],
+          },
+          {
+            id: 'stars',
+            label: lang === 'hi' ? 'स्टार्स व वॉलेट' : 'Stars & Wallet',
+            icon: Star,
+            tabs: [
+              {
+                id: 'economy',
+                label: lang === 'hi' ? 'स्टार्स व प्राइसिंग' : 'Stars & Wallet',
+                hint:
+                  lang === 'hi'
+                    ? 'दैनिक मुफ़्त अनलॉक, स्टार पैकेज और किसी यूज़र के वॉलेट में स्टार्स जोड़ें या घटाएँ।'
+                    : 'Configure daily free unlocks, star packs, ad rewards, and wallet adjustments.',
+                icon: Star,
+              },
+            ],
+          },
+          {
+            id: 'settings',
+            label: lang === 'hi' ? 'सेटिंग्स' : 'Settings',
+            icon: Settings,
+            tabs: [
+              {
+                id: 'site',
+                label: lang === 'hi' ? 'होमपेज व लुक' : 'Homepage & Look',
+                hint:
+                  lang === 'hi'
+                    ? 'हीरो बैनर, होम सेक्शन, भाषाएँ और ऐप ब्रांडिंग बिना कोड बदले तुरंत अपडेट करें।'
+                    : 'Update hero banners, homepage rows, branding, and legal text live.',
+                icon: Globe,
+              },
+              {
+                id: 'storage',
+                label: lang === 'hi' ? 'मीडिया स्टोरेज' : 'Media Storage',
+                hint:
+                  lang === 'hi'
+                    ? 'स्टोरेज उपयोग, बैंडविड्थ और पुरानी बदली हुई फ़ाइलों का मैन्युअल क्लीनअप देखें।'
+                    : 'Monitor storage space, bandwidth, and safely clean up old replaced files.',
+                icon: HardDrive,
+              },
+            ],
+          },
+          {
+            id: 'audit',
+            label: lang === 'hi' ? 'ऑडिट लॉग' : 'Audit Log',
+            icon: ScrollText,
+            tabs: [
+              {
+                id: 'audit',
+                label: lang === 'hi' ? 'ऑडिट लॉग' : 'Audit Log',
+                hint: actorRoleDef.canLaunchCleanup
+                  ? lang === 'hi'
+                    ? 'एडमिन टीम के सभी प्रमुख बदलावों का इतिहास और लॉन्च क्लीनअप नियंत्रण।'
+                    : 'Review the full history of admin actions and launch cleanup tools.'
+                  : lang === 'hi'
+                    ? 'एडमिन टीम के सभी प्रमुख बदलावों का केवल पढ़ने योग्य इतिहास (Read-only)।'
+                    : 'Read-only history of admin actions across the platform.',
+                icon: ScrollText,
+              },
+            ],
+          },
+        ];
+
+        const visibleGroups = allGroups
+          .map((g) => ({
+            ...g,
+            tabs: g.tabs.filter((tab) => allowedTabs.includes(tab.id)),
+          }))
+          .filter((g) => g.tabs.length > 0);
+
+        const activeGroup =
+          visibleGroups.find((g) => g.tabs.some((tab) => tab.id === activeTab)) ??
+          visibleGroups[0];
+        const activeTabMeta =
+          activeGroup?.tabs.find((tab) => tab.id === activeTab) ?? activeGroup?.tabs[0];
+
+        return (
+          <nav aria-label="Admin sections" className="space-y-3">
+            {/* Primary navigation tabs wrap cleanly so Audit Log & all tabs stay visible on Windows without side-scrolling */}
+            <div className="flex flex-wrap items-center gap-1.5 border-b border-white/[0.08]">
+              {visibleGroups.map((group) => {
+                const Icon = group.icon;
+                const isActive = activeGroup?.id === group.id;
+                const groupPending =
+                  group.id === 'people' && pendingRequestsCount > 0 ? pendingRequestsCount : 0;
+                return (
+                  <button
+                    key={group.id}
+                    type="button"
+                    onClick={() => {
+                      const nextTab = group.tabs[0]?.id;
+                      if (nextTab) setActiveTab(nextTab);
+                    }}
+                    className={`min-h-[44px] px-4 py-2.5 text-sm font-medium border-b-2 inline-flex items-center gap-2 whitespace-nowrap transition-colors ${
+                      isActive
+                        ? 'border-[#E5A93C] text-[#F5F3EE]'
+                        : 'border-transparent text-[#A39E93] hover:text-[#F5F3EE]'
+                    }`}
+                  >
+                    <Icon className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    <span>{group.label}</span>
+                    {groupPending > 0 && (
+                      <span className="ml-0.5 px-1.5 py-0.5 rounded-full bg-[#E5A93C]/20 text-[#F3C669] text-[10px] font-semibold tabular-nums">
+                        {groupPending}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Secondary sub-tabs when a group holds multiple pages */}
+            {activeGroup && activeGroup.tabs.length > 1 && (
+              <div className="flex flex-wrap items-center gap-2">
+                {activeGroup.tabs.map((tab) => {
+                  const Icon = tab.icon;
+                  const isActive = activeTab === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setActiveTab(tab.id)}
+                      className={`min-h-[38px] px-3.5 rounded-xl text-xs font-medium inline-flex items-center gap-1.5 transition-colors border ${
+                        isActive
+                          ? 'bg-[#E5A93C]/15 border-[#E5A93C]/45 text-[#F3C669]'
+                          : 'bg-[#141418] border-white/[0.08] text-[#A39E93] hover:text-[#F5F3EE] hover:border-white/20'
+                      }`}
+                    >
+                      <Icon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      {tab.label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Plain-language 1-line guide for the current screen */}
+            {activeTabMeta && (
+              <p className="text-xs text-[#9E988D]">{activeTabMeta.hint}</p>
+            )}
+          </nav>
+        );
+      })()}
 
       {/* TAB 0: ADMIN ANALYTICS DASHBOARD */}
       {activeTab === 'analytics' && bundle && (
@@ -1117,7 +1326,7 @@ export const AdminDashboardPage: React.FC = () => {
         />
       )}
 
-      {/* TAB 0C: STORAGE & CDN (Sovereign Admin Only) */}
+      {/* TAB 0C: MEDIA STORAGE (Chief & Co-Chief) */}
       {activeTab === 'storage' && (
         <AdminStorageDashboard />
       )}
@@ -1151,8 +1360,8 @@ export const AdminDashboardPage: React.FC = () => {
             </div>
           </div>
 
-          {/* 4-Tier Role Hierarchy Overview */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+          {/* 5-Tier Role Hierarchy Overview */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
             {PLATFORM_ROLE_ORDER.map((tier) => {
               const def = ROLE_HIERARCHY[tier];
               return (
@@ -1195,8 +1404,9 @@ export const AdminDashboardPage: React.FC = () => {
                   const targetTier = resolveUserRoleTier(u, roleDirectory);
                   const targetRoleDef = getRoleDefinition(targetTier);
                   const canEditRole = profile
-                    ? canActorChangeUserRole(actorTier, profile.uid, u.uid)
+                    ? canActorChangeUserRole(actorTier, profile.uid, u.uid, targetTier)
                     : false;
+                  const assignableTiers = getAssignableRoleTiersForActor(actorTier);
                   const canModerateTarget = profile
                     ? canActorModerateUser(actorTier, targetTier, profile.uid, u.uid)
                     : false;
@@ -1246,7 +1456,7 @@ export const AdminDashboardPage: React.FC = () => {
                             }
                             className="h-9 px-2.5 rounded-lg bg-[#0B0B0E] border border-white/15 text-xs text-[#F5F3EE] focus:border-[#E5A93C] focus:outline-none"
                           >
-                            {PLATFORM_ROLE_ORDER.map((tier) => (
+                            {assignableTiers.map((tier) => (
                               <option key={tier} value={tier}>
                                 {getRoleLabel(tier, lang)}
                               </option>
@@ -1271,17 +1481,23 @@ export const AdminDashboardPage: React.FC = () => {
                               {u.activeDevice?.deviceInfo.label ?? t('admin.noActiveDevice')}
                             </span>
                           </p>
-                          <p
-                            className={`tabular-nums ${
-                              warningCount >= 3
-                                ? 'text-rose-400 font-semibold'
-                                : warningCount > 0
-                                  ? 'text-[#F3C669] font-medium'
-                                  : 'text-[#8A857B]'
-                            }`}
-                          >
-                            {t('admin.warningsShort', { count: String(warningCount) })}
-                          </p>
+                          {targetRoleDef.isDeviceWarningImmune ? (
+                            <p className="text-[11px] font-medium text-emerald-400/90">
+                              {lang === 'hi' ? 'डिवाइस सीमा से छूट' : 'No device limits'}
+                            </p>
+                          ) : (
+                            <p
+                              className={`tabular-nums ${
+                                warningCount >= 3
+                                  ? 'text-rose-400 font-semibold'
+                                  : warningCount > 0
+                                    ? 'text-[#F3C669] font-medium'
+                                    : 'text-[#8A857B]'
+                              }`}
+                            >
+                              {t('admin.warningsShort', { count: String(warningCount) })}
+                            </p>
+                          )}
                         </div>
                       </td>
                       <td className="py-3.5 px-4 whitespace-nowrap">
@@ -1952,7 +2168,7 @@ export const AdminDashboardPage: React.FC = () => {
                         </div>
                         {parent && (
                           <p className="text-[11px] text-[#8A857B] truncate">
-                            {parent.title} · B2 file kept untouched (app tag only)
+                            {parent.title} · Media file kept safely (hidden in app)
                           </p>
                         )}
                         {(ep.audioRef?.id || ep.videoMediaRef?.id) && (
@@ -2482,7 +2698,7 @@ export const AdminDashboardPage: React.FC = () => {
                   </p>
                   {creator.folderSlug && (
                     <p className="text-[11px] font-mono text-[#7E7970] break-all">
-                      B2 Folder: Dhruv-Tales/{creator.folderSlug}/
+                      Folder: Dhruv-Tales/{creator.folderSlug}/
                     </p>
                   )}
                 </div>
@@ -2586,26 +2802,28 @@ export const AdminDashboardPage: React.FC = () => {
       {/* TAB 6: AUDIT LOGS & FRESH LAUNCH CLEANUP */}
       {activeTab === 'audit' && (
         <section className="space-y-5">
-          <AdminLaunchCleanupPanel
-            firebaseUser={firebaseUser}
-            actor={profile}
-            auditLogCount={(bundle?.auditLogs ?? []).length}
-            counts={{
-              stories: (bundle?.stories ?? []).length,
-              episodes: (bundle?.episodes ?? []).length,
-              creators: (bundle?.creators ?? []).length,
-              wallets: (bundle?.wallets ?? []).length,
-              users: (bundle?.users ?? []).length,
-            }}
-            onCompleted={async (message, didResetSiteSettings) => {
-              if (didResetSiteSettings) {
-                applyLocalSiteSettings(DEFAULT_SITE_SETTINGS);
-              }
-              await Promise.all([loadBundle(), refreshCatalog(), refreshWallet()]);
-              setFeedback({ type: 'success', text: message });
-            }}
-            onError={(message) => setFeedback({ type: 'error', text: message })}
-          />
+          {actorRoleDef.canLaunchCleanup && (
+            <AdminLaunchCleanupPanel
+              firebaseUser={firebaseUser}
+              actor={profile}
+              auditLogCount={(bundle?.auditLogs ?? []).length}
+              counts={{
+                stories: (bundle?.stories ?? []).length,
+                episodes: (bundle?.episodes ?? []).length,
+                creators: (bundle?.creators ?? []).length,
+                wallets: (bundle?.wallets ?? []).length,
+                users: (bundle?.users ?? []).length,
+              }}
+              onCompleted={async (message, didResetSiteSettings) => {
+                if (didResetSiteSettings) {
+                  applyLocalSiteSettings(DEFAULT_SITE_SETTINGS);
+                }
+                await Promise.all([loadBundle(), refreshCatalog(), refreshWallet()]);
+                setFeedback({ type: 'success', text: message });
+              }}
+              onError={(message) => setFeedback({ type: 'error', text: message })}
+            />
+          )}
 
           <div className="rounded-xl bg-[#141418] border border-white/[0.08] px-4 py-3 text-xs text-[#A39E93] flex items-center gap-2.5">
             <ShieldCheck className="w-4 h-4 text-[#E5A93C] shrink-0" aria-hidden="true" />

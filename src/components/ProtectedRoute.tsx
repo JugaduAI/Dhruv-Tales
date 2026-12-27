@@ -13,7 +13,12 @@ import { useAppData } from '../hooks/useAuthAndActivity';
 import { useLanguage } from '../hooks/useLanguage';
 import { useOnlineStatus } from '../hooks/usePWAInstall';
 import { hasRouteAccess } from '../services/studio/studioAnalytics';
-import { getRoleLabel, resolveUserRoleTier } from '../utils/roleHierarchy';
+import {
+  canAccessAdminPanel,
+  canAccessCreatorStudio,
+  getRoleLabel,
+  resolveUserRoleTier,
+} from '../utils/roleHierarchy';
 import type { UserRole } from '../types';
 
 interface ProtectedRouteProps {
@@ -22,31 +27,59 @@ interface ProtectedRouteProps {
 }
 
 export const ProtectedRoute: React.FC<ProtectedRouteProps> = ({ allowedRoles, children }) => {
-  const { profile, authReady, profileSyncError, siteSettings, refreshProfileAndRequest } =
+  const { authUser, profile, authReady, profileSyncError, siteSettings, refreshProfileAndRequest } =
     useAppData();
   const { lang, t } = useLanguage();
   const isOnline = useOnlineStatus();
   const [retrying, setRetrying] = useState(false);
 
-  if (!authReady) {
+  // Compute offline state early so a signed-in user never flashes "Guest (Signed Out)" while profile hydrates
+  const isOfflineBlock =
+    !isOnline ||
+    (Boolean(profileSyncError) &&
+      /failed to fetch|network|offline|load failed/i.test(profileSyncError ?? ''));
+
+  if (!authReady || (authUser && !profile && !isOfflineBlock)) {
     return (
-      <div className="max-w-4xl mx-auto px-4 sm:px-6 py-12">
-        <div className="h-56 rounded-2xl bg-[#141418] border border-white/[0.08] animate-pulse" />
+      <div
+        role="status"
+        aria-live="polite"
+        className="min-h-[55vh] flex items-center justify-center px-4"
+      >
+        <div className="w-7 h-7 rounded-full border-2 border-[#E5A93C]/25 border-t-[#E5A93C] animate-spin" />
+        <span className="sr-only">Loading</span>
       </div>
     );
   }
 
-  const check = hasRouteAccess(profile, allowedRoles);
+  const baseCheck = hasRouteAccess(profile, allowedRoles);
+  const isStudioRoute = allowedRoles.includes('creator');
+  const isAdminOnlyRoute = allowedRoles.length === 1 && allowedRoles[0] === 'admin';
+  const roleTierAllowed = !profile
+    ? false
+    : isStudioRoute
+      ? canAccessCreatorStudio(profile, siteSettings.branding.roleDirectory)
+      : isAdminOnlyRoute
+        ? canAccessAdminPanel(profile, siteSettings.branding.roleDirectory)
+        : baseCheck.allowed;
+  const check =
+    baseCheck.allowed && roleTierAllowed
+      ? baseCheck
+      : {
+          allowed: false as const,
+          reason:
+            !profile
+              ? ('unauthenticated' as const)
+              : profile.banned || profile.isDisabled
+                ? ('disabled' as const)
+                : ('role' as const),
+        };
   if (check.allowed) {
     return <>{children}</>;
   }
 
   // If the user is offline (or lost connection during profile sync), show an honest Offline state
   // instead of a false "Access Restricted" role error.
-  const isOfflineBlock =
-    !isOnline ||
-    (Boolean(profileSyncError) &&
-      /failed to fetch|network|offline|load failed/i.test(profileSyncError ?? ''));
 
   if (isOfflineBlock) {
     const handleRetry = async () => {
@@ -124,13 +157,17 @@ export const ProtectedRoute: React.FC<ProtectedRouteProps> = ({ allowedRoles, ch
     ? getRoleLabel(resolveUserRoleTier(profile, siteSettings.branding.roleDirectory), lang)
     : t('access.guestRole');
 
-  const requiredRolesDisplay = allowedRoles
-    .map((r) => {
-      if (r === 'admin') return lang === 'hi' ? 'प्रहरी / सूत्रधार / सम्राट' : 'Sentinel / Sutradhar / Sovereign';
-      if (r === 'creator') return lang === 'hi' ? 'सूत्रधार / क्रिएटर' : 'Sutradhar / Creator';
-      return lang === 'hi' ? 'यात्री' : 'Voyager';
-    })
-    .join(' · ');
+  const requiredRolesDisplay = allowedRoles.includes('creator')
+    ? lang === 'hi'
+      ? 'कलाकार / को-चीफ़ / चीफ़'
+      : 'Kalakaar / Co-Chief / Chief'
+    : allowedRoles.includes('admin')
+      ? lang === 'hi'
+        ? 'इंचार्ज / को-चीफ़ / चीफ़'
+        : 'Incharge / Co-Chief / Chief'
+      : lang === 'hi'
+        ? 'चस्का'
+        : 'Chaska';
 
   return (
     <div

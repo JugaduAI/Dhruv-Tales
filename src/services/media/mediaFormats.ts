@@ -288,7 +288,7 @@ export async function probeMediaMetadata(
   if (!normalizedUrl) {
     return {
       status: 'unverified',
-      reason: 'Enter a valid https:// audio/video URL or upload directly to Backblaze B2 storage.',
+      reason: 'Enter a valid https:// audio/video URL or upload a media file directly.',
     };
   }
 

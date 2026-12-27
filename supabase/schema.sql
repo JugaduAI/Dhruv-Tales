@@ -93,7 +93,7 @@ create table if not exists public.stories (
   cover_url text,
   backdrop_url text,
   cover_theme text not null default 'mythology-gold',
-  rating numeric(3, 2) not null default 4.5,
+  rating numeric(3, 2) not null default 0,
   total_plays integer not null default 0 check (total_plays >= 0),
   episode_count integer not null default 0 check (episode_count >= 0),
   is_trending boolean not null default false,
@@ -1671,5 +1671,78 @@ begin
     exception when duplicate_object then
       null;
     end;
+    begin
+      alter publication supabase_realtime add table public.story_ratings;
+    exception when duplicate_object then
+      null;
+    end;
+    begin
+      alter publication supabase_realtime add table public.creators;
+    exception when duplicate_object then
+      null;
+    end;
+    begin
+      alter publication supabase_realtime add table public.stories;
+    exception when duplicate_object then
+      null;
+    end;
   end if;
 end $$;
+
+-- -----------------------------------------------------------------------------
+-- 15. LIVE 1-5 STAR RATINGS & CREATOR FOLLOWERS COUNT SYNC
+-- -----------------------------------------------------------------------------
+create table if not exists public.story_ratings (
+  story_id text not null references public.stories(id) on delete cascade,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  stars smallint not null check (stars between 1 and 5),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  primary key (story_id, user_id)
+);
+
+alter table public.stories
+  add column if not exists rating_count integer not null default 0 check (rating_count >= 0);
+
+alter table public.story_ratings enable row level security;
+
+drop policy if exists "story_ratings_public_read" on public.story_ratings;
+create policy "story_ratings_public_read"
+  on public.story_ratings for select using (true);
+
+drop policy if exists "story_ratings_own_insert" on public.story_ratings;
+create policy "story_ratings_own_insert"
+  on public.story_ratings for insert to authenticated
+  with check (
+    auth.uid() = user_id
+    and exists (
+      select 1 from public.profiles p
+      where p.id = auth.uid()
+        and coalesce(p.banned, false) = false
+        and coalesce(p.is_disabled, false) = false
+    )
+  );
+
+drop policy if exists "story_ratings_own_update" on public.story_ratings;
+create policy "story_ratings_own_update"
+  on public.story_ratings for update to authenticated
+  using (auth.uid() = user_id)
+  with check (
+    auth.uid() = user_id
+    and exists (
+      select 1 from public.profiles p
+      where p.id = auth.uid()
+        and coalesce(p.banned, false) = false
+        and coalesce(p.is_disabled, false) = false
+    )
+  );
+
+drop policy if exists "story_ratings_own_delete" on public.story_ratings;
+create policy "story_ratings_own_delete"
+  on public.story_ratings for delete to authenticated
+  using (auth.uid() = user_id or public.is_admin());
+
+grant select on public.story_ratings to anon, authenticated;
+grant insert, update, delete on public.story_ratings to authenticated;
+create index if not exists idx_bookmarks_target_lookup on public.bookmarks (target_type, target_id);
+

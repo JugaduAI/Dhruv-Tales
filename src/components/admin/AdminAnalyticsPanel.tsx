@@ -322,8 +322,8 @@ export const AdminAnalyticsPanel: React.FC<AdminAnalyticsPanelProps> = ({
             Source:{' '}
             <strong className="text-[#F5F3EE]">
               {report.source === 'server'
-                ? 'Server Aggregation (/api/admin/analytics)'
-                : 'Client Admin Fallback (Supabase RLS read-only preview)'}
+                ? 'Live Server Summary'
+                : 'Live Preview'}
             </strong>
           </span>
           <span className="tabular-nums">

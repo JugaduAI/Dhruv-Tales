@@ -101,15 +101,9 @@ const RouteLoadingFallback: React.FC = () => (
     role="status"
     aria-live="polite"
     aria-label="Loading page"
-    className="max-w-7xl mx-auto px-4 sm:px-6 py-10 space-y-6 animate-pulse"
+    className="min-h-[55vh] flex items-center justify-center px-4"
   >
-    <div className="h-8 w-56 rounded-lg bg-[#141418]" />
-    <div className="h-56 rounded-2xl bg-[#141418] border border-white/5" />
-    <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
-      {Array.from({ length: 4 }).map((_, idx) => (
-        <div key={idx} className="aspect-[3/4] rounded-xl bg-[#141418]" />
-      ))}
-    </div>
+    <div className="w-7 h-7 rounded-full border-2 border-[#E5A93C]/25 border-t-[#E5A93C] animate-spin" />
   </div>
 );
 
@@ -151,7 +145,16 @@ const OAuthCallbackRoute: React.FC = () => {
     window.location.replace(`/${search}${hash}`);
   }, []);
 
-  return <RouteLoadingFallback />;
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className="min-h-[60vh] flex flex-col items-center justify-center gap-3 px-4 text-center"
+    >
+      <div className="w-7 h-7 rounded-full border-2 border-[#E5A93C]/25 border-t-[#E5A93C] animate-spin" />
+      <p className="text-xs text-[#A39E93]">Signing you in…</p>
+    </div>
+  );
 };
 
 /**

@@ -85,7 +85,8 @@ export function canAccessEpisode(
     };
   }
 
-  const hasPermanentUnlock = episodeUnlocks.some((entry) => entry.episodeId === episode.id);
+  const targetEpId = episode.id.trim();
+  const hasPermanentUnlock = episodeUnlocks.some((entry) => entry.episodeId.trim() === targetEpId);
   if (hasPermanentUnlock) {
     return {
       allowed: true,
@@ -95,7 +96,7 @@ export function canAccessEpisode(
     };
   }
 
-  const hasDailyUnlock = dailyUnlocks.some((entry) => entry.episodeId === episode.id);
+  const hasDailyUnlock = dailyUnlocks.some((entry) => entry.episodeId.trim() === targetEpId);
   if (hasDailyUnlock) {
     return {
       allowed: true,

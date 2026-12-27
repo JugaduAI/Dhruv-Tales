@@ -166,50 +166,72 @@ export const AppUpdatePrompt: React.FC = () => {
 
   const updateAvailable = needRefresh || remoteUpdateDetected;
 
-  const triggerSingleReload = useCallback(() => {
-    if (reloadedRef.current) return;
-    reloadedRef.current = true;
-    window.location.reload();
+  useEffect(() => {
+    try {
+      const url = new URL(window.location.href);
+      if (url.searchParams.has('__dt_v')) {
+        url.searchParams.delete('__dt_v');
+        window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`);
+      }
+    } catch {
+      // Ignore URL errors in restricted frames
+    }
   }, []);
 
-  const handleRestartNow = async () => {
+  const triggerSingleReload = useCallback((cacheBust = false) => {
+    if (reloadedRef.current) return;
+    reloadedRef.current = true;
+    if (cacheBust) {
+      try {
+        const url = new URL(window.location.href);
+        url.searchParams.set('__dt_v', remoteBuildId || String(Date.now()));
+        window.location.replace(url.toString());
+        return;
+      } catch {
+        // Fallback to standard reload below
+      }
+    }
+    window.location.reload();
+  }, [remoteBuildId]);
+
+  const handleRestartNow = () => {
     if (restarting) return;
     setRestarting(true);
     recordUpdateAttempt(remoteBuildId);
 
-    try {
-      const hasSW = typeof navigator !== 'undefined' && 'serviceWorker' in navigator;
+    const hasSW = typeof navigator !== 'undefined' && 'serviceWorker' in navigator;
 
-      // Case 1: A new Workbox Service Worker is already waiting to activate.
-      // NEVER delete Workbox caches while the SW is controlling the page (doing so causes ERR_FAILED!).
-      // Instead, let the new SW take control cleanly via skipWaiting + controllerchange.
-      if (hasSW && (needRefresh || swRegistrationRef.current?.waiting)) {
-        const onControllerChange = () => {
-          navigator.serviceWorker.removeEventListener('controllerchange', onControllerChange);
-          triggerSingleReload();
-        };
-        navigator.serviceWorker.addEventListener('controllerchange', onControllerChange);
+    // Case 1: A new Workbox Service Worker is already waiting to activate.
+    // Kick off skipWaiting non-blocking and reload as soon as controllerchange fires
+    // (capped at 250ms so the user never hangs on "Restarting...").
+    if (hasSW && (needRefresh || swRegistrationRef.current?.waiting)) {
+      const onControllerChange = () => {
+        navigator.serviceWorker.removeEventListener('controllerchange', onControllerChange);
+        triggerSingleReload(false);
+      };
+      navigator.serviceWorker.addEventListener('controllerchange', onControllerChange);
 
-        try {
-          if (needRefresh) {
-            await updateServiceWorker(false);
-          } else {
-            swRegistrationRef.current?.waiting?.postMessage({ type: 'SKIP_WAITING' });
-          }
-        } catch {
-          // Fall through to fallback reload timer below
+      try {
+        if (needRefresh) {
+          void updateServiceWorker(false).catch(() => {});
+        } else {
+          swRegistrationRef.current?.waiting?.postMessage({ type: 'SKIP_WAITING' });
         }
-
-        window.setTimeout(() => {
-          navigator.serviceWorker.removeEventListener('controllerchange', onControllerChange);
-          triggerSingleReload();
-        }, 2500);
-        return;
+      } catch {
+        // Proceed to short fallback reload
       }
 
-      // Case 2: Update detected via /version.json before a new SW finished installing.
-      // Unregister existing Service Workers FIRST so no active SW intercepts the next navigation
-      // against deleted caches (which otherwise crashes Chrome with ERR_FAILED), THEN clear caches.
+      window.setTimeout(() => {
+        navigator.serviceWorker.removeEventListener('controllerchange', onControllerChange);
+        triggerSingleReload(false);
+      }, 250);
+      return;
+    }
+
+    // Case 2: Update detected via /version.json or manual check with no waiting SW.
+    // Run unregister + non-font cache cleanup in parallel with a 180ms hard cap,
+    // then reload immediately with a cache-busting parameter.
+    const cleanupPromise = (async () => {
       if (hasSW) {
         try {
           const regs = await navigator.serviceWorker.getRegistrations();
@@ -218,7 +240,6 @@ export const AppUpdatePrompt: React.FC = () => {
           // Ignore unregister errors
         }
       }
-
       if ('caches' in window) {
         try {
           const cacheNames = await window.caches.keys();
@@ -231,11 +252,15 @@ export const AppUpdatePrompt: React.FC = () => {
           // Ignore cache clear errors
         }
       }
+    })();
 
-      triggerSingleReload();
-    } catch {
-      triggerSingleReload();
-    }
+    const timeoutPromise = new Promise<void>((resolve) => {
+      window.setTimeout(resolve, 180);
+    });
+
+    void Promise.race([cleanupPromise, timeoutPromise]).finally(() => {
+      triggerSingleReload(true);
+    });
   };
 
   if (!updateAvailable || dismissedForSession) {

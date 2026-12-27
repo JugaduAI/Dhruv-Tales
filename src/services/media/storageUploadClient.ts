@@ -168,7 +168,7 @@ function putFileWithProgress(
       }
     };
     xhr.onerror = () => {
-      reject(new Error('Network error during direct upload. Verify Backblaze B2 CORS allows PUT from this origin.'));
+      reject(new Error('Network error during upload. Please check your connection and try again.'));
     };
     xhr.onabort = () => {
       reject(new Error('Upload was cancelled.'));

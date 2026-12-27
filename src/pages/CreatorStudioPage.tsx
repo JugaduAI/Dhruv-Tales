@@ -3,10 +3,12 @@ import { Link } from 'react-router-dom';
 import {
   AlertTriangle,
   ArrowDown,
+  ArrowLeft,
   ArrowUp,
   BarChart3,
   BookOpen,
   CheckCircle2,
+  ChevronRight,
   Clapperboard,
   Clock,
   Edit3,
@@ -69,6 +71,8 @@ import {
   validateChoicePoint,
 } from '../services/studio/studioAnalytics';
 import { useBilingualAutoTranslate } from '../services/translate/translateService';
+import { isSupabaseConfigured, supabase } from '../lib/supabase';
+import { getRoleDefinition, resolveUserRoleTier } from '../utils/roleHierarchy';
 import { getSafeErrorMessage } from '../utils/validation';
 import type {
   ContentLanguage,
@@ -145,15 +149,29 @@ export const CreatorStudioPage: React.FC = () => {
     categories,
     creators,
     history: localHistory,
+    siteSettings,
     refreshCatalog,
   } = useAppData();
+
+  const actorTier = useMemo(
+    () => resolveUserRoleTier(profile, siteSettings.branding.roleDirectory),
+    [profile, siteSettings.branding.roleDirectory]
+  );
+  const isOwnerStudioView = getRoleDefinition(actorTier).isOwnerStudioView;
 
   const [activeTab, setActiveTab] = useState<StudioTab>('stories');
   const [ownStories, setOwnStories] = useState<Story[]>([]);
   const [studioEpisodes, setStudioEpisodes] = useState<Episode[]>([]);
   const [analyticsHistory, setAnalyticsHistory] = useState<ListeningHistoryEntry[]>([]);
   const [loadingStudio, setLoadingStudio] = useState(true);
+  const [selectedCreatorId, setSelectedCreatorId] = useState<string | null>(null);
   const [selectedStoryId, setSelectedStoryId] = useState<string>('');
+  const [ownerProfilesById, setOwnerProfilesById] = useState<
+    Record<
+      string,
+      { displayName: string; email: string; phoneNumber?: string | null; userCode?: string | null }
+    >
+  >({});
   const [busy, setBusy] = useState(false);
   const [banner, setBanner] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
@@ -306,6 +324,36 @@ export const CreatorStudioPage: React.FC = () => {
     void loadStudioData();
   }, [loadStudioData]);
 
+  // Load owner display name, email, and contact metadata for Chief / Co-Chief creator cards
+  useEffect(() => {
+    if (!isOwnerStudioView || !isSupabaseConfigured) return;
+    let active = true;
+    void supabase
+      .from('profiles')
+      .select('id, display_name, email, phone_number, user_code')
+      .then(({ data }) => {
+        if (!active || !Array.isArray(data)) return;
+        const map: Record<
+          string,
+          { displayName: string; email: string; phoneNumber?: string | null; userCode?: string | null }
+        > = {};
+        for (const row of data) {
+          const id = String(row.id ?? '').trim();
+          if (!id) continue;
+          map[id] = {
+            displayName: String(row.display_name ?? '').trim() || 'Creator',
+            email: String(row.email ?? '').trim(),
+            phoneNumber: typeof row.phone_number === 'string' ? row.phone_number.trim() : null,
+            userCode: typeof row.user_code === 'string' ? row.user_code.trim() : null,
+          };
+        }
+        setOwnerProfilesById(map);
+      });
+    return () => {
+      active = false;
+    };
+  }, [isOwnerStudioView, creators.length]);
+
   useEffect(() => {
     if (!storyModalOpen && !episodeModalOpen && !deleteStoryTarget) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -346,7 +394,62 @@ export const CreatorStudioPage: React.FC = () => {
     };
   }, [creators, profile, ownStories.length]);
 
+  // All creators visible in Owner Studio view (including any creator IDs referenced by loaded stories)
+  const studioCreators = useMemo<Creator[]>(() => {
+    if (!isOwnerStudioView) return [myCreatorProfile];
+    const map = new Map<string, Creator>();
+    for (const c of creators) {
+      map.set(c.id, c);
+    }
+    for (const s of ownStories) {
+      if (s.creatorId && !map.has(s.creatorId)) {
+        const ownerMeta = s.creatorOwnerUid ? ownerProfilesById[s.creatorOwnerUid] : undefined;
+        map.set(s.creatorId, {
+          id: s.creatorId,
+          ownerUid: s.creatorOwnerUid ?? '',
+          name: ownerMeta?.displayName || s.creatorName || 'Creator Studio',
+          handle: `@${(s.creatorName || 'studio').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 20) || 'studio'}`,
+          language: s.language,
+          followersCount: 0,
+          storiesCount: 0,
+          verified: false,
+        });
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name));
+  }, [isOwnerStudioView, myCreatorProfile, creators, ownStories, ownerProfilesById]);
+
+  const activeCreator = useMemo<Creator | null>(() => {
+    if (!isOwnerStudioView) return myCreatorProfile;
+    if (!selectedCreatorId) return null;
+    return studioCreators.find((c) => c.id === selectedCreatorId) ?? null;
+  }, [isOwnerStudioView, myCreatorProfile, selectedCreatorId, studioCreators]);
+
+  const effectiveCreatorForMutations = activeCreator ?? myCreatorProfile;
+
+  const visibleStories = useMemo(() => {
+    if (!isOwnerStudioView) return ownStories;
+    if (!activeCreator) return [];
+    return ownStories.filter(
+      (s) =>
+        s.creatorId === activeCreator.id ||
+        (activeCreator.ownerUid && s.creatorOwnerUid === activeCreator.ownerUid)
+    );
+  }, [isOwnerStudioView, ownStories, activeCreator]);
+
+  const visibleStoryIds = useMemo(
+    () => new Set(visibleStories.map((s) => s.id)),
+    [visibleStories]
+  );
   const ownStoryIds = useMemo(() => new Set(ownStories.map((s) => s.id)), [ownStories]);
+
+  const visibleEpisodes = useMemo(
+    () =>
+      studioEpisodes
+        .filter((e) => visibleStoryIds.has(e.storyId))
+        .sort((a, b) => a.episodeNumber - b.episodeNumber),
+    [studioEpisodes, visibleStoryIds]
+  );
 
   const ownEpisodes = useMemo(
     () =>
@@ -356,14 +459,28 @@ export const CreatorStudioPage: React.FC = () => {
     [studioEpisodes, ownStoryIds]
   );
 
-  const stats = useMemo(
-    () => computeCreatorStats(ownStories, ownEpisodes, myCreatorProfile.followersCount),
-    [ownStories, ownEpisodes, myCreatorProfile.followersCount]
-  );
+  const stats = useMemo(() => {
+    if (isOwnerStudioView && !activeCreator) {
+      return computeCreatorStats(ownStories, ownEpisodes, 0);
+    }
+    return computeCreatorStats(
+      visibleStories,
+      visibleEpisodes,
+      effectiveCreatorForMutations.followersCount
+    );
+  }, [
+    isOwnerStudioView,
+    activeCreator,
+    ownStories,
+    ownEpisodes,
+    visibleStories,
+    visibleEpisodes,
+    effectiveCreatorForMutations.followersCount,
+  ]);
 
   const selectedStory = useMemo(
-    () => ownStories.find((s) => s.id === selectedStoryId) ?? ownStories[0] ?? null,
-    [ownStories, selectedStoryId]
+    () => visibleStories.find((s) => s.id === selectedStoryId) ?? visibleStories[0] ?? null,
+    [visibleStories, selectedStoryId]
   );
 
   const selectedStoryEpisodes = useMemo(
@@ -448,7 +565,11 @@ export const CreatorStudioPage: React.FC = () => {
     setBusy(true);
     setBanner(null);
     try {
-      const saved = await saveCreatorStoryToFirestore(storyForm, profile.uid, myCreatorProfile);
+      const saved = await saveCreatorStoryToFirestore(
+        storyForm,
+        effectiveCreatorForMutations.ownerUid || profile.uid,
+        effectiveCreatorForMutations
+      );
       setStoryModalOpen(false);
       setSelectedStoryId(saved.id);
       await refreshCatalog();
@@ -456,8 +577,8 @@ export const CreatorStudioPage: React.FC = () => {
       setBanner({
         type: 'success',
         text: storyForm.id
-          ? `Updated "${saved.title}" in Supabase.`
-          : `Created "${saved.title}" in Supabase.`,
+          ? `Updated "${saved.title}".`
+          : `Created "${saved.title}".`,
       });
     } catch (err) {
       setBanner({
@@ -665,7 +786,7 @@ export const CreatorStudioPage: React.FC = () => {
     if (!hasRealAudio && !hasRealVideo) {
       setBanner({
         type: 'error',
-        text: 'Upload an audio or video file to Backblaze B2 storage (or enter a relative object path like audio/story-id/ep-1.mp3) before saving.',
+        text: 'Upload an audio or video file before saving.',
       });
       return;
     }
@@ -754,7 +875,7 @@ export const CreatorStudioPage: React.FC = () => {
     try {
       await persistReorderedEpisodesToFirestore(reordered);
       await refreshCatalog();
-      setBanner({ type: 'success', text: 'Episode order updated in Supabase.' });
+      setBanner({ type: 'success', text: 'Episode order updated.' });
     } catch (err) {
       setBanner({
         type: 'error',
@@ -806,12 +927,24 @@ export const CreatorStudioPage: React.FC = () => {
       <header className="flex flex-wrap items-start justify-between gap-4">
         <div className="space-y-1.5">
           <p className="text-xs font-medium text-[#E5A93C] tracking-wide">
-            {myCreatorProfile.name} · {myCreatorProfile.handle}
+            {isOwnerStudioView
+              ? activeCreator
+                ? `${activeCreator.name} · ${activeCreator.handle}`
+                : lang === 'hi'
+                  ? 'ऑल क्रिएटर्स ओवरव्यू'
+                  : 'All Creators Overview'
+              : `${myCreatorProfile.name} · ${myCreatorProfile.handle}`}
           </p>
           <h1 className="font-display text-3xl sm:text-4xl font-semibold text-[#F5F3EE]">
             {t('studio.title')}
           </h1>
-          <p className="text-sm text-[#A39E93] max-w-2xl leading-relaxed">{t('studio.subtitle')}</p>
+          <p className="text-sm text-[#A39E93] max-w-2xl leading-relaxed">
+            {isOwnerStudioView && !activeCreator
+              ? lang === 'hi'
+                ? 'किसी क्रिएटर को चुनकर उनकी कहानियाँ और एपिसोड देखें, संपादित करें या अपडेट करें।'
+                : 'Select a creator to inspect, edit, update, or remove their stories and episodes.'
+              : t('studio.subtitle')}
+          </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
@@ -824,17 +957,55 @@ export const CreatorStudioPage: React.FC = () => {
             <RefreshCw className={`w-3.5 h-3.5 ${loadingStudio ? 'animate-spin' : ''}`} aria-hidden="true" />
             {t('common.refresh')}
           </button>
-          <button
-            type="button"
-            data-testid="studio-new-story-btn"
-            onClick={openCreateStory}
-            className="min-h-[44px] px-5 rounded-xl bg-[#E5A93C] text-[#0B0B0E] text-xs font-semibold hover:bg-[#F3C669] inline-flex items-center gap-2 transition-colors whitespace-nowrap"
-          >
-            <Plus className="w-4 h-4" aria-hidden="true" />
-            {t('studio.newStoryBtn')}
-          </button>
+          {(!isOwnerStudioView || activeCreator) && (
+            <button
+              type="button"
+              data-testid="studio-new-story-btn"
+              onClick={openCreateStory}
+              className="min-h-[44px] px-5 rounded-xl bg-[#E5A93C] text-[#0B0B0E] text-xs font-semibold hover:bg-[#F3C669] inline-flex items-center gap-2 transition-colors whitespace-nowrap"
+            >
+              <Plus className="w-4 h-4" aria-hidden="true" />
+              {t('studio.newStoryBtn')}
+            </button>
+          )}
         </div>
       </header>
+
+      {/* Owner Studio Breadcrumb (All Creators -> Creator -> Story) */}
+      {isOwnerStudioView && activeCreator && (
+        <nav aria-label="Studio hierarchy" className="flex flex-wrap items-center gap-2 text-xs">
+          <button
+            type="button"
+            onClick={() => {
+              setSelectedCreatorId(null);
+              setSelectedStoryId('');
+              setActiveTab('stories');
+            }}
+            className="min-h-[34px] px-3 rounded-lg bg-[#141418] border border-white/10 text-[#E5A93C] hover:border-[#E5A93C]/50 inline-flex items-center gap-1.5 font-medium transition-colors"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" aria-hidden="true" />
+            {lang === 'hi' ? 'सभी क्रिएटर्स' : 'All Creators'}
+          </button>
+          <ChevronRight className="w-3.5 h-3.5 text-[#55524B]" aria-hidden="true" />
+          <button
+            type="button"
+            onClick={() => setActiveTab('stories')}
+            className={`font-medium transition-colors ${
+              activeTab === 'stories' ? 'text-[#F5F3EE]' : 'text-[#A39E93] hover:text-[#F5F3EE]'
+            }`}
+          >
+            {activeCreator.name}
+          </button>
+          {activeTab !== 'stories' && selectedStory && (
+            <>
+              <ChevronRight className="w-3.5 h-3.5 text-[#55524B]" aria-hidden="true" />
+              <span className="text-[#F5F3EE] font-medium truncate max-w-[260px]">
+                {lang === 'hi' ? selectedStory.titleHi : selectedStory.title}
+              </span>
+            </>
+          )}
+        </nav>
+      )}
 
       {/* Feedback Banner */}
       {banner && (
@@ -863,50 +1034,230 @@ export const CreatorStudioPage: React.FC = () => {
 
       {/* 4 KPI Stat Cards */}
       <section className="grid grid-cols-2 lg:grid-cols-4 gap-4 tabular-nums">
+        {isOwnerStudioView && !activeCreator ? (
+          <div className="rounded-2xl bg-[#141418] border border-white/[0.08] p-5 space-y-2">
+            <div className="flex items-center justify-between text-xs text-[#A39E93]">
+              <span>{lang === 'hi' ? 'कुल क्रिएटर्स' : 'Total Creators'}</span>
+              <Users className="w-4 h-4 text-[#E5A93C]" aria-hidden="true" />
+            </div>
+            <p className="font-display text-3xl font-semibold text-[#F5F3EE]">
+              {studioCreators.length}
+            </p>
+            <p className="text-[11px] text-[#8A857B]">
+              {lang === 'hi' ? 'कहानियाँ देखने के लिए चुनें' : 'Select a creator to open'}
+            </p>
+          </div>
+        ) : (
+          <div className="rounded-2xl bg-[#141418] border border-white/[0.08] p-5 space-y-2">
+            <div className="flex items-center justify-between text-xs text-[#A39E93]">
+              <span>
+                {isOwnerStudioView
+                  ? lang === 'hi'
+                    ? 'क्रिएटर कहानियाँ'
+                    : 'Creator Stories'
+                  : t('studio.statStories')}
+              </span>
+              <BookOpen className="w-4 h-4 text-[#E5A93C]" aria-hidden="true" />
+            </div>
+            <p className="font-display text-3xl font-semibold text-[#F5F3EE]">{stats.totalStories}</p>
+            <p className="text-[11px] text-[#8A857B]">
+              {stats.publishedStories} {t('common.published')} · {stats.draftStories} {t('common.draft')}
+            </p>
+          </div>
+        )}
+
         <div className="rounded-2xl bg-[#141418] border border-white/[0.08] p-5 space-y-2">
           <div className="flex items-center justify-between text-xs text-[#A39E93]">
-            <span>{t('studio.statStories')}</span>
-            <BookOpen className="w-4 h-4 text-[#E5A93C]" aria-hidden="true" />
+            <span>
+              {isOwnerStudioView && !activeCreator
+                ? lang === 'hi'
+                  ? 'कुल कहानियाँ'
+                  : 'All Stories'
+                : t('studio.statEpisodes')}
+            </span>
+            <Layers className="w-4 h-4 text-[#E5A93C]" aria-hidden="true" />
           </div>
-          <p className="font-display text-3xl font-semibold text-[#F5F3EE]">{stats.totalStories}</p>
+          <p className="font-display text-3xl font-semibold text-[#F5F3EE]">
+            {isOwnerStudioView && !activeCreator ? stats.totalStories : stats.totalEpisodes}
+          </p>
           <p className="text-[11px] text-[#8A857B]">
-            {stats.publishedStories} {t('common.published')} · {stats.draftStories} {t('common.draft')}
+            {isOwnerStudioView && !activeCreator
+              ? `${stats.publishedStories} ${t('common.published')} · ${stats.draftStories} ${t('common.draft')}`
+              : lang === 'hi'
+                ? 'ऑडियो और वीडियो तैयार'
+                : 'Audio & Video Ready'}
           </p>
         </div>
 
         <div className="rounded-2xl bg-[#141418] border border-white/[0.08] p-5 space-y-2">
           <div className="flex items-center justify-between text-xs text-[#A39E93]">
-            <span>{t('studio.statEpisodes')}</span>
-            <Layers className="w-4 h-4 text-[#E5A93C]" aria-hidden="true" />
-          </div>
-          <p className="font-display text-3xl font-semibold text-[#F5F3EE]">{stats.totalEpisodes}</p>
-          <p className="text-[11px] text-[#8A857B]">Backblaze B2 + Gcore CDN</p>
-        </div>
-
-        <div className="rounded-2xl bg-[#141418] border border-white/[0.08] p-5 space-y-2">
-          <div className="flex items-center justify-between text-xs text-[#A39E93]">
-            <span>{t('studio.statPlays')}</span>
+            <span>
+              {isOwnerStudioView && !activeCreator
+                ? t('studio.statEpisodes')
+                : t('studio.statPlays')}
+            </span>
             <BarChart3 className="w-4 h-4 text-[#E5A93C]" aria-hidden="true" />
           </div>
           <p className="font-display text-3xl font-semibold text-[#F5F3EE]">
-            {formatPlayCount(stats.totalPlays)}
+            {isOwnerStudioView && !activeCreator
+              ? stats.totalEpisodes
+              : formatPlayCount(stats.totalPlays)}
           </p>
-          <p className="text-[11px] text-[#8A857B]">Catalog plays</p>
+          <p className="text-[11px] text-[#8A857B]">
+            {isOwnerStudioView && !activeCreator ? 'Audio & Video Ready' : 'Catalog plays'}
+          </p>
         </div>
 
         <div className="rounded-2xl bg-[#141418] border border-white/[0.08] p-5 space-y-2">
           <div className="flex items-center justify-between text-xs text-[#A39E93]">
-            <span>{t('studio.statFollowers')}</span>
+            <span>
+              {isOwnerStudioView && !activeCreator
+                ? t('studio.statPlays')
+                : t('studio.statFollowers')}
+            </span>
             <Users className="w-4 h-4 text-[#E5A93C]" aria-hidden="true" />
           </div>
           <p className="font-display text-3xl font-semibold text-[#F5F3EE]">
-            {formatPlayCount(stats.followers)}
+            {isOwnerStudioView && !activeCreator
+              ? formatPlayCount(stats.totalPlays)
+              : formatPlayCount(stats.followers)}
           </p>
-          <p className="text-[11px] text-[#8A857B]">{myCreatorProfile.handle}</p>
+          <p className="text-[11px] text-[#8A857B]">
+            {isOwnerStudioView && !activeCreator
+              ? 'Catalog plays'
+              : effectiveCreatorForMutations.handle}
+          </p>
         </div>
       </section>
 
+      {/* OWNER STUDIO LEVEL 1: CREATORS DIRECTORY */}
+      {isOwnerStudioView && !activeCreator && (
+        <section className="space-y-3" data-testid="owner-studio-creators-list">
+          <div className="flex items-center justify-between gap-3">
+            <h2 className="font-display text-xl font-semibold text-[#F5F3EE]">
+              {lang === 'hi' ? 'क्रिएटर्स' : 'Creators'}
+            </h2>
+            <span className="text-xs text-[#8A857B] tabular-nums">
+              {studioCreators.length}{' '}
+              {studioCreators.length === 1
+                ? lang === 'hi'
+                  ? 'क्रिएटर'
+                  : 'Creator'
+                : lang === 'hi'
+                  ? 'क्रिएटर्स'
+                  : 'Creators'}
+            </span>
+          </div>
+
+          {studioCreators.length === 0 ? (
+            <div className="rounded-2xl bg-[#141418] border border-white/[0.08] p-10 text-center space-y-2">
+              <h3 className="font-display text-lg font-semibold text-[#F5F3EE]">
+                {lang === 'hi' ? 'अभी कोई क्रिएटर नहीं मिला' : 'No creators found yet'}
+              </h3>
+              <p className="text-sm text-[#A39E93]">
+                {lang === 'hi'
+                  ? 'क्रिएटर आवेदन मंज़ूर होने पर वे यहाँ दिखेंगे।'
+                  : 'Approved creators will appear here with their stories and episodes.'}
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {studioCreators.map((creator) => {
+                const cStories = ownStories.filter(
+                  (s) =>
+                    s.creatorId === creator.id ||
+                    (creator.ownerUid && s.creatorOwnerUid === creator.ownerUid)
+                );
+                const cStoryIds = new Set(cStories.map((s) => s.id));
+                const cEpisodesCount = ownEpisodes.filter((e) => cStoryIds.has(e.storyId)).length;
+                const ownerMeta = creator.ownerUid
+                  ? ownerProfilesById[creator.ownerUid]
+                  : undefined;
+                const ownerLine = ownerMeta
+                  ? ownerMeta.email
+                    ? `${ownerMeta.displayName} (${ownerMeta.email})`
+                    : ownerMeta.displayName
+                  : creator.handle;
+                const contactLine = ownerMeta?.phoneNumber || ownerMeta?.userCode || '';
+
+                return (
+                  <button
+                    key={creator.id}
+                    type="button"
+                    data-testid={`owner-studio-creator-${creator.id}`}
+                    onClick={() => {
+                      setSelectedCreatorId(creator.id);
+                      setSelectedStoryId(cStories[0]?.id ?? '');
+                      setActiveTab('stories');
+                    }}
+                    className="w-full text-left rounded-2xl bg-[#141418] border border-white/[0.08] hover:border-[#E5A93C]/45 p-5 transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-4 group"
+                  >
+                    <div className="space-y-1.5 min-w-0">
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+                        <span className="text-emerald-400 font-semibold">
+                          {lang === 'hi' ? 'मंज़ूर' : 'Approved'}
+                        </span>
+                        <span className="text-[#55524B]">·</span>
+                        <span className="text-[#A39E93]">{creator.handle}</span>
+                        <span className="text-[#55524B]">·</span>
+                        <span className="text-[#A39E93] uppercase">{creator.language}</span>
+                      </div>
+                      <h3 className="font-display text-lg font-semibold text-[#F5F3EE] truncate">
+                        {creator.name}
+                      </h3>
+                      <p className="text-xs text-[#A39E93] truncate">{ownerLine}</p>
+                      {contactLine && (
+                        <p className="text-xs font-mono-tabular text-[#D6D2C9]">{contactLine}</p>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-4 shrink-0">
+                      <div className="flex items-center gap-4 text-xs tabular-nums">
+                        <div>
+                          <p className="text-[#F5F3EE] font-semibold text-base">
+                            {cStories.length}
+                          </p>
+                          <p className="text-[#8A857B] text-[11px]">
+                            {cStories.length === 1
+                              ? lang === 'hi'
+                                ? 'कहानी'
+                                : 'Story'
+                              : lang === 'hi'
+                                ? 'कहानियाँ'
+                                : 'Stories'}
+                          </p>
+                        </div>
+                        <div>
+                          <p className="text-[#F5F3EE] font-semibold text-base">
+                            {cEpisodesCount}
+                          </p>
+                          <p className="text-[#8A857B] text-[11px]">
+                            {cEpisodesCount === 1
+                              ? lang === 'hi'
+                                ? 'एपिसोड'
+                                : 'Episode'
+                              : lang === 'hi'
+                                ? 'एपिसोड्स'
+                                : 'Episodes'}
+                          </p>
+                        </div>
+                      </div>
+                      <ChevronRight
+                        className="w-5 h-5 text-[#8A857B] group-hover:text-[#E5A93C] transition-colors"
+                        aria-hidden="true"
+                      />
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
       {/* Studio Workspace Tabs (Trailer / Preview placed directly BEFORE Episodes Upload) */}
+      {(!isOwnerStudioView || activeCreator) && (
+      <>
       <div className="flex items-center gap-1 border-b border-white/[0.08] overflow-x-auto">
         {(
           [
@@ -944,7 +1295,7 @@ export const CreatorStudioPage: React.FC = () => {
       {/* TAB 1: STORIES */}
       {activeTab === 'stories' && (
         <section className="space-y-4">
-          {ownStories.length === 0 ? (
+          {visibleStories.length === 0 ? (
             <div className="rounded-2xl bg-[#141418] border border-white/[0.08] p-10 text-center space-y-3">
               <h2 className="font-display text-xl font-semibold text-[#F5F3EE]">
                 {t('studio.noStoriesTitle')}
@@ -961,7 +1312,7 @@ export const CreatorStudioPage: React.FC = () => {
             </div>
           ) : (
             <div className="space-y-3">
-              {ownStories.map((story) => {
+              {visibleStories.map((story) => {
                 const epsCount = studioEpisodes.filter((e) => e.storyId === story.id).length;
                 const genre = categories.find((c) => c.id === story.genreId);
                 return (
@@ -1069,7 +1420,7 @@ export const CreatorStudioPage: React.FC = () => {
       {/* TAB 2: TRAILER / PREVIEW (BEFORE EPISODE UPLOAD) */}
       {activeTab === 'trailer' && (
         <StoryTrailerSection
-          stories={ownStories}
+          stories={visibleStories}
           selectedStory={selectedStory}
           episodes={studioEpisodes}
           onSelectStory={(storyId) => setSelectedStoryId(storyId)}
@@ -1133,7 +1484,7 @@ export const CreatorStudioPage: React.FC = () => {
                 onChange={(e) => setSelectedStoryId(e.target.value)}
                 className="w-full h-11 px-3.5 rounded-xl bg-[#0B0B0E] border border-white/10 text-sm text-[#F5F3EE] focus:outline-none focus:border-[#E5A93C]"
               >
-                {ownStories.map((s) => (
+                {visibleStories.map((s) => (
                   <option key={s.id} value={s.id}>
                     {lang === 'hi' ? s.titleHi : s.title} ({s.visibility})
                   </option>
@@ -1191,7 +1542,7 @@ export const CreatorStudioPage: React.FC = () => {
                       ) : (
                         <span className="inline-flex items-center gap-1 text-[#A39E93]">
                           <Mic className="w-3 h-3 text-[#E5A93C]" aria-hidden="true" />
-                          {(ep.audioRef ?? ep.mediaRef).provider}:{(ep.audioRef ?? ep.mediaRef).id.slice(0, 22)}
+                          {lang === 'hi' ? 'ऑडियो जुड़ा हुआ' : 'Audio attached'}
                         </span>
                       )}
                       {ep.videoMediaRef && !isMediaRefUnavailable(ep.videoMediaRef) && (
@@ -1295,7 +1646,7 @@ export const CreatorStudioPage: React.FC = () => {
               onChange={(e) => setSelectedStoryId(e.target.value)}
               className="h-11 px-3.5 rounded-xl bg-[#0B0B0E] border border-white/10 text-sm text-[#F5F3EE] focus:outline-none focus:border-[#E5A93C] sm:w-72"
             >
-              {ownStories.map((s) => (
+              {visibleStories.map((s) => (
                 <option key={s.id} value={s.id}>
                   {lang === 'hi' ? s.titleHi : s.title}
                 </option>
@@ -1379,6 +1730,8 @@ export const CreatorStudioPage: React.FC = () => {
             </>
           )}
         </section>
+      )}
+      </>
       )}
 
       {/* Ownership Security Notice */}
@@ -1864,7 +2217,7 @@ export const CreatorStudioPage: React.FC = () => {
               {/* AUDIO SLOT */}
               <div className="space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <p className="text-xs font-medium text-[#F5F3EE]">Audio File (Backblaze B2)</p>
+                  <p className="text-xs font-medium text-[#F5F3EE]">Audio File</p>
                   <div className="flex items-center gap-1.5 flex-wrap">
                     <StorageUploadButton
                       storyId={selectedStory?.id ?? ''}

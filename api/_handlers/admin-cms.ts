@@ -540,16 +540,78 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
           res.status(400).json({ code: 'invalid_id', error: 'Invalid creator ID.' });
           return;
         }
-        await supabase.from('creators').delete().eq('id', id);
+        const { data: existingCreator } = await supabase
+          .from('creators')
+          .select('owner_uid')
+          .eq('id', id)
+          .maybeSingle();
+        const ownerUid =
+          typeof existingCreator?.owner_uid === 'string' && existingCreator.owner_uid.trim()
+            ? existingCreator.owner_uid.trim()
+            : '';
+
+        const { error: delErr } = await supabase.from('creators').delete().eq('id', id);
+        if (delErr) throw new Error(delErr.message);
+
+        let demotedOwner = false;
+        if (ownerUid && UUID_REGEX.test(ownerUid)) {
+          const { count: remainingCount } = await supabase
+            .from('creators')
+            .select('id', { count: 'exact', head: true })
+            .eq('owner_uid', ownerUid);
+
+          if ((remainingCount ?? 0) === 0) {
+            const { data: ownerProfile } = await supabase
+              .from('profiles')
+              .select('role')
+              .eq('id', ownerUid)
+              .maybeSingle();
+
+            if (ownerProfile?.role === 'creator') {
+              await supabase
+                .from('profiles')
+                .update({ role: 'listener', updated_at: new Date().toISOString() })
+                .eq('id', ownerUid)
+                .eq('role', 'creator');
+
+              const { data: settingsRow } = await supabase
+                .from('site_settings')
+                .select('branding')
+                .eq('id', 'main')
+                .maybeSingle();
+              if (settingsRow?.branding && typeof settingsRow.branding === 'object') {
+                const branding = settingsRow.branding as Record<string, unknown>;
+                const dir =
+                  branding.roleDirectory && typeof branding.roleDirectory === 'object'
+                    ? ({ ...(branding.roleDirectory as Record<string, unknown>) })
+                    : null;
+                if (dir && ownerUid in dir) {
+                  delete dir[ownerUid];
+                  await supabase
+                    .from('site_settings')
+                    .update({
+                      branding: { ...branding, roleDirectory: dir },
+                      updated_at: new Date().toISOString(),
+                    })
+                    .eq('id', 'main');
+                }
+              }
+              demotedOwner = true;
+            }
+          }
+        }
+
         await writeAuditLog(supabase, {
           adminId: actorUid,
           adminEmail: actorEmail,
           action: 'creator_delete',
           target: 'creators',
           targetId: id,
-          summary: `Deleted creator profile "${name}" (${id})`,
+          summary: demotedOwner
+            ? `Deleted creator profile "${name}" (${id}) and revoked Studio access (demoted owner to Chaska)`
+            : `Deleted creator profile "${name}" (${id})`,
         });
-        res.status(200).json({ ok: true, id });
+        res.status(200).json({ ok: true, id, demotedOwner });
         return;
       }
 

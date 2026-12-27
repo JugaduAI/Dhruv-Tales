@@ -170,7 +170,7 @@ export const StoryTrailerSection: React.FC<StoryTrailerSectionProps> = ({
     }
 
     const msg =
-      'Please upload a file directly to Backblaze B2 storage, paste a relative storage path (e.g. trailers/story-id/clip.mp4), or enter a direct https:// media URL.';
+      'Please upload a media file directly, paste a valid storage path (e.g. trailers/story-id/clip.mp4), or enter a direct https:// media URL.';
     setSlotNotice((prev) => ({ ...prev, [slot]: msg }));
     throw new Error(msg);
   };
@@ -504,7 +504,7 @@ export const StoryTrailerSection: React.FC<StoryTrailerSectionProps> = ({
                 </p>
               ) : (
                 <p className="text-[11px] text-[#7E7970]">
-                  Upload MP4/WebM directly to Backblaze B2 storage, or paste a relative path / direct HTTPS URL.
+                  Upload MP4/WebM directly, or paste a relative path / direct HTTPS URL.
                 </p>
               )}
             </div>

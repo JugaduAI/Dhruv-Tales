@@ -254,9 +254,17 @@ export async function syncEpisodeEngagementFromServer(
   }
 }
 
+let channelSeq = 0;
+function nextEngagementChannelName(episodeId: string): string {
+  channelSeq += 1;
+  const nonce = Math.random().toString(36).slice(2, 7);
+  return `ep-engage:${episodeId}:${channelSeq}:${nonce}`;
+}
+
 /**
  * Subscribes to live Supabase Realtime updates for an episode's comments and reactions.
- * Returns an unsubscribe cleanup function.
+ * Uses a unique channel topic per subscriber so concurrent mounts (e.g. player + comments
+ * sheet, or React StrictMode double-effects) never collide or throw "after subscribe()".
  */
 export function subscribeEpisodeEngagementRealtime(
   episodeId: string,
@@ -271,102 +279,113 @@ export function subscribeEpisodeEngagementRealtime(
     if (active) onSnapshot(snap);
   });
 
-  if (!isSupabaseConfigured || supabaseTablesAvailable === false) {
+  if (!isSupabaseConfigured || supabaseTablesAvailable === false || !episodeId) {
     return () => {
       active = false;
     };
   }
 
-  const channel = supabase
-    .channel(`ep-engage:${episodeId}`)
-    .on(
-      'postgres_changes',
-      {
-        event: 'INSERT',
-        schema: 'public',
-        table: 'episode_comments',
-        filter: `episode_id=eq.${episodeId}`,
-      },
-      (payload) => {
-        if (!active || !payload.new) return;
-        const incoming = mapCommentRow(payload.new as Record<string, unknown>);
-        if (!incoming.id) return;
-        const store = readStore();
-        const bucket = store[key] ?? { reactionsByUser: {}, comments: [] };
-        if (bucket.comments.some((c) => c.id === incoming.id)) return;
-        store[key] = {
-          ...bucket,
-          comments: [incoming, ...bucket.comments].slice(0, 200),
-        };
-        writeStore(store, episodeId, false);
-        onSnapshot(buildSnapshotFromBucket(store[key], currentUserId, true));
-      }
-    )
-    .on(
-      'postgres_changes',
-      {
-        event: 'DELETE',
-        schema: 'public',
-        table: 'episode_comments',
-        filter: `episode_id=eq.${episodeId}`,
-      },
-      (payload) => {
-        if (!active) return;
-        const deletedId = payload.old && typeof (payload.old as Record<string, unknown>).id === 'string'
-          ? String((payload.old as Record<string, unknown>).id)
-          : '';
-        if (!deletedId) return;
-        const store = readStore();
-        const bucket = store[key];
-        if (!bucket) return;
-        store[key] = {
-          ...bucket,
-          comments: bucket.comments.filter((c) => c.id !== deletedId),
-        };
-        writeStore(store, episodeId, false);
-        onSnapshot(buildSnapshotFromBucket(store[key], currentUserId, true));
-      }
-    )
-    .on(
-      'postgres_changes',
-      {
-        event: '*',
-        schema: 'public',
-        table: 'episode_reactions',
-        filter: `episode_id=eq.${episodeId}`,
-      },
-      (payload) => {
-        if (!active) return;
-        const store = readStore();
-        const bucket = store[key] ?? { reactionsByUser: {}, comments: [] };
-        const nextReactions = { ...bucket.reactionsByUser };
-
-        if (payload.eventType === 'DELETE') {
-          const oldUid = payload.old && typeof (payload.old as Record<string, unknown>).user_id === 'string'
-            ? String((payload.old as Record<string, unknown>).user_id)
-            : '';
-          if (oldUid) delete nextReactions[oldUid];
-        } else if (payload.new) {
-          const row = payload.new as Record<string, unknown>;
-          const uid = typeof row.user_id === 'string' ? row.user_id : '';
-          const emoji = normalizeStoredEmoji(row.emoji);
-          if (uid && emoji) nextReactions[uid] = emoji;
+  let channel: ReturnType<typeof supabase.channel> | null = null;
+  try {
+    channel = supabase
+      .channel(nextEngagementChannelName(episodeId))
+      .on(
+        'postgres_changes',
+        {
+          event: 'INSERT',
+          schema: 'public',
+          table: 'episode_comments',
+          filter: `episode_id=eq.${episodeId}`,
+        },
+        (payload) => {
+          if (!active || !payload.new) return;
+          const incoming = mapCommentRow(payload.new as Record<string, unknown>);
+          if (!incoming.id) return;
+          const store = readStore();
+          const bucket = store[key] ?? { reactionsByUser: {}, comments: [] };
+          if (bucket.comments.some((c) => c.id === incoming.id)) return;
+          store[key] = {
+            ...bucket,
+            comments: [incoming, ...bucket.comments].slice(0, 200),
+          };
+          writeStore(store, episodeId, false);
+          onSnapshot(buildSnapshotFromBucket(store[key], currentUserId, true));
         }
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: 'DELETE',
+          schema: 'public',
+          table: 'episode_comments',
+          filter: `episode_id=eq.${episodeId}`,
+        },
+        (payload) => {
+          if (!active) return;
+          const deletedId = payload.old && typeof (payload.old as Record<string, unknown>).id === 'string'
+            ? String((payload.old as Record<string, unknown>).id)
+            : '';
+          if (!deletedId) return;
+          const store = readStore();
+          const bucket = store[key];
+          if (!bucket) return;
+          store[key] = {
+            ...bucket,
+            comments: bucket.comments.filter((c) => c.id !== deletedId),
+          };
+          writeStore(store, episodeId, false);
+          onSnapshot(buildSnapshotFromBucket(store[key], currentUserId, true));
+        }
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'episode_reactions',
+          filter: `episode_id=eq.${episodeId}`,
+        },
+        (payload) => {
+          if (!active) return;
+          const store = readStore();
+          const bucket = store[key] ?? { reactionsByUser: {}, comments: [] };
+          const nextReactions = { ...bucket.reactionsByUser };
 
-        store[key] = { ...bucket, reactionsByUser: nextReactions };
-        writeStore(store, episodeId, false);
-        onSnapshot(buildSnapshotFromBucket(store[key], currentUserId, true));
-      }
-    )
-    .subscribe((status) => {
-      if (active && status === 'SUBSCRIBED') {
-        supabaseTablesAvailable = true;
-      }
-    });
+          if (payload.eventType === 'DELETE') {
+            const oldUid = payload.old && typeof (payload.old as Record<string, unknown>).user_id === 'string'
+              ? String((payload.old as Record<string, unknown>).user_id)
+              : '';
+            if (oldUid) delete nextReactions[oldUid];
+          } else if (payload.new) {
+            const row = payload.new as Record<string, unknown>;
+            const uid = typeof row.user_id === 'string' ? row.user_id : '';
+            const emoji = normalizeStoredEmoji(row.emoji);
+            if (uid && emoji) nextReactions[uid] = emoji;
+          }
+
+          store[key] = { ...bucket, reactionsByUser: nextReactions };
+          writeStore(store, episodeId, false);
+          onSnapshot(buildSnapshotFromBucket(store[key], currentUserId, true));
+        }
+      )
+      .subscribe((status) => {
+        if (active && status === 'SUBSCRIBED') {
+          supabaseTablesAvailable = true;
+        }
+      });
+  } catch {
+    channel = null;
+  }
 
   return () => {
     active = false;
-    void supabase.removeChannel(channel);
+    if (channel) {
+      try {
+        void supabase.removeChannel(channel);
+      } catch {
+        // Ignore teardown errors
+      }
+    }
   };
 }
 

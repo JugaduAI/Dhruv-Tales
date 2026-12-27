@@ -863,6 +863,31 @@ export async function adminDeleteCreatorCms(
 
   const { error } = await supabase.from('creators').delete().eq('id', creator.id);
   if (error) throw new Error(error.message);
+
+  // Immediately revoke Studio access if this user has no other creator records and is not an admin
+  const ownerUid = creator.ownerUid?.trim();
+  if (ownerUid) {
+    const { count: remainingCount } = await supabase
+      .from('creators')
+      .select('id', { count: 'exact', head: true })
+      .eq('owner_uid', ownerUid);
+
+    if ((remainingCount ?? 0) === 0) {
+      const { data: ownerProfile } = await supabase
+        .from('profiles')
+        .select('role')
+        .eq('id', ownerUid)
+        .maybeSingle();
+
+      if (ownerProfile?.role === 'creator') {
+        await supabase
+          .from('profiles')
+          .update({ role: 'listener', updated_at: new Date().toISOString() })
+          .eq('id', ownerUid)
+          .eq('role', 'creator');
+      }
+    }
+  }
 }
 
 export async function adminUpdateUserDisplayName(

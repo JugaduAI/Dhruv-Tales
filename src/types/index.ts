@@ -2,10 +2,11 @@ export type LanguageCode = string;
 export type ContentLanguage = 'en' | 'hi' | 'bilingual';
 export type UserRole = 'listener' | 'creator' | 'admin';
 /**
- * 4-tier decreasing-access platform hierarchy:
- * sovereign (Owner · Full Control) > sutradhar (Manager · Catalog & Studio) > sentinel (Moderator · Safety & Review) > voyager (User · Listener)
+ * 5-tier decreasing-access platform hierarchy:
+ * chief (Owner) > co_chief (Co-owner) > incharge (Admin) > kalakaar (Creator) > chaska (Listener)
  */
-export type PlatformRoleTier = 'sovereign' | 'sutradhar' | 'sentinel' | 'voyager';
+export type PlatformRoleTier = 'chief' | 'co_chief' | 'incharge' | 'kalakaar' | 'chaska';
+export type LegacyPlatformRoleTier = 'sovereign' | 'sutradhar' | 'sentinel' | 'voyager';
 export type PaymentProviderType = 'mock' | 'razorpay' | 'razorpay_stub';
 export type StoryVisibility = 'published' | 'draft' | 'archived';
 export type StoryFormat = 'audio' | 'video' | 'hybrid';

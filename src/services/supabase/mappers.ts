@@ -237,7 +237,8 @@ export function mapStoryRow(row: DbRow): Story {
     coverTheme: (typeof row.cover_theme === 'string'
       ? row.cover_theme
       : 'mythology-gold') as CoverTheme,
-    rating: Number(row.rating ?? 4.5) || 4.5,
+    rating:
+      Number.isFinite(Number(row.rating)) && Number(row.rating) > 0 ? Number(row.rating) : 0,
     totalPlays: typeof row.total_plays === 'number' ? row.total_plays : 0,
     episodeCount: typeof row.episode_count === 'number' ? row.episode_count : 0,
     isTrending: Boolean(row.is_trending),
@@ -365,18 +366,33 @@ export function mapTransactionRow(row: DbRow): CoinTransaction {
 }
 
 export function mapUnlockRow(row: DbRow): EpisodeUnlockRecord {
+  const rawEpisodeId = row.episode_id ?? row.episodeId ?? '';
+  const rawStoryId = row.story_id ?? row.storyId ?? '';
+  const rawUid = row.user_id ?? row.uid ?? '';
   return {
-    id: String(row.id ?? ''),
-    uid: String(row.user_id ?? ''),
-    episodeId: String(row.episode_id ?? ''),
-    storyId: String(row.story_id ?? ''),
-    creatorId: typeof row.creator_id === 'string' ? row.creator_id : '',
+    id: String(row.id ?? '').trim(),
+    uid: String(rawUid).trim(),
+    episodeId: String(rawEpisodeId).trim(),
+    storyId: String(rawStoryId).trim(),
+    creatorId:
+      typeof row.creator_id === 'string'
+        ? row.creator_id
+        : typeof row.creatorId === 'string'
+          ? row.creatorId
+          : '',
     pricePaidCoins:
       typeof row.price_paid_stars === 'number'
         ? Math.max(0, Math.floor(row.price_paid_stars))
-        : 0,
-    transactionId: typeof row.transaction_id === 'string' ? row.transaction_id : '',
-    unlockedAt: toMillis(row.unlocked_at, Date.now()),
+        : typeof row.pricePaidCoins === 'number'
+          ? Math.max(0, Math.floor(row.pricePaidCoins))
+          : 0,
+    transactionId:
+      typeof row.transaction_id === 'string'
+        ? row.transaction_id
+        : typeof row.transactionId === 'string'
+          ? row.transactionId
+          : '',
+    unlockedAt: toMillis(row.unlocked_at ?? row.unlockedAt, Date.now()),
   };
 }
 

@@ -70,7 +70,7 @@ export const AdminSiteSettingsPanel: React.FC<AdminSiteSettingsPanelProps> = ({
     try {
       const { saved } = await adminSaveSiteSettings(firebaseUser, actor, draft, summary);
       onSavedSiteSettings(saved);
-      setStatusMsg('Saved live to Supabase (reflected immediately without redeploying) and logged to audit_logs.');
+      setStatusMsg('Saved live and recorded in the activity log.');
       await onRefreshDashboard();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to save site settings.');

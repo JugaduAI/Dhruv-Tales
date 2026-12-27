@@ -24,6 +24,8 @@ import {
 } from '../services/interactive/storyGraph';
 import {
   getMediaProvider,
+  invalidatePlaybackUrlCache,
+  prefetchMediaPlaybackUrl,
   type MediaPlaybackResolution,
 } from '../services/media';
 import {
@@ -231,10 +233,10 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
     };
   }, []);
 
-  // Lazy-initialize single HTMLAudioElement instance
+  // Lazy-initialize single HTMLAudioElement instance with instant buffer preload
   if (!audioElRef.current && typeof Audio !== 'undefined') {
     audioElRef.current = new Audio();
-    audioElRef.current.preload = 'metadata';
+    audioElRef.current.preload = 'auto';
   }
 
   const getActiveMediaElement = useCallback((): HTMLMediaElement | null => {
@@ -293,6 +295,35 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
   storyEpisodesRef.current = storyEpisodes;
   const currentIdxRef = useRef<number>(currentIdx);
   currentIdxRef.current = currentIdx;
+
+  // Silently prefetch signed playback URL for the upcoming episode & alternate format
+  useEffect(() => {
+    if (!currentStory || !currentEpisode) return;
+    const formats = getEpisodeFormats(currentEpisode);
+    if (formats.canSwitch) {
+      const altRef = activeFormat === 'video' ? formats.audioRef : formats.videoRef;
+      if (altRef) {
+        void prefetchMediaPlaybackUrl(altRef, profile, currentEpisode);
+      }
+    }
+    const nextEp = currentIdx >= 0 ? storyEpisodes[currentIdx + 1] : null;
+    if (nextEp) {
+      const access = canAccessEpisode(profile, nextEp, {
+        story: currentStory,
+        episodeUnlocks,
+        dailyUnlocks,
+        economySettings,
+      });
+      if (access.allowed) {
+        const nextFormats = getEpisodeFormats(nextEp);
+        const preferredRef =
+          activeFormat === 'video' && nextFormats.videoRef
+            ? nextFormats.videoRef
+            : nextFormats.audioRef ?? nextEp.mediaRef;
+        void prefetchMediaPlaybackUrl(preferredRef, profile, nextEp);
+      }
+    }
+  }, [currentStory, currentEpisode, currentIdx, storyEpisodes, activeFormat, profile, episodeUnlocks, dailyUnlocks, economySettings]);
 
   const persistProgress = useCallback(
     (posSec: number, durSec: number, completed = false) => {
@@ -459,6 +490,10 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
           setErrorMessage(MEDIA_UNAVAILABLE_MESSAGE);
         }
         return;
+      }
+
+      if (isRefreshRetry) {
+        invalidatePlaybackUrlCache(episode.id, targetFormat);
       }
 
       const provider = getMediaProvider(mediaRef.provider);

@@ -17,8 +17,14 @@ import {
 import { EpisodeEngagementSheet } from '../components/EpisodeEngagementSheet';
 import { EpisodeUnlockModal } from '../components/EpisodeUnlockModal';
 import { FreeDemoReelsSection } from '../components/FreeDemoReelsSection';
+import {
+  LIKE_3D_DURATION_MS,
+  LikeHeart3DBurst,
+  preloadLike3DLayers,
+} from '../components/LikeHeart3DBurst';
 import { StoryArtwork } from '../components/StoryArtwork';
 import { StoryConstellation } from '../components/StoryConstellation';
+import { StoryStarRating } from '../components/StoryStarRating';
 import { useAudioPlayer } from '../hooks/useAudioPlayer';
 import { useAppData } from '../hooks/useAuthAndActivity';
 import { useLanguage } from '../hooks/useLanguage';
@@ -29,11 +35,23 @@ import {
   getRemainingDailyUnlocks,
   resolveEffectiveEpisodePrice,
 } from '../services/access/episodeAccess';
+import {
+  cacheCreatorFollowerCount,
+  fetchStorySocialSnapshot,
+  submitStoryStarRating,
+  subscribeStorySocialRealtime,
+} from '../services/engagement/socialMetricsService';
 import { getEpisodeFormats } from '../services/interactive/storyGraph';
+import { prefetchMediaPlaybackUrl } from '../services/media';
 import {
   isEpisodeMediaUnavailable,
   MEDIA_UNAVAILABLE_SHORT,
 } from '../utils/mediaAvailability';
+import {
+  applyOptimisticStarRating,
+  formatFollowerCount,
+  type StoryRatingSummary,
+} from '../utils/socialMetrics';
 import type { Episode } from '../types';
 
 export const StoryDetailsPage: React.FC = () => {
@@ -41,6 +59,7 @@ export const StoryDetailsPage: React.FC = () => {
   const [searchParams, setSearchParams] = useSearchParams();
   const { lang, t } = useLanguage();
   const {
+    authUser,
     profile,
     categories,
     creators,
@@ -51,6 +70,7 @@ export const StoryDetailsPage: React.FC = () => {
     dailyUnlocks,
     userChoices,
     wallet,
+    walletLoading,
     episodeUnlocks,
     economySettings,
     toggleBookmark,
@@ -101,10 +121,153 @@ export const StoryDetailsPage: React.FC = () => {
     [dailyUnlocks, economySettings]
   );
 
+  // Live 1–5 star rating & creator follower count (synced in real time)
+  const [liveRating, setLiveRating] = useState<StoryRatingSummary>({
+    average: 0,
+    count: 0,
+    userStars: null,
+  });
+  const [liveFollowersCount, setLiveFollowersCount] = useState<number>(
+    creator?.followersCount ?? 0
+  );
+  const [ratingBusy, setRatingBusy] = useState(false);
+  const [likeBurstKey, setLikeBurstKey] = useState<number | null>(null);
+
+  useEffect(() => {
+    preloadLike3DLayers();
+  }, []);
+
+  useEffect(() => {
+    if (!likeBurstKey) return;
+    const timer = window.setTimeout(() => setLikeBurstKey(null), LIKE_3D_DURATION_MS + 60);
+    return () => window.clearTimeout(timer);
+  }, [likeBurstKey]);
+
+  useEffect(() => {
+    if (!story) return;
+    let active = true;
+    const baseFollowers = creator?.followersCount ?? 0;
+    setLiveFollowersCount(baseFollowers);
+
+    const refreshSocial = () => {
+      void fetchStorySocialSnapshot(
+        story.id,
+        story.creatorId,
+        profile?.uid ?? null,
+        baseFollowers
+      ).then((snap) => {
+        if (!active) return;
+        setLiveRating(snap.rating);
+        setLiveFollowersCount(snap.followersCount);
+      });
+    };
+
+    refreshSocial();
+    const unsub = subscribeStorySocialRealtime(story.id, story.creatorId, refreshSocial);
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, [story?.id, story?.creatorId, creator?.followersCount, profile?.uid]);
+
+  const handleRateStory = async (stars: number | null) => {
+    if (!story) return;
+    if (!profile?.uid) {
+      setFeedbackMsg({
+        type: 'warn',
+        text:
+          lang === 'hi'
+            ? 'रेटिंग देने के लिए कृपया पहले साइन इन करें।'
+            : 'Please sign in to rate this story.',
+      });
+      return;
+    }
+    const prev = liveRating;
+    setLiveRating(applyOptimisticStarRating(prev, stars));
+    setRatingBusy(true);
+    const res = await submitStoryStarRating(story.id, profile.uid, stars);
+    setRatingBusy(false);
+    if (res.error) {
+      setLiveRating(prev);
+      setFeedbackMsg({ type: 'warn', text: res.error });
+    } else if (stars !== null) {
+      setFeedbackMsg({
+        type: 'info',
+        text:
+          lang === 'hi'
+            ? `आपकी ${stars}/5 स्टार रेटिंग सेव हो गई।`
+            : `Your ${stars}/5 star rating has been saved.`,
+      });
+    }
+  };
+
+  const isOwnChannel = Boolean(
+    story &&
+      profile?.uid &&
+      ((creator?.ownerUid && creator.ownerUid === profile.uid) ||
+        (story.creatorOwnerUid && story.creatorOwnerUid === profile.uid))
+  );
+
+  const handleToggleCreatorFollow = async () => {
+    if (!story) return;
+    if (isOwnChannel) {
+      setFeedbackMsg({
+        type: 'info',
+        text:
+          lang === 'hi'
+            ? 'आप अपने खुद के चैनल को फ़ॉलो नहीं कर सकते।'
+            : 'You cannot follow your own channel.',
+      });
+      return;
+    }
+    if (!profile?.uid) {
+      setFeedbackMsg({
+        type: 'warn',
+        text:
+          lang === 'hi'
+            ? 'फ़ॉलो करने के लिए कृपया पहले साइन इन करें।'
+            : 'Please sign in to follow this creator.',
+      });
+      return;
+    }
+    const wasFollowing = isBookmarked('creator_follow', story.creatorId);
+    const optimisticNext = Math.max(0, liveFollowersCount + (wasFollowing ? -1 : 1));
+    setLiveFollowersCount(optimisticNext);
+    cacheCreatorFollowerCount(story.creatorId, optimisticNext);
+    const nextActive = await toggleBookmark('creator_follow', story.creatorId);
+    if (nextActive === wasFollowing) {
+      setLiveFollowersCount(liveFollowersCount);
+      cacheCreatorFollowerCount(story.creatorId, liveFollowersCount);
+    }
+  };
+
+  // Prefetch signed playback URL for the primary target episode on open
+  useEffect(() => {
+    if (!story || storyEpisodes.length === 0) return;
+    const target =
+      (latestStoryProgress &&
+        storyEpisodes.find((e) => e.id === latestStoryProgress.episodeId)) ||
+      storyEpisodes[0];
+    if (!target || isEpisodeMediaUnavailable(target)) return;
+    const access = canAccessEpisode(profile, target, {
+      story,
+      episodeUnlocks,
+      dailyUnlocks,
+      economySettings,
+    });
+    if (!access.allowed) return;
+    const formats = getEpisodeFormats(target);
+    void prefetchMediaPlaybackUrl(formats.audioRef ?? target.mediaRef, profile, target);
+    if (formats.videoRef) {
+      void prefetchMediaPlaybackUrl(formats.videoRef, profile, target);
+    }
+  }, [story, storyEpisodes, latestStoryProgress, profile, episodeUnlocks, dailyUnlocks, economySettings]);
+
   // Auto-open the Star Unlock modal (or play if already unlocked) when routed via ?unlock=<episodeId>
   const requestedUnlockEpId = searchParams.get('unlock');
   useEffect(() => {
     if (!requestedUnlockEpId || !story || storyEpisodes.length === 0) return;
+    if (authUser && walletLoading) return;
     const target = storyEpisodes.find((e) => e.id === requestedUnlockEpId);
     const nextParams = new URLSearchParams(searchParams);
     nextParams.delete('unlock');
@@ -126,6 +289,8 @@ export const StoryDetailsPage: React.FC = () => {
     requestedUnlockEpId,
     story,
     storyEpisodes,
+    authUser,
+    walletLoading,
     profile,
     episodeUnlocks,
     dailyUnlocks,
@@ -134,6 +299,22 @@ export const StoryDetailsPage: React.FC = () => {
     searchParams,
     setSearchParams,
   ]);
+
+  // If the unlock modal is open and hydrated unlocks confirm the episode is already owned, play immediately
+  useEffect(() => {
+    if (!unlockModalEpisode || !story) return;
+    const access = canAccessEpisode(profile, unlockModalEpisode, {
+      story,
+      episodeUnlocks,
+      dailyUnlocks,
+      economySettings,
+    });
+    if (access.allowed) {
+      const target = unlockModalEpisode;
+      setUnlockModalEpisode(null);
+      void playEpisode(story, target);
+    }
+  }, [unlockModalEpisode, story, profile, episodeUnlocks, dailyUnlocks, economySettings, playEpisode]);
 
   if (catalogLoading && !story) {
     return (
@@ -211,6 +392,10 @@ export const StoryDetailsPage: React.FC = () => {
       return;
     }
 
+    if (authUser && walletLoading) {
+      return;
+    }
+
     // Paid locked episode — open transparent Coin Unlock dialog
     setUnlockModalEpisode(ep);
   };
@@ -254,11 +439,21 @@ export const StoryDetailsPage: React.FC = () => {
             <span className="text-[#A39E93]">{langLabel}</span>
             <span aria-hidden="true" className="text-[#9B968B]">·</span>
             <span className="text-[#A39E93]">
-              {story.episodeCount} {t('common.episodes')}
+              {story.episodeCount}{' '}
+              {lang === 'hi'
+                ? t('common.episodes')
+                : story.episodeCount === 1
+                  ? 'Episode'
+                  : 'Episodes'}
             </span>
             <span aria-hidden="true" className="text-[#9B968B]">·</span>
             <span className="text-[#A39E93]">
-              ★ {story.rating.toFixed(1)} ({formatPlayCount(story.totalPlays)} {t('common.plays')})
+              {liveRating.count > 0 ? (
+                <>★ {liveRating.average.toFixed(1)} ({liveRating.count})</>
+              ) : (
+                <span>{lang === 'hi' ? 'नया' : 'New'}</span>
+              )}
+              {story.totalPlays > 0 ? ` · ${formatPlayCount(story.totalPlays)} ${t('common.plays')}` : ''}
             </span>
           </div>
 
@@ -266,32 +461,41 @@ export const StoryDetailsPage: React.FC = () => {
             {title}
           </h1>
 
-          {/* Creator Row with Follow toggle */}
+          {/* Creator Row with Live Follow toggle */}
           <div className="flex flex-wrap items-center justify-between gap-4 py-3 border-y border-white/[0.08]">
             <div>
               <p className="text-sm font-semibold text-[#F5F3EE]">{story.creatorName}</p>
-              <p className="text-xs text-[#9B968B]">
-                {creator?.handle ?? '@dhruvtales'} ·{' '}
-                {creator ? formatPlayCount(creator.followersCount) : '10K'} followers
+              <p className="text-xs text-[#9B968B] tabular-nums" data-testid="creator-live-followers">
+                {creator?.handle ?? '@dhruvtales'} · {formatFollowerCount(liveFollowersCount, lang === 'hi' ? 'hi' : 'en')}
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => void toggleBookmark('creator_follow', story.creatorId)}
-              aria-pressed={followingCreator}
-              className={`min-h-[44px] px-4 rounded-xl text-xs font-semibold inline-flex items-center gap-2 transition-colors whitespace-nowrap ${
-                followingCreator
-                  ? 'bg-[#25252E] text-[#F5F3EE] border border-[#E5A93C]/40'
-                  : 'bg-[#141418] text-[#F5F3EE] border border-white/15 hover:border-[#E5A93C]/50'
-              }`}
-            >
-              {followingCreator ? (
-                <UserCheck className="w-4 h-4 text-[#E5A93C]" aria-hidden="true" />
-              ) : (
-                <UserPlus className="w-4 h-4" aria-hidden="true" />
-              )}
-              {followingCreator ? t('story.followingCreator') : t('story.followCreator')}
-            </button>
+            {isOwnChannel ? (
+              <span
+                data-testid="creator-own-channel-label"
+                className="min-h-[40px] px-4 rounded-xl text-xs font-medium inline-flex items-center border border-white/10 bg-[#141418] text-[#A39E93] whitespace-nowrap"
+              >
+                {lang === 'hi' ? 'आपका चैनल' : 'Your Channel'}
+              </span>
+            ) : (
+              <button
+                type="button"
+                onClick={() => void handleToggleCreatorFollow()}
+                aria-pressed={followingCreator}
+                data-testid="creator-follow-btn"
+                className={`min-h-[44px] px-4 rounded-xl text-xs font-semibold inline-flex items-center gap-2 transition-colors whitespace-nowrap ${
+                  followingCreator
+                    ? 'bg-[#25252E] text-[#F5F3EE] border border-[#E5A93C]/40'
+                    : 'bg-[#141418] text-[#F5F3EE] border border-white/15 hover:border-[#E5A93C]/50'
+                }`}
+              >
+                {followingCreator ? (
+                  <UserCheck className="w-4 h-4 text-[#E5A93C]" aria-hidden="true" />
+                ) : (
+                  <UserPlus className="w-4 h-4" aria-hidden="true" />
+                )}
+                {followingCreator ? t('story.followingCreator') : t('story.followCreator')}
+              </button>
+            )}
           </div>
 
           {/* Primary Actions */}
@@ -337,21 +541,36 @@ export const StoryDetailsPage: React.FC = () => {
 
             <button
               type="button"
-              onClick={() => void toggleBookmark('story_favorite', story.id)}
+              data-testid="story-favorite-btn"
+              onClick={() => {
+                if (!favorited) setLikeBurstKey(Date.now());
+                void toggleBookmark('story_favorite', story.id);
+              }}
               aria-pressed={favorited}
-              className={`min-h-[46px] px-4 rounded-xl text-xs font-medium inline-flex items-center gap-2 border transition-colors whitespace-nowrap ${
+              className={`relative overflow-visible min-h-[46px] px-4 rounded-xl text-xs font-medium inline-flex items-center gap-2 border transition-colors whitespace-nowrap ${
                 favorited
                   ? 'bg-rose-500/15 border-rose-400/40 text-rose-300'
                   : 'bg-[#141418] border-white/15 text-[#F5F3EE] hover:border-white/30'
               }`}
             >
+              {likeBurstKey && (
+                <LikeHeart3DBurst burstKey={likeBurstKey} size={170} centered />
+              )}
               <Heart
-                className={`w-4 h-4 ${favorited ? 'fill-current' : ''}`}
+                className={`w-4 h-4 ${favorited ? 'fill-current' : ''} ${likeBurstKey ? 'dt-like-btn-pop' : ''}`}
                 aria-hidden="true"
               />
               {favorited ? t('story.favorited') : t('story.favorite')}
             </button>
           </div>
+
+          {/* Live 1–5 Star Rating */}
+          <StoryStarRating
+            rating={liveRating}
+            lang={lang === 'hi' ? 'hi' : 'en'}
+            disabled={ratingBusy}
+            onRate={(stars) => void handleRateStory(stars)}
+          />
 
           {/* Synopsis */}
           <div className="space-y-2 pt-2">
@@ -457,6 +676,14 @@ export const StoryDetailsPage: React.FC = () => {
             return (
               <div
                 key={ep.id}
+                onMouseEnter={() => {
+                  if (access.allowed && !epUnavailable) {
+                    void prefetchMediaPlaybackUrl(epFormats.audioRef ?? ep.mediaRef, profile, ep);
+                    if (epFormats.videoRef) {
+                      void prefetchMediaPlaybackUrl(epFormats.videoRef, profile, ep);
+                    }
+                  }
+                }}
                 className={`p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 transition-colors ${
                   isActive ? 'bg-[#1C1C22]' : 'hover:bg-white/[0.02]'
                 }`}
@@ -604,6 +831,13 @@ export const StoryDetailsPage: React.FC = () => {
                         </>
                       )}
                     </button>
+                  ) : authUser && walletLoading && effectivePrice > 0 ? (
+                    <span
+                      data-testid={`episode-checking-btn-${ep.episodeNumber}`}
+                      className="min-h-[44px] px-4 rounded-xl bg-[#1C1C22] border border-white/10 text-[#A39E93] text-xs font-medium inline-flex items-center whitespace-nowrap"
+                    >
+                      {lang === 'hi' ? 'जाँच हो रही है…' : 'Checking…'}
+                    </span>
                   ) : (
                     <button
                       type="button"

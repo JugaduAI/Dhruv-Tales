@@ -4,6 +4,10 @@ import type { AdminSessionActionType, AuditActionType } from '../../src/types/in
 import { requireAdmin, sendAuthErrorResponse, writeAuditLog } from '../_lib/auth.js';
 import { applyCorsHeaders } from '../_lib/cors.js';
 import { isValidUuid } from '../_lib/dbMappers.js';
+import {
+  getServerRoleRank,
+  resolveServerRoleTier,
+} from '../_lib/sessionPresenceCore.js';
 
 const ALLOWED_ACTIONS = new Set<AdminSessionActionType>([
   'ban',
@@ -66,17 +70,42 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
       return;
     }
 
-    const { data: targetProfile, error: targetErr } = await supabase
-      .from('profiles')
-      .select('*')
-      .eq('id', targetUid)
-      .maybeSingle();
+    const [{ data: targetProfile, error: targetErr }, { data: settingsRow }] = await Promise.all([
+      supabase.from('profiles').select('*').eq('id', targetUid).maybeSingle(),
+      supabase.from('site_settings').select('branding').eq('id', 'main').maybeSingle(),
+    ]);
 
     if (targetErr) {
       throw new Error(targetErr.message);
     }
     if (!targetProfile) {
       res.status(404).json({ code: 'user_not_found', error: 'User profile not found.' });
+      return;
+    }
+
+    const branding =
+      settingsRow?.branding && typeof settingsRow.branding === 'object'
+        ? (settingsRow.branding as Record<string, unknown>)
+        : null;
+    const roleDirectory =
+      branding?.roleDirectory && typeof branding.roleDirectory === 'object'
+        ? (branding.roleDirectory as Record<string, unknown>)
+        : null;
+    const actorTier = resolveServerRoleTier({
+      uid: auth.uid,
+      dbRole: auth.profile.role,
+      roleDirectory,
+    });
+    const targetTier = resolveServerRoleTier({
+      uid: targetUid,
+      dbRole: String(targetProfile.role ?? 'listener'),
+      roleDirectory,
+    });
+    if (targetUid !== auth.uid && getServerRoleRank(actorTier) <= getServerRoleRank(targetTier)) {
+      res.status(403).json({
+        code: 'forbidden_hierarchy',
+        error: 'You cannot moderate a user with an equal or higher role.',
+      });
       return;
     }
 
