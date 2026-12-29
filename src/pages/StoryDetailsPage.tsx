@@ -46,7 +46,7 @@ import {
   subscribeStorySocialRealtime,
 } from '../services/engagement/socialMetricsService';
 import { getEpisodeFormats } from '../services/interactive/storyGraph';
-import { prefetchMediaPlaybackUrl } from '../services/media';
+import { prefetchMediaPlaybackUrl, selectPrimaryPlaybackRef } from '../services/media';
 import {
   computeEpisodePageForNumber,
   DEFAULT_EPISODES_PAGE_SIZE,
@@ -77,6 +77,7 @@ export const StoryDetailsPage: React.FC = () => {
   const {
     authUser,
     profile,
+    preferredFormat,
     categories,
     creators,
     stories,
@@ -443,7 +444,7 @@ export const StoryDetailsPage: React.FC = () => {
     );
   }, [latestStoryProgress, mergedStoryEpisodes, pagedEpisodes, resumedTargetEp, story]);
 
-  // Prefetch signed playback URL for the primary target episode on open
+  // Prefetch signed playback URL ONLY for the single preferred format of the primary target episode
   useEffect(() => {
     if (!story || !primaryTargetEp) return;
     if (isEpisodeMediaUnavailable(primaryTargetEp)) return;
@@ -455,11 +456,16 @@ export const StoryDetailsPage: React.FC = () => {
     });
     if (!access.allowed) return;
     const formats = getEpisodeFormats(primaryTargetEp);
-    void prefetchMediaPlaybackUrl(formats.audioRef ?? primaryTargetEp.mediaRef, profile, primaryTargetEp);
-    if (formats.videoRef) {
-      void prefetchMediaPlaybackUrl(formats.videoRef, profile, primaryTargetEp);
-    }
-  }, [story, primaryTargetEp, profile, episodeUnlocks, dailyUnlocks, economySettings]);
+    const primaryRef = selectPrimaryPlaybackRef(formats, preferredFormat, primaryTargetEp.mediaRef);
+    if (!primaryRef) return;
+    const controller = new AbortController();
+    void prefetchMediaPlaybackUrl(primaryRef, profile, primaryTargetEp, {
+      signal: controller.signal,
+    });
+    return () => {
+      controller.abort();
+    };
+  }, [story, primaryTargetEp, profile, preferredFormat, episodeUnlocks, dailyUnlocks, economySettings]);
 
   // Auto-open the Star Unlock modal (or play if already unlocked) when routed via ?unlock=<episodeId>
   const requestedUnlockEpId = searchParams.get('unlock');
@@ -944,14 +950,6 @@ export const StoryDetailsPage: React.FC = () => {
             return (
               <div
                 key={ep.id}
-                onMouseEnter={() => {
-                  if (access.allowed && !epUnavailable) {
-                    void prefetchMediaPlaybackUrl(epFormats.audioRef ?? ep.mediaRef, profile, ep);
-                    if (epFormats.videoRef) {
-                      void prefetchMediaPlaybackUrl(epFormats.videoRef, profile, ep);
-                    }
-                  }
-                }}
                 className={`p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 transition-colors ${
                   isActive ? 'bg-[#1C1C22]' : 'hover:bg-white/[0.02]'
                 }`}

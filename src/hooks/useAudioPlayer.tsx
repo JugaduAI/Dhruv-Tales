@@ -23,9 +23,13 @@ import {
   shouldTriggerChoicePoint,
 } from '../services/interactive/storyGraph';
 import {
+  classifyProviderCategory,
   getMediaProvider,
   invalidatePlaybackUrlCache,
+  mediaDiagnostics,
+  PlaybackAuthError,
   prefetchMediaPlaybackUrl,
+  selectPrimaryPlaybackRef,
   type MediaPlaybackResolution,
 } from '../services/media';
 import {
@@ -169,6 +173,11 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
   const errorRefreshAttemptsRef = useRef<number>(0);
   const fallbackCandidatesRef = useRef<string[]>([]);
   const candidateIdxRef = useRef<number>(0);
+  const playbackLoadSeqRef = useRef<number>(0);
+  const playbackAbortRef = useRef<AbortController | null>(null);
+  const lastLoadStartMsRef = useRef<number | null>(null);
+  const prefetchedNextForEpIdRef = useRef<string | null>(null);
+  const nextPrefetchAbortRef = useRef<AbortController | null>(null);
 
   const [currentStory, setCurrentStory] = useState<Story | null>(null);
   const [currentEpisode, setCurrentEpisode] = useState<Episode | null>(null);
@@ -250,10 +259,10 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
     };
   }, []);
 
-  // Lazy-initialize single HTMLAudioElement instance with instant buffer preload
+  // Lazy-initialize single HTMLAudioElement instance with metadata preload (no eager full download)
   if (!audioElRef.current && typeof Audio !== 'undefined') {
     audioElRef.current = new Audio();
-    audioElRef.current.preload = 'auto';
+    audioElRef.current.preload = 'metadata';
   }
 
   const getActiveMediaElement = useCallback((): HTMLMediaElement | null => {
@@ -379,17 +388,20 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
     [upsertEpisodes]
   );
 
-  // Silently prefetch signed playback URL (and metadata across page boundary) for the upcoming episode & alternate format
+  // Prefetch next episode ONLY once playback is near the end (<= 30s left or >= 85% progress)
+  // for the single active format. Alternate format is never eagerly prefetched.
+  const isNearEpisodeEnd =
+    isPlaying &&
+    duration > 0 &&
+    (duration - currentTime <= 30 || currentTime / duration >= 0.85);
+
   useEffect(() => {
-    if (!currentStory || !currentEpisode) return;
+    if (!currentStory || !currentEpisode || !isNearEpisodeEnd) return;
+    if (prefetchedNextForEpIdRef.current === currentEpisode.id) return;
     let active = true;
-    const formats = getEpisodeFormats(currentEpisode);
-    if (formats.canSwitch) {
-      const altRef = activeFormat === 'video' ? formats.audioRef : formats.videoRef;
-      if (altRef) {
-        void prefetchMediaPlaybackUrl(altRef, profile, currentEpisode);
-      }
-    }
+    const controller = new AbortController();
+    nextPrefetchAbortRef.current?.abort();
+    nextPrefetchAbortRef.current = controller;
 
     const prefetchNext = async () => {
       const nextEp =
@@ -397,28 +409,36 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
         (nextTarget.hasTarget
           ? await resolveAndLoadAdjacentEpisode(currentStory, currentEpisode, 'next')
           : null);
-      if (!active || !nextEp) return;
+      if (!active || controller.signal.aborted || !nextEp) return;
+      if (isMediaRefUnavailable(nextEp.mediaRef) && !nextEp.audioRef && !nextEp.videoMediaRef) {
+        return;
+      }
       const access = canAccessEpisode(profile, nextEp, {
         story: currentStory,
         episodeUnlocks,
         dailyUnlocks,
         economySettings,
       });
-      if (access.allowed) {
-        const nextFormats = getEpisodeFormats(nextEp);
-        const preferredRef =
-          activeFormat === 'video' && nextFormats.videoRef
-            ? nextFormats.videoRef
-            : nextFormats.audioRef ?? nextEp.mediaRef;
-        void prefetchMediaPlaybackUrl(preferredRef, profile, nextEp);
-      }
+      if (!access.allowed) return;
+      const nextFormats = getEpisodeFormats(nextEp);
+      const preferredRef = selectPrimaryPlaybackRef(nextFormats, activeFormat, nextEp.mediaRef);
+      if (!preferredRef) return;
+      prefetchedNextForEpIdRef.current = currentEpisode.id;
+      void prefetchMediaPlaybackUrl(preferredRef, profile, nextEp, {
+        signal: controller.signal,
+      });
     };
 
     void prefetchNext();
     return () => {
       active = false;
+      controller.abort();
+      if (nextPrefetchAbortRef.current === controller) {
+        nextPrefetchAbortRef.current = null;
+      }
     };
   }, [
+    isNearEpisodeEnd,
     currentStory,
     currentEpisode,
     nextTarget.episode,
@@ -595,11 +615,19 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
       initialDurationSec?: number,
       isRefreshRetry = false
     ) => {
+      // Cancel any superseded in-flight playback authorization request
+      const loadSeq = playbackLoadSeqRef.current + 1;
+      playbackLoadSeqRef.current = loadSeq;
+      playbackAbortRef.current?.abort();
+      const abortController = new AbortController();
+      playbackAbortRef.current = abortController;
+      if (!isRefreshRetry) {
+        prefetchedNextForEpIdRef.current = null;
+      }
+      lastLoadStartMsRef.current = typeof performance !== 'undefined' ? performance.now() : Date.now();
+
       const formats = getEpisodeFormats(episode);
-      const mediaRef =
-        targetFormat === 'video' && formats.videoRef
-          ? formats.videoRef
-          : formats.audioRef ?? episode.mediaRef;
+      const mediaRef = selectPrimaryPlaybackRef(formats, targetFormat, episode.mediaRef) ?? episode.mediaRef;
 
       setIsLoadingMedia(true);
       setErrorMessage(null);
@@ -631,10 +659,61 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
 
       if (isRefreshRetry) {
         invalidatePlaybackUrlCache(episode.id, targetFormat);
+        mediaDiagnostics.recordRetry(targetFormat, 'other');
       }
 
       const provider = getMediaProvider(mediaRef.provider);
-      const resolution = await provider.getPlaybackUrl(mediaRef, profile, episode);
+      let resolution: MediaPlaybackResolution;
+      try {
+        resolution =
+          mediaRef.provider === 's3'
+            ? await (provider as {
+                getPlaybackUrl: (
+                  ref: typeof mediaRef,
+                  u: typeof profile,
+                  ep?: Episode,
+                  opts?: { forceRefresh?: boolean; signal?: AbortSignal }
+                ) => Promise<MediaPlaybackResolution>;
+              }).getPlaybackUrl(mediaRef, profile, episode, {
+                forceRefresh: isRefreshRetry,
+                signal: abortController.signal,
+              })
+            : await provider.getPlaybackUrl(mediaRef, profile, episode);
+      } catch (err) {
+        if (
+          playbackLoadSeqRef.current !== loadSeq ||
+          abortController.signal.aborted ||
+          (err instanceof PlaybackAuthError && err.code === 'aborted')
+        ) {
+          return;
+        }
+        setIsLoadingMedia(false);
+        setIsPlaying(false);
+        const message =
+          err instanceof PlaybackAuthError && err.code === 'missing'
+            ? MEDIA_UNAVAILABLE_MESSAGE
+            : err instanceof Error
+              ? err.message
+              : 'Unable to load this episode right now.';
+        if (targetFormat === 'video') {
+          setVideoError(message);
+        } else {
+          setErrorMessage(message);
+        }
+        if (isRefreshRetry) {
+          throw err;
+        }
+        return;
+      }
+
+      // Discard stale async responses if user switched episode/format while authorizing
+      if (playbackLoadSeqRef.current !== loadSeq || abortController.signal.aborted) {
+        return;
+      }
+      if (playbackAbortRef.current === abortController) {
+        playbackAbortRef.current = null;
+      }
+
       setMediaResolution(resolution);
       mediaResolutionRef.current = resolution;
       mediaExpiresAtRef.current = resolution.expiresAt ?? null;
@@ -769,7 +848,17 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
         );
         return true;
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Unable to refresh media authorization.';
+        if (err instanceof PlaybackAuthError && err.code === 'aborted') {
+          return false;
+        }
+        const msg =
+          err instanceof PlaybackAuthError && err.code === 'missing'
+            ? MEDIA_UNAVAILABLE_MESSAGE
+            : err instanceof Error
+              ? err.message
+              : 'Unable to refresh media authorization.';
+        setIsLoadingMedia(false);
+        setIsPlaying(false);
         if (format === 'video') {
           setVideoError(msg);
         } else {
@@ -1344,6 +1433,18 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
       const onLoadedMetadata = () => {
         if (!isCurrentFormat()) return;
         errorRefreshAttemptsRef.current = 0;
+        if (lastLoadStartMsRef.current !== null) {
+          const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+          mediaDiagnostics.recordStartup(
+            now - lastLoadStartMsRef.current,
+            format,
+            classifyProviderCategory({
+              url: mediaResolutionRef.current?.url,
+              provider: mediaResolutionRef.current?.provider,
+            })
+          );
+          lastLoadStartMsRef.current = null;
+        }
         if (Number.isFinite(el.duration) && el.duration > 0) {
           setDuration(el.duration);
           durationRef.current = el.duration;
@@ -1460,13 +1561,15 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
       const onError = () => {
         if (!isCurrentFormat()) return;
 
-        // If a short-lived server-signed stream/proxy token expired mid-playback, transparently re-authorize once
+        // If a short-lived signed CDN or proxy URL expired mid-playback, transparently re-authorize once
         const currentSrc = el.getAttribute('src') ?? el.src ?? '';
-        const isSignedProxyUrl =
-          currentSrc.includes('/api/storage/stream') || currentSrc.includes('/api/media/proxy');
+        const isSignedStreamUrl =
+          currentSrc.includes('/api/storage/stream') ||
+          currentSrc.includes('/api/media/proxy') ||
+          mediaResolutionRef.current?.isProductionProtected === true;
         const likelyTokenExpiry = isSignedUrlExpiringSoon(60_000) || el.readyState >= 1;
         if (
-          isSignedProxyUrl &&
+          isSignedStreamUrl &&
           likelyTokenExpiry &&
           !isRefreshingSignedUrlRef.current &&
           errorRefreshAttemptsRef.current < 1 &&

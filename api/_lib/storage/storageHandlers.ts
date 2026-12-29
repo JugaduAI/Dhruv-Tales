@@ -80,6 +80,22 @@ const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder();
 const STREAM_TOKEN_TTL_SEC = 5 * 60; // 5 minutes for proxy fallback tokens
 
+// Explicit column projections for playback authorization (avoid wildcard select=*)
+const EPISODE_AUTH_COLUMNS =
+  'id,story_id,creator_owner_uid,price_stars,media_ref,audio_ref,video_media_ref,is_deleted';
+const STORY_AUTH_COLUMNS =
+  'id,price_override_coins,is_deleted';
+const ECONOMY_AUTH_COLUMNS =
+  'id,daily_free_enabled,daily_free_limit';
+const UNLOCK_AUTH_COLUMNS =
+  'id,user_id,episode_id,story_id';
+const DAILY_UNLOCK_AUTH_COLUMNS =
+  'id,user_id,episode_id,story_id,unlock_date';
+const PROFILE_AUTH_COLUMNS =
+  'id,email,display_name,user_code,role,is_disabled,banned,ban_reason,preferred_language,preferred_format';
+const SESSION_AUTH_COLUMNS =
+  'user_id,session_id,device_info,updated_at';
+
 function jsonResp(body: unknown, status: number, cors: Record<string, string>): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -255,8 +271,14 @@ async function verifyBearerUser(
   }
 
   const [profiles, sessions] = await Promise.all([
-    supaGetJson<DbRow[]>(supa, `profiles?id=eq.${encodeURIComponent(authUser.id)}&select=*`),
-    supaGetJson<DbRow[]>(supa, `sessions?user_id=eq.${encodeURIComponent(authUser.id)}&select=*`),
+    supaGetJson<DbRow[]>(
+      supa,
+      `profiles?id=eq.${encodeURIComponent(authUser.id)}&select=${PROFILE_AUTH_COLUMNS}`
+    ),
+    supaGetJson<DbRow[]>(
+      supa,
+      `sessions?user_id=eq.${encodeURIComponent(authUser.id)}&select=${SESSION_AUTH_COLUMNS}`
+    ),
   ]);
 
   const profileRow = profiles?.[0];
@@ -884,8 +906,14 @@ export async function handleStorageApiRequest(
       }
 
       const [epRows, econRows] = await Promise.all([
-        supaGetJson<DbRow[]>(supa, `episodes?id=eq.${encodeURIComponent(episodeId)}&select=*`),
-        supaGetJson<DbRow[]>(supa, `economy_settings?id=eq.economy&select=*`),
+        supaGetJson<DbRow[]>(
+          supa,
+          `episodes?id=eq.${encodeURIComponent(episodeId)}&select=${EPISODE_AUTH_COLUMNS}`
+        ),
+        supaGetJson<DbRow[]>(
+          supa,
+          `economy_settings?id=eq.economy&select=${ECONOMY_AUTH_COLUMNS}`
+        ),
       ]);
       const epRow = epRows?.[0];
       if (!epRow || epRow.is_deleted === true) {
@@ -895,7 +923,10 @@ export async function handleStorageApiRequest(
       const episode = mapEpisodeRow(epRow);
       const economySettings = mapEconomySettingsRow(econRows?.[0] ?? null);
       const storyRows = episode.storyId
-        ? await supaGetJson<DbRow[]>(supa, `stories?id=eq.${encodeURIComponent(episode.storyId)}&select=*`)
+        ? await supaGetJson<DbRow[]>(
+            supa,
+            `stories?id=eq.${encodeURIComponent(episode.storyId)}&select=${STORY_AUTH_COLUMNS}`
+          )
         : null;
       const storyRow = storyRows?.[0];
       if (storyRow && storyRow.is_deleted === true) {
@@ -913,32 +944,42 @@ export async function handleStorageApiRequest(
       }
 
       const effectivePrice = resolveEffectiveEpisodePrice(episode, story);
+      const userProfile = authRes.user?.profile ?? null;
+      const isPrivilegedBypass = Boolean(
+        userProfile &&
+          !userProfile.isDisabled &&
+          !userProfile.banned &&
+          (userProfile.role === 'admin' || userProfile.uid === episode.creatorOwnerUid)
+      );
+
       let episodeUnlocks: ReturnType<typeof mapUnlockRow>[] = [];
       let dailyUnlocks: ReturnType<typeof mapDailyUnlockRow>[] = [];
 
-      if (authRes.user) {
+      // Skip redundant entitlement lookups when episode is free or caller is active admin/owner
+      if (effectivePrice > 0 && !isPrivilegedBypass) {
+        if (!authRes.user) {
+          return jsonResp(
+            {
+              code: 'unauthenticated',
+              priceCoins: effectivePrice,
+              error: 'Sign in and unlock this episode with stars to play it.',
+            },
+            401,
+            cors
+          );
+        }
         const [unlockRows, dailyRows] = await Promise.all([
           supaGetJson<DbRow[]>(
             supa,
-            `unlocks?user_id=eq.${encodeURIComponent(authRes.user.uid)}&episode_id=eq.${encodeURIComponent(episode.id)}&select=*`
+            `unlocks?user_id=eq.${encodeURIComponent(authRes.user.uid)}&episode_id=eq.${encodeURIComponent(episode.id)}&select=${UNLOCK_AUTH_COLUMNS}`
           ),
           supaGetJson<DbRow[]>(
             supa,
-            `daily_unlocks?user_id=eq.${encodeURIComponent(authRes.user.uid)}&select=*`
+            `daily_unlocks?user_id=eq.${encodeURIComponent(authRes.user.uid)}&select=${DAILY_UNLOCK_AUTH_COLUMNS}`
           ),
         ]);
         episodeUnlocks = (unlockRows ?? []).map(mapUnlockRow);
         dailyUnlocks = (dailyRows ?? []).map(mapDailyUnlockRow);
-      } else if (effectivePrice > 0) {
-        return jsonResp(
-          {
-            code: 'unauthenticated',
-            priceCoins: effectivePrice,
-            error: 'Sign in and unlock this episode with stars to play it.',
-          },
-          401,
-          cors
-        );
       }
 
       const access = canAccessEpisode(authRes.user?.profile ?? null, episode, {
@@ -1067,6 +1108,16 @@ export async function handleStorageApiRequest(
       });
 
       if (!upstream.ok && upstream.status !== 206) {
+        if (upstream.status === 416) {
+          const rangeHeaders = new Headers(cors);
+          rangeHeaders.set('Cache-Control', PRIVATE_PROXY_CACHE_CONTROL);
+          rangeHeaders.set('X-Content-Type-Options', 'nosniff');
+          rangeHeaders.set('Accept-Ranges', 'bytes');
+          if (upstream.headers.get('content-range')) {
+            rangeHeaders.set('Content-Range', upstream.headers.get('content-range')!);
+          }
+          return new Response(null, { status: 416, headers: rangeHeaders });
+        }
         return jsonResp(
           { code: 'origin_fetch_failed', error: `Unable to fetch media stream (HTTP ${upstream.status}).` },
           upstream.status === 404 ? 404 : 502,

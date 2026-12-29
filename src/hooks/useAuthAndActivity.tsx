@@ -62,6 +62,7 @@ import {
   clearAllPrivateCaches,
   setActivePrivateCacheUser,
 } from '../services/cache/appCache';
+import { invalidatePlaybackUrlCache } from '../services/media';
 import {
   buildProgressScopeId,
   enqueuePendingProgress,
@@ -403,6 +404,8 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
     hydratingForUidRef.current = null;
     sessionRegisteredForUidRef.current = null;
     clearActiveSessionId();
+    invalidatePlaybackUrlCache();
+    clearAllPrivateCaches();
     try {
       await signOutAccount();
     } catch {
@@ -978,6 +981,8 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
       authUserRef.current = null;
       hydratingForUidRef.current = null;
       sessionRegisteredForUidRef.current = null;
+      invalidatePlaybackUrlCache();
+      clearAllPrivateCaches();
       setAuthUser(null);
       setProfile(null);
       setProfileSyncError(null);
@@ -996,6 +1001,10 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
       isFresh: boolean,
       accessToken?: string | null
     ) => {
+      const prevUid = authUserRef.current?.id ?? null;
+      if (prevUid && prevUid !== nextUser.id) {
+        invalidatePlaybackUrlCache();
+      }
       authUserRef.current = nextUser;
       setAuthUser(nextUser);
 
@@ -1369,6 +1378,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
     hydratingForUidRef.current = null;
     sessionRegisteredForUidRef.current = null;
     await logoutDeviceSession(current);
+    invalidatePlaybackUrlCache();
     clearAllPrivateCaches();
     await signOutAccount();
     setAuthUser(null);

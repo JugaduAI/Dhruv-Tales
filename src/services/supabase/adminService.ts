@@ -52,6 +52,7 @@ import {
   STORY_COLUMNS,
 } from './catalogService';
 import { invalidateCatalogCaches } from '../cache/appCache';
+import { invalidatePlaybackUrlCache } from '../media';
 
 export interface AdminDashboardBundle {
   users: UserProfile[];
@@ -143,6 +144,11 @@ async function recordAdminAudit(
     targetCollection === 'categories'
   ) {
     invalidateCatalogCaches(targetCollection === 'stories' ? targetId : undefined);
+    if (targetCollection === 'episodes') {
+      invalidatePlaybackUrlCache(targetId);
+    } else if (targetCollection === 'stories') {
+      invalidatePlaybackUrlCache();
+    }
   }
 
   return {

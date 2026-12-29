@@ -15,6 +15,7 @@ import type {
   UserRole,
 } from '../../types';
 import { slugify } from '../studio/studioAnalytics';
+import { invalidatePlaybackUrlCache } from '../media';
 import {
   DUPLICATE_CREATOR_ERROR,
   formatCreatorHandle,
@@ -543,7 +544,9 @@ export async function saveCreatorEpisodeToFirestore(
   }
   await supabase.from('stories').update(storyPatch).eq('id', form.storyId);
 
-  return mapEpisodeRow(savedRow);
+  const savedEpisode = mapEpisodeRow(savedRow);
+  invalidatePlaybackUrlCache(savedEpisode.id);
+  return savedEpisode;
 }
 
 export async function persistReorderedEpisodesToFirestore(
@@ -581,6 +584,7 @@ export async function deleteCreatorEpisodeFromFirestore(
   });
 
   if (!rpcRes.error) {
+    invalidatePlaybackUrlCache(episodeId);
     return;
   }
 
@@ -615,4 +619,5 @@ export async function deleteCreatorEpisodeFromFirestore(
       updated_at: nowIso,
     })
     .eq('id', storyId);
+  invalidatePlaybackUrlCache(episodeId);
 }

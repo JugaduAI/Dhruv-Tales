@@ -49,7 +49,10 @@ export async function loadStorageLimitsFromDb(
   if (!target?.url || !target?.serviceRoleKey) return envLimits;
 
   try {
-    const res = await restFetch(target, 'storage_settings?id=eq.main&select=*');
+    const res = await restFetch(
+      target,
+      'storage_settings?id=eq.main&select=id,storage_limit_bytes,daily_origin_bandwidth_limit_bytes,monthly_cdn_bandwidth_limit_bytes,daily_class_b_limit,daily_class_c_limit,monthly_cdn_requests_limit,enforce_hard_limits,hard_stop_percent'
+    );
     if (!res.ok) return envLimits;
     const rows = (await res.json()) as Array<Record<string, unknown>>;
     const row = rows[0];
@@ -252,7 +255,10 @@ export async function loadMeasuredStorageUsage(
   try {
     const [objectsRes, dailyRes] = await Promise.all([
       restFetch(target, 'storage_objects?status=in.(active,superseded)&select=size_bytes'),
-      restFetch(target, `storage_usage_daily?usage_date=gte.${monthStart}&select=*`),
+      restFetch(
+        target,
+        `storage_usage_daily?usage_date=gte.${monthStart}&select=usage_date,origin_bytes,class_b_ops,class_c_ops,cdn_bytes,cdn_requests,cache_hits,cache_misses`
+      ),
     ]);
 
     if (!objectsRes.ok || !dailyRes.ok) {
@@ -358,7 +364,7 @@ export async function listRecentMigrationRuns(
   try {
     const res = await restFetch(
       target,
-      'storage_migrations?order=created_at.desc&limit=10&select=*'
+      'storage_migrations?order=created_at.desc&limit=10&select=id,started_by_uid,source_provider,source_bucket,destination_provider,destination_bucket,dry_run,status,total_scanned,copied_count,skipped_count,failed_count,bytes_transferred,migrated_keys,summary,created_at,updated_at'
     );
     if (!res.ok) return [];
     const rows = (await res.json()) as Array<Record<string, unknown>>;

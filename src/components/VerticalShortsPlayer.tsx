@@ -62,7 +62,7 @@ import {
   type EpisodeEngagementSnapshot,
 } from '../services/engagement/episodeEngagementService';
 import type { Episode } from '../types';
-import { prefetchMediaPlaybackUrl } from '../services/media';
+import { prefetchMediaPlaybackUrl, selectPrimaryPlaybackRef } from '../services/media';
 import {
   canWatchRewardedAd,
   DEFAULT_LIKE_EMOJI,
@@ -595,24 +595,23 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
     }
   }, [reactionPickerEpId]);
 
-  // Silently prefetch signed playback URLs for the focused & next accessible slide
+  // Prefetch signed playback URL strictly for the focused accessible slide & active format
   useEffect(() => {
     if (!isExpanded || !currentStory || slides.length === 0) return;
-    const targets = [slides[focusedIndex], slides[focusedIndex + 1]].filter(
-      (ep): ep is Episode => Boolean(ep)
-    );
-    for (const ep of targets) {
-      const access = checkEpisodeAccess(ep);
-      if (!access.allowed) continue;
-      const formats = getEpisodeFormats(ep);
-      const primaryRef =
-        activeFormat === 'video' && formats.videoRef
-          ? formats.videoRef
-          : formats.audioRef ?? ep.mediaRef;
-      if (primaryRef) {
-        void prefetchMediaPlaybackUrl(primaryRef, profile, ep);
-      }
-    }
+    const focusedEp = slides[focusedIndex];
+    if (!focusedEp) return;
+    const access = checkEpisodeAccess(focusedEp);
+    if (!access.allowed) return;
+    const formats = getEpisodeFormats(focusedEp);
+    const primaryRef = selectPrimaryPlaybackRef(formats, activeFormat, focusedEp.mediaRef);
+    if (!primaryRef) return;
+    const controller = new AbortController();
+    void prefetchMediaPlaybackUrl(primaryRef, profile, focusedEp, {
+      signal: controller.signal,
+    });
+    return () => {
+      controller.abort();
+    };
   }, [isExpanded, currentStory, slides, focusedIndex, activeFormat, profile, checkEpisodeAccess]);
 
   const triggerReactionBurst = useCallback(
@@ -868,7 +867,7 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
                     ref={attachVideoElement}
                     src={activeVideoUrl ?? undefined}
                     playsInline
-                    preload="auto"
+                    preload="metadata"
                     controlsList="nodownload noplaybackrate"
                     disablePictureInPicture={false}
                     className={`w-full h-full bg-black block ${
