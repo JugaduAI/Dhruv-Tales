@@ -595,6 +595,26 @@ describe('presigned GET/HEAD Range fix & bounded HTTP 200 verification', () => {
             { status: 200, headers: { 'content-type': 'application/json' } }
           );
         }
+        if (url.pathname === '/rest/v1/storage_objects') {
+          return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        if (url.pathname === '/rest/v1/rpc/confirm_storage_object_upload') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { p_object_path: string; p_version: number };
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              outcome: 'confirmed',
+              idempotent: false,
+              objectPath: body.p_object_path,
+              activeObjectPath: body.p_object_path,
+              version: body.p_version,
+              status: 'active',
+              supersededCount: 0,
+              mediaRefSynced: false,
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
         return new Response(JSON.stringify({}), { status: 200, headers: { 'content-type': 'application/json' } });
       }
 

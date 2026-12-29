@@ -451,6 +451,93 @@ describe('Phase 3.1 — Collision-Resistant Concurrent Allocation & Stale Comple
           return new Response('', { status: 204 });
         }
       }
+      if (url.pathname === '/rest/v1/rpc/confirm_storage_object_upload') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          p_object_path: string;
+          p_version: number;
+          p_slot_prefix: string;
+          p_issued_at: string;
+        };
+        const issuedMs = Date.parse(body.p_issued_at);
+        const existing = storageRows.get(body.p_object_path);
+        if (existing) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              outcome: existing.status === 'active' ? 'already_active' : 'stale_superseded',
+              idempotent: true,
+              objectPath: body.p_object_path,
+              activeObjectPath: Array.from(storageRows.values()).find(
+                (r) => r.object_path.startsWith(body.p_slot_prefix) && r.status === 'active'
+              )?.object_path ?? null,
+              version: existing.version,
+              status: existing.status,
+              supersededCount: 0,
+              mediaRefSynced: false,
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        const newer = Array.from(storageRows.values()).find((r) => {
+          if (!r.object_path.startsWith(body.p_slot_prefix) || r.status !== 'active') return false;
+          const rMs = Date.parse(r.created_at);
+          if (body.p_version < r.version) return true;
+          if (body.p_version > r.version) return false;
+          if (issuedMs < rMs) return true;
+          if (issuedMs > rMs) return false;
+          return body.p_object_path < r.object_path;
+        });
+        if (newer) {
+          storageRows.set(body.p_object_path, {
+            object_path: body.p_object_path,
+            version: body.p_version,
+            status: 'superseded',
+            created_at: body.p_issued_at,
+          });
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              outcome: 'stale_superseded',
+              idempotent: false,
+              objectPath: body.p_object_path,
+              activeObjectPath: newer.object_path,
+              version: body.p_version,
+              status: 'superseded',
+              supersededCount: 0,
+              mediaRefSynced: false,
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        let supersededCount = 0;
+        for (const [k, row] of storageRows.entries()) {
+          if (!row.object_path.startsWith(body.p_slot_prefix) || row.object_path === body.p_object_path) continue;
+          if (row.status === 'active') {
+            storageRows.set(k, { ...row, status: 'superseded' });
+            supersededCount += 1;
+          }
+        }
+        storageRows.set(body.p_object_path, {
+          object_path: body.p_object_path,
+          version: body.p_version,
+          status: 'active',
+          created_at: body.p_issued_at,
+        });
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            outcome: 'confirmed',
+            idempotent: false,
+            objectPath: body.p_object_path,
+            activeObjectPath: body.p_object_path,
+            version: body.p_version,
+            status: 'active',
+            supersededCount,
+            mediaRefSynced: false,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
       const base = makeSupaBaseHandlers(url);
       if (base) return base;
       return new Response(JSON.stringify([]), {
@@ -585,6 +672,28 @@ describe('Phase 3.1 — Collision-Resistant Concurrent Allocation & Stale Comple
           status: 200,
           headers: { 'content-type': 'application/json' },
         });
+      }
+      if (url.pathname === '/rest/v1/rpc/confirm_storage_object_upload') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          p_object_path: string;
+          p_slot_prefix: string;
+          p_version: number;
+        };
+        patchedPrefixes.push(encodeURIComponent(body.p_slot_prefix));
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            outcome: 'confirmed',
+            idempotent: false,
+            objectPath: body.p_object_path,
+            activeObjectPath: body.p_object_path,
+            version: body.p_version,
+            status: 'active',
+            supersededCount: 0,
+            mediaRefSynced: false,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
       }
       const base = makeSupaBaseHandlers(url);
       if (base) return base;

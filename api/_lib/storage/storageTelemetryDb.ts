@@ -157,6 +157,12 @@ export async function saveStorageLimitsToDb(
   }
 }
 
+export interface StorageWriteResult {
+  ok: boolean;
+  status?: number;
+  error?: string;
+}
+
 export async function recordStorageObjectInDb(
   target: SupabaseRestTarget | null,
   record: {
@@ -174,11 +180,13 @@ export async function recordStorageObjectInDb(
     status?: 'active' | 'superseded' | 'deleted' | 'migrated';
     createdAtIso?: string;
   }
-): Promise<void> {
-  if (!target?.url || !target?.serviceRoleKey) return;
+): Promise<StorageWriteResult> {
+  if (!target?.url || !target?.serviceRoleKey) {
+    return { ok: false, error: 'Storage metadata service is not configured.' };
+  }
   try {
     const nowIso = new Date().toISOString();
-    await restFetch(target, 'storage_objects?on_conflict=object_path', {
+    const res = await restFetch(target, 'storage_objects?on_conflict=object_path', {
       method: 'POST',
       headers: { Prefer: 'resolution=merge-duplicates' },
       body: JSON.stringify({
@@ -198,8 +206,19 @@ export async function recordStorageObjectInDb(
         updated_at: nowIso,
       }),
     });
-  } catch {
-    // Non-fatal if optional migration is not applied yet
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        error: `Failed to record storage object metadata (HTTP ${res.status}).`,
+      };
+    }
+    return { ok: true, status: res.status };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Network error recording storage object metadata.',
+    };
   }
 }
 
@@ -567,15 +586,32 @@ export async function getActiveObjectsForSlotPrefix(
     }
     const objects: ActiveSlotObject[] = [];
     for (const entry of rawBody) {
-      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        return {
+          ok: false,
+          code: 'malformed_response',
+          error: 'Received invalid row while reading active media metadata.',
+        };
+      }
       const r = entry as {
         object_path?: unknown;
         version?: unknown;
         created_at?: unknown;
         updated_at?: unknown;
       };
-      if (typeof r.object_path !== 'string' || !r.object_path.trim()) continue;
-      const parsed = parseStructuredStoragePath(r.object_path);
+      if (typeof r.object_path !== 'string' || !r.object_path.trim()) {
+        return {
+          ok: false,
+          code: 'malformed_response',
+          error: 'Received row missing object_path while reading active media metadata.',
+        };
+      }
+      const objPath = r.object_path.trim();
+      // Ignore unrelated rows returned by wildcard matching (e.g. '_' in LIKE)
+      if (!objPath.startsWith(slotPrefix) || objPath.slice(slotPrefix.length).includes('/')) {
+        continue;
+      }
+      const parsed = parseStructuredStoragePath(objPath);
       const version =
         typeof r.version === 'number' && Number.isFinite(r.version) && r.version >= 1
           ? Math.floor(r.version)
@@ -587,7 +623,7 @@ export async function getActiveObjectsForSlotPrefix(
             ? Date.parse(r.updated_at)
             : 0;
       objects.push({
-        objectPath: r.object_path.trim(),
+        objectPath: objPath,
         version,
         createdAtMs: Number.isFinite(createdRaw) ? createdRaw : 0,
       });
@@ -607,20 +643,260 @@ export async function getActiveObjectsForSlotPrefix(
   }
 }
 
+export type ConfirmRpcErrorCode =
+  | 'missing_config'
+  | 'migration_missing'
+  | 'http_error'
+  | 'malformed_response'
+  | 'network_or_timeout'
+  | 'invalid_request'
+  | 'not_found'
+  | 'conflict';
+
+export interface AtomicConfirmInput {
+  objectPath: string;
+  storyId: string;
+  episodeId?: string | null;
+  ownerUid: string;
+  provider: string;
+  category: 'audio' | 'video' | 'thumbnail';
+  mimeType: string;
+  sizeBytes: number;
+  etag?: string | null;
+  sha256?: string | null;
+  version: number;
+  slotPrefix: string;
+  issuedAtIso: string;
+  syncMediaRef?: boolean;
+}
+
+export type AtomicConfirmResult =
+  | {
+      ok: true;
+      outcome: 'confirmed' | 'already_active' | 'stale_superseded';
+      idempotent: boolean;
+      objectPath: string;
+      activeObjectPath: string | null;
+      version: number;
+      status: 'active' | 'superseded';
+      supersededCount: number;
+      mediaRefSynced: boolean;
+    }
+  | {
+      ok: false;
+      code: ConfirmRpcErrorCode;
+      status?: number;
+      error: string;
+    };
+
+const CONFIRM_RPC_TIMEOUT_MS = 10_000;
+
 /**
- * Marks older active versions in the same slot folder as 'superseded' once the
- * newer version is 100% uploaded and verified. Never deletes from Backblaze B2.
+ * Executes `public.confirm_storage_object_upload(...)` as a single atomic
+ * PostgreSQL transaction serialized on the target media slot advisory lock.
+ *
+ * CRITICAL: Never swallows errors or falls back to non-atomic partial writes.
+ * If the database call fails, times out, returns malformed JSON, or the RPC
+ * is missing, returns `{ ok: false, code, error }` so callers fail safely
+ * with retryable HTTP 503 while preserving all existing media and B2 objects.
+ */
+export async function confirmStorageObjectAtomic(
+  target: SupabaseRestTarget | null,
+  input: AtomicConfirmInput,
+  options?: { timeoutMs?: number }
+): Promise<AtomicConfirmResult> {
+  if (!target?.url || !target?.serviceRoleKey || !input.objectPath || !input.storyId) {
+    return {
+      ok: false,
+      code: 'missing_config',
+      error: 'Storage confirmation database service is not configured.',
+    };
+  }
+
+  const controller = new AbortController();
+  const timeoutMs = Math.max(50, options?.timeoutMs ?? CONFIRM_RPC_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const res = await restFetch(target, 'rpc/confirm_storage_object_upload', {
+      method: 'POST',
+      signal: controller.signal,
+      body: JSON.stringify({
+        p_object_path: input.objectPath,
+        p_story_id: input.storyId,
+        p_episode_id: input.episodeId ?? null,
+        p_owner_uid: input.ownerUid,
+        p_provider: input.provider,
+        p_category: input.category,
+        p_mime_type: input.mimeType,
+        p_size_bytes: Math.max(0, Math.floor(input.sizeBytes)),
+        p_etag: input.etag ?? null,
+        p_sha256: input.sha256 ?? null,
+        p_version: Math.max(1, Math.floor(input.version)),
+        p_slot_prefix: input.slotPrefix,
+        p_issued_at: input.issuedAtIso,
+        p_sync_media_ref: Boolean(input.syncMediaRef),
+      }),
+    });
+
+    let rawText = '';
+    try {
+      rawText = await res.text();
+    } catch {
+      return {
+        ok: false,
+        code: 'network_or_timeout',
+        status: res.status,
+        error: 'Failed to read database confirmation response.',
+      };
+    }
+
+    if (!res.ok) {
+      let pgCode = '';
+      let message = '';
+      try {
+        const parsedErr = JSON.parse(rawText) as { code?: unknown; message?: unknown; error?: unknown };
+        if (typeof parsedErr.code === 'string') pgCode = parsedErr.code;
+        if (typeof parsedErr.message === 'string') message = parsedErr.message;
+        else if (typeof parsedErr.error === 'string') message = parsedErr.error;
+      } catch {
+        // Non-JSON error body; keep generic safe message below
+      }
+
+      if (res.status === 404 || pgCode === 'PGRST202' || pgCode === '42883') {
+        return {
+          ok: false,
+          code: 'migration_missing',
+          status: res.status,
+          error: 'Atomic media confirmation database function is not installed yet.',
+        };
+      }
+      if (message.startsWith('DT_CONFLICT:')) {
+        return {
+          ok: false,
+          code: 'conflict',
+          status: 409,
+          error: 'Media object conflicts with an existing database record.',
+        };
+      }
+      if (message.startsWith('DT_INVALID:')) {
+        return {
+          ok: false,
+          code: 'invalid_request',
+          status: 400,
+          error: 'Invalid media confirmation parameters.',
+        };
+      }
+      if (message.startsWith('DT_NOT_FOUND:')) {
+        return {
+          ok: false,
+          code: 'not_found',
+          status: 404,
+          error: 'Target story or episode was not found.',
+        };
+      }
+      return {
+        ok: false,
+        code: 'http_error',
+        status: res.status,
+        error: `Database confirmation transaction failed (HTTP ${res.status}).`,
+      };
+    }
+
+    let rawBody: unknown;
+    try {
+      rawBody = rawText ? JSON.parse(rawText) : null;
+    } catch {
+      return {
+        ok: false,
+        code: 'malformed_response',
+        error: 'Received malformed JSON from media confirmation transaction.',
+      };
+    }
+
+    if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+      return {
+        ok: false,
+        code: 'malformed_response',
+        error: 'Received unexpected format from media confirmation transaction.',
+      };
+    }
+
+    const r = rawBody as Record<string, unknown>;
+    const outcome = r.outcome;
+    if (
+      r.ok !== true ||
+      (outcome !== 'confirmed' && outcome !== 'already_active' && outcome !== 'stale_superseded') ||
+      typeof r.objectPath !== 'string' ||
+      r.objectPath !== input.objectPath
+    ) {
+      return {
+        ok: false,
+        code: 'malformed_response',
+        error: 'Received incomplete result from media confirmation transaction.',
+      };
+    }
+
+    const activeObjectPath =
+      typeof r.activeObjectPath === 'string' && r.activeObjectPath.trim()
+        ? r.activeObjectPath.trim()
+        : null;
+
+    if (outcome === 'stale_superseded' && !activeObjectPath) {
+      return {
+        ok: false,
+        code: 'malformed_response',
+        error: 'Stale confirmation result did not identify the active media object.',
+      };
+    }
+
+    return {
+      ok: true,
+      outcome,
+      idempotent: Boolean(r.idempotent),
+      objectPath: r.objectPath,
+      activeObjectPath,
+      version:
+        typeof r.version === 'number' && Number.isFinite(r.version) && r.version >= 1
+          ? Math.floor(r.version)
+          : input.version,
+      status: outcome === 'stale_superseded' ? 'superseded' : 'active',
+      supersededCount:
+        typeof r.supersededCount === 'number' && Number.isFinite(r.supersededCount) && r.supersededCount >= 0
+          ? Math.floor(r.supersededCount)
+          : 0,
+      mediaRefSynced: Boolean(r.mediaRefSynced),
+    };
+  } catch (err) {
+    const isAbort = err instanceof Error && err.name === 'AbortError';
+    return {
+      ok: false,
+      code: 'network_or_timeout',
+      error: isAbort
+        ? 'Timed out while committing media confirmation.'
+        : 'Network error while committing media confirmation.',
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Marks older active versions in the same slot folder as 'superseded'.
+ * Never deletes from Backblaze B2. Returns explicit success/failure status.
  */
 export async function markPreviousSlotVersionsSuperseded(
   target: SupabaseRestTarget | null,
   slotPrefix: string,
   activeObjectPath: string
-): Promise<void> {
-  if (!target?.url || !target?.serviceRoleKey || !slotPrefix) return;
+): Promise<StorageWriteResult> {
+  if (!target?.url || !target?.serviceRoleKey || !slotPrefix) {
+    return { ok: false, error: 'Storage metadata service is not configured.' };
+  }
   try {
     const encodedPrefix = encodeURIComponent(`${slotPrefix}%`);
     const encodedActive = encodeURIComponent(activeObjectPath);
-    await restFetch(
+    const res = await restFetch(
       target,
       `storage_objects?object_path=like.${encodedPrefix}&object_path=neq.${encodedActive}&status=eq.active`,
       {
@@ -631,8 +907,19 @@ export async function markPreviousSlotVersionsSuperseded(
         }),
       }
     );
-  } catch {
-    // Non-fatal fallback if schema migration hasn't added 'superseded' yet
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        error: `Failed to mark previous slot versions superseded (HTTP ${res.status}).`,
+      };
+    }
+    return { ok: true, status: res.status };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Network error marking previous versions superseded.',
+    };
   }
 }
 

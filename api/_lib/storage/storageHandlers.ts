@@ -63,6 +63,7 @@ import {
   StorageServiceError,
 } from './storageService.js';
 import {
+  confirmStorageObjectAtomic,
   getActiveObjectsForSlotPrefix,
   incrementDailyStorageUsage,
   listExistingVersionsForSlotPrefix,
@@ -70,11 +71,9 @@ import {
   listSupersededStorageObjects,
   loadMeasuredStorageUsage,
   loadStorageLimitsFromDb,
-  markPreviousSlotVersionsSuperseded,
   recordMigrationRunInDb,
   recordStorageObjectInDb,
   saveStorageLimitsToDb,
-  type ActiveSlotObject,
   type SupabaseRestTarget,
 } from './storageTelemetryDb.js';
 import { evaluateStorageUsage } from './usageTracker.js';
@@ -237,20 +236,6 @@ async function verifyUploadAllocationToken(
   } catch {
     return null;
   }
-}
-
-function isCandidateOlderThanActive(
-  candidate: { objectPath: string; version: number; issuedAtMs: number },
-  active: ActiveSlotObject
-): boolean {
-  if (active.objectPath === candidate.objectPath) return false;
-  if (candidate.version < active.version) return true;
-  if (candidate.version > active.version) return false;
-  // Same allocated version (concurrent requests): order by server allocation time,
-  // then lexicographically by unique objectPath for strict determinism.
-  if (candidate.issuedAtMs < active.createdAtMs) return true;
-  if (candidate.issuedAtMs > active.createdAtMs) return false;
-  return candidate.objectPath < active.objectPath;
 }
 
 async function mintProxyStreamToken(
@@ -871,7 +856,9 @@ export async function handleStorageApiRequest(
         if (
           !verifiedAlloc ||
           verifiedAlloc.objectPath !== objectPath ||
-          verifiedAlloc.storyId !== storyId
+          verifiedAlloc.storyId !== storyId ||
+          verifiedAlloc.slotPrefix !== slotPrefix ||
+          verifiedAlloc.version !== version
         ) {
           return jsonResp(
             {
@@ -885,79 +872,146 @@ export async function handleStorageApiRequest(
         issuedAtMs = verifiedAlloc.issuedAtMs;
       }
 
-      // Guard against stale upload completions overwriting a newer committed asset.
+      // 1. Fail safely if currently active version metadata cannot be verified.
+      //    Never interpret a lookup failure as absence of active media.
       const activeLookup = await getActiveObjectsForSlotPrefix(supa, slotPrefix);
-      if (activeLookup.ok && activeLookup.objects.length > 0) {
-        const newerActive = activeLookup.objects.find((active) =>
-          isCandidateOlderThanActive({ objectPath, version, issuedAtMs }, active)
+      if (!activeLookup.ok) {
+        return jsonResp(
+          {
+            ok: false,
+            code: 'active_version_lookup_failed',
+            retryable: true,
+            error:
+              'Unable to verify currently active media right now. Your uploaded file was preserved; please retry confirmation without re-uploading.',
+          },
+          503,
+          cors
         );
-        if (newerActive) {
-          // Record late upload safely as 'superseded' — NEVER delete it from Backblaze B2
-          // and NEVER supersede the newer active asset.
-          await Promise.all([
-            recordStorageObjectInDb(supa, {
-              objectPath,
-              storyId,
-              episodeId,
-              ownerUid: authRes.user.uid,
-              provider: storageConfig.provider,
-              category,
-              mimeType,
-              sizeBytes: totalSizeBytes,
-              etag,
-              version,
-              status: 'superseded',
-              createdAtIso: new Date(issuedAtMs).toISOString(),
-            }),
-            incrementDailyStorageUsage(supa, {
-              classBOps: 1,
-              originBytes: headerBytes.byteLength,
-            }),
-          ]);
+      }
 
+      const issuedAtIso = new Date(issuedAtMs).toISOString();
+      const syncMediaRef = body.syncMediaRef === true;
+
+      // 2. Execute atomic, slot-serialized PostgreSQL RPC transaction.
+      //    Handles idempotency (already_active / stale_superseded), advisory
+      //    locking across concurrent confirmations (including first upload),
+      //    recheck of active versions under lock, insert + supersede in a single
+      //    transaction, optional atomic episode media_ref sync, and full rollback
+      //    on any error. Never deletes Backblaze B2 objects on failure.
+      const commitRes = await confirmStorageObjectAtomic(supa, {
+        objectPath,
+        storyId,
+        episodeId,
+        ownerUid: authRes.user.uid,
+        provider: storageConfig.provider,
+        category,
+        mimeType,
+        sizeBytes: totalSizeBytes,
+        etag,
+        version,
+        slotPrefix,
+        issuedAtIso,
+        syncMediaRef,
+      });
+
+      if (!commitRes.ok) {
+        if (commitRes.code === 'conflict') {
           return jsonResp(
             {
               ok: false,
-              code: 'stale_upload_superseded',
-              superseded: true,
-              activeObjectPath: newerActive.objectPath,
-              objectPath,
-              error:
-                'A newer upload is already active for this media slot. Your older upload was preserved without replacing the current asset.',
+              code: 'confirmation_conflict',
+              retryable: false,
+              error: commitRes.error,
             },
             409,
             cors
           );
         }
+        if (commitRes.code === 'invalid_request') {
+          return jsonResp(
+            {
+              ok: false,
+              code: 'invalid_request',
+              retryable: false,
+              error: commitRes.error,
+            },
+            400,
+            cors
+          );
+        }
+        if (commitRes.code === 'not_found') {
+          return jsonResp(
+            {
+              ok: false,
+              code: 'not_found',
+              retryable: false,
+              error: commitRes.error,
+            },
+            404,
+            cors
+          );
+        }
+        if (commitRes.code === 'migration_missing') {
+          return jsonResp(
+            {
+              ok: false,
+              code: 'confirmation_rpc_missing',
+              retryable: true,
+              error:
+                'Media confirmation database function is unavailable. Your uploaded file was preserved; please retry after database setup completes.',
+            },
+            503,
+            cors
+          );
+        }
+        return jsonResp(
+          {
+            ok: false,
+            code: 'confirmation_commit_failed',
+            retryable: true,
+            error:
+              'Unable to commit verified media metadata right now. Your uploaded file was preserved; please retry confirmation without re-uploading.',
+          },
+          503,
+          cors
+        );
       }
 
-      await Promise.all([
-        recordStorageObjectInDb(supa, {
-          objectPath,
-          storyId,
-          episodeId,
-          ownerUid: authRes.user.uid,
-          provider: storageConfig.provider,
-          category,
-          mimeType,
-          sizeBytes: totalSizeBytes,
-          etag,
-          version,
-          status: 'active',
-          createdAtIso: new Date(issuedAtMs).toISOString(),
-        }),
-        // Keep old versions in B2, just mark them 'superseded' strictly within this slotPrefix
-        // (audio replacements never affect video objects, and vice versa).
-        markPreviousSlotVersionsSuperseded(supa, slotPrefix, objectPath),
-        incrementDailyStorageUsage(supa, {
-          classBOps: 1, // Single ranged GET for size + 64-byte magic check
-          originBytes: headerBytes.byteLength,
-        }),
-      ]);
+      // 3. Optional usage telemetry runs strictly AFTER the transaction commits.
+      //    Skipped on idempotent retries to avoid double-counting; any telemetry
+      //    error is isolated and never alters the committed active media state.
+      if (!commitRes.idempotent) {
+        try {
+          await incrementDailyStorageUsage(supa, {
+            classBOps: 1, // Single ranged GET for size + 64-byte magic check
+            originBytes: headerBytes.byteLength,
+          });
+        } catch {
+          // Non-fatal telemetry isolation
+        }
+      }
+
+      if (commitRes.outcome === 'stale_superseded') {
+        return jsonResp(
+          {
+            ok: false,
+            code: 'stale_upload_superseded',
+            superseded: true,
+            idempotent: commitRes.idempotent,
+            activeObjectPath: commitRes.activeObjectPath,
+            objectPath,
+            error:
+              'A newer upload is already active for this media slot. Your older upload was preserved without replacing the current asset.',
+          },
+          409,
+          cors
+        );
+      }
 
       return jsonResp(
         {
           ok: true,
+          idempotent: commitRes.idempotent,
           mediaRef: {
             provider: 's3',
             id: objectPath,
@@ -967,7 +1021,8 @@ export async function handleStorageApiRequest(
           sizeBytes: totalSizeBytes,
           mimeType,
           etag,
-          version,
+          version: commitRes.version,
+          mediaRefSynced: commitRes.mediaRefSynced,
           ...(parsedPath?.assetId ? { assetId: parsedPath.assetId } : {}),
           detectedFormat: magic.detected,
         },
