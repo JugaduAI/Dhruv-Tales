@@ -8,6 +8,8 @@ import {
   type StorageUploadPurpose,
   type UploadProgressEvent,
 } from '../../services/media/storageUploadClient';
+import { invalidateCatalogCaches } from '../../services/cache/appCache';
+import { invalidatePlaybackUrlCache } from '../../services/media';
 
 interface StorageUploadButtonProps {
   storyId: string;
@@ -94,6 +96,10 @@ export const StorageUploadButton: React.FC<StorageUploadButtonProps> = ({
         maxRetries: 3,
         onProgress: (ev) => setProgress(ev),
       });
+      if (episodeId && (category === 'audio' || category === 'video')) {
+        invalidatePlaybackUrlCache(episodeId, category);
+      }
+      invalidateCatalogCaches(storyId);
       setSuccessMsg(`Saved ${result.objectPath} (${formatMb(result.sizeBytes)})`);
       onUploaded(result);
     } catch (err) {

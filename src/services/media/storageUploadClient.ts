@@ -24,6 +24,7 @@ export interface DirectStorageUploadResult {
   mediaRef: MediaRef;
   sizeBytes: number;
   mimeType: string;
+  assetId?: string;
   detectedFormat?: string;
 }
 
@@ -178,7 +179,10 @@ function putFileWithProgress(
 }
 
 const PENDING_CONFIRM_TTL_MS = 30 * 60 * 1000;
-const pendingConfirmUploads = new Map<string, { objectPath: string; expiresAt: number }>();
+const pendingConfirmUploads = new Map<
+  string,
+  { objectPath: string; allocationToken?: string; expiresAt: number }
+>();
 
 function buildPendingUploadKey(input: {
   file: File;
@@ -198,14 +202,16 @@ function buildPendingUploadKey(input: {
   ].join(':');
 }
 
-function getPendingUploadPath(key: string): string | null {
+function getPendingUploadEntry(
+  key: string
+): { objectPath: string; allocationToken?: string } | null {
   const entry = pendingConfirmUploads.get(key);
   if (!entry) return null;
   if (entry.expiresAt <= Date.now()) {
     pendingConfirmUploads.delete(key);
     return null;
   }
-  return entry.objectPath;
+  return { objectPath: entry.objectPath, allocationToken: entry.allocationToken };
 }
 
 /**
@@ -239,8 +245,10 @@ export async function uploadMediaDirectToStorage(input: {
   });
 
   // If this exact file already completed direct PUT and only confirmation failed,
-  // reuse the original authorized objectPath to prevent duplicate uploads.
-  let objectPath = getPendingUploadPath(pendingKey);
+  // reuse the original authorized objectPath and allocationToken to prevent duplicate uploads.
+  const pendingEntry = getPendingUploadEntry(pendingKey);
+  let objectPath = pendingEntry?.objectPath ?? null;
+  let allocationToken = pendingEntry?.allocationToken;
 
   if (!objectPath) {
     input.onProgress?.({
@@ -256,6 +264,8 @@ export async function uploadMediaDirectToStorage(input: {
       uploadUrl?: string;
       headers?: Record<string, string>;
       contentType?: string;
+      allocationToken?: string;
+      assetId?: string;
       error?: string;
     }>('/api/storage/upload-url', {
       method: 'POST',
@@ -277,6 +287,7 @@ export async function uploadMediaDirectToStorage(input: {
 
     const { uploadUrl, headers = {} } = grantRes.data;
     const allocatedPath = grantRes.data.objectPath;
+    const allocatedToken = grantRes.data.allocationToken;
     const maxRetries = Math.min(3, Math.max(1, input.maxRetries ?? 3));
     let lastErr: Error | null = null;
 
@@ -306,8 +317,10 @@ export async function uploadMediaDirectToStorage(input: {
     }
 
     objectPath = allocatedPath;
+    allocationToken = allocatedToken;
     pendingConfirmUploads.set(pendingKey, {
-      objectPath,
+      objectPath: allocatedPath,
+      allocationToken: allocatedToken,
       expiresAt: Date.now() + PENDING_CONFIRM_TTL_MS,
     });
   }
@@ -325,6 +338,7 @@ export async function uploadMediaDirectToStorage(input: {
     objectPath?: string;
     sizeBytes?: number;
     mimeType?: string;
+    assetId?: string;
     detectedFormat?: string;
     code?: string;
     error?: string;
@@ -334,19 +348,21 @@ export async function uploadMediaDirectToStorage(input: {
       objectPath,
       storyId: input.storyId,
       episodeId: input.episodeId,
+      ...(allocationToken ? { allocationToken } : {}),
     }),
   });
 
   if (!confirmRes.ok || !confirmRes.data?.mediaRef || !confirmRes.data?.objectPath) {
-    // Only clear the cached upload path if the object is genuinely missing or invalid content
-    // (the server deletes invalid content). Keep it on transient/verification failures so Retry
-    // re-verifies the original objectPath without re-uploading bytes.
+    // Clear the cached upload path if missing, invalid, or superseded by a newer committed upload.
+    // Keep it on transient/verification failures so Retry re-verifies without re-uploading bytes.
+    const errCode = confirmRes.code || confirmRes.data?.code || '';
     if (
       confirmRes.status === 404 ||
-      confirmRes.code === 'upload_missing' ||
-      confirmRes.data?.code === 'upload_missing' ||
-      confirmRes.code === 'invalid_media_content' ||
-      confirmRes.data?.code === 'invalid_media_content'
+      confirmRes.status === 409 ||
+      errCode === 'upload_missing' ||
+      errCode === 'invalid_media_content' ||
+      errCode === 'stale_upload_superseded' ||
+      errCode === 'invalid_allocation_token'
     ) {
       pendingConfirmUploads.delete(pendingKey);
     }
@@ -369,6 +385,7 @@ export async function uploadMediaDirectToStorage(input: {
     mediaRef: confirmRes.data.mediaRef,
     sizeBytes: confirmRes.data.sizeBytes ?? input.file.size,
     mimeType: confirmRes.data.mimeType ?? input.file.type,
+    ...(confirmRes.data.assetId ? { assetId: confirmRes.data.assetId } : {}),
     detectedFormat: confirmRes.data.detectedFormat,
   };
 }

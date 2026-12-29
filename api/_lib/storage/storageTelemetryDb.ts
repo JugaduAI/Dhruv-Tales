@@ -12,6 +12,7 @@ import {
   type StorageEnv,
 } from './storageConfig.js';
 import type { MeasuredUsageTotals } from './usageTracker.js';
+import { parseStructuredStoragePath } from '../../../src/utils/identityRules.js';
 
 export interface SupabaseRestTarget {
   url: string;
@@ -171,10 +172,12 @@ export async function recordStorageObjectInDb(
     sha256?: string | null;
     version?: number;
     status?: 'active' | 'superseded' | 'deleted' | 'migrated';
+    createdAtIso?: string;
   }
 ): Promise<void> {
   if (!target?.url || !target?.serviceRoleKey) return;
   try {
+    const nowIso = new Date().toISOString();
     await restFetch(target, 'storage_objects?on_conflict=object_path', {
       method: 'POST',
       headers: { Prefer: 'resolution=merge-duplicates' },
@@ -191,7 +194,8 @@ export async function recordStorageObjectInDb(
         sha256: record.sha256 ?? null,
         version: Math.max(1, Math.floor(record.version ?? 1)),
         status: record.status ?? 'active',
-        updated_at: new Date().toISOString(),
+        ...(record.createdAtIso ? { created_at: record.createdAtIso } : {}),
+        updated_at: nowIso,
       }),
     });
   } catch {
@@ -387,34 +391,219 @@ export interface StorageObjectSummary {
   updatedAt: string;
 }
 
+export type SlotVersionLookupErrorCode =
+  | 'missing_config'
+  | 'http_error'
+  | 'malformed_response'
+  | 'network_or_timeout';
+
+export type SlotVersionLookupResult =
+  | { ok: true; versions: number[] }
+  | { ok: false; code: SlotVersionLookupErrorCode; status?: number; error: string };
+
+export interface ActiveSlotObject {
+  objectPath: string;
+  version: number;
+  createdAtMs: number;
+}
+
+export type ActiveSlotLookupResult =
+  | { ok: true; objects: ActiveSlotObject[] }
+  | { ok: false; code: SlotVersionLookupErrorCode; status?: number; error: string };
+
+const VERSION_LOOKUP_TIMEOUT_MS = 8_000;
+
 /**
- * Returns existing object versions matching a slot folder prefix (e.g.
+ * Fetches existing object versions matching a slot folder prefix (e.g.
  * `Dhruv-Tales/creator_12345678901/story_abcd1234/ep-1/audio/`).
+ *
+ * CRITICAL: Distinguishes a successful empty lookup (`{ ok: true, versions: [] }`)
+ * from ANY failure (`{ ok: false, code, error }`) so callers never silently
+ * reuse version 1 after a Supabase HTTP 503, timeout, or malformed response.
  */
 export async function listExistingVersionsForSlotPrefix(
   target: SupabaseRestTarget | null,
-  slotPrefix: string
-): Promise<number[]> {
-  if (!target?.url || !target?.serviceRoleKey || !slotPrefix) return [];
+  slotPrefix: string,
+  options?: { timeoutMs?: number }
+): Promise<SlotVersionLookupResult> {
+  if (!target?.url || !target?.serviceRoleKey || !slotPrefix) {
+    return {
+      ok: false,
+      code: 'missing_config',
+      error: 'Storage version metadata service is not configured.',
+    };
+  }
+
+  const controller = new AbortController();
+  const timeoutMs = Math.max(50, options?.timeoutMs ?? VERSION_LOOKUP_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
   try {
     const encoded = encodeURIComponent(`${slotPrefix}%`);
     const res = await restFetch(
       target,
-      `storage_objects?object_path=like.${encoded}&select=object_path,version`
+      `storage_objects?object_path=like.${encoded}&select=object_path,version`,
+      { signal: controller.signal }
     );
-    if (!res.ok) return [];
-    const rows = (await res.json()) as Array<{ object_path?: string; version?: number }>;
+    if (!res.ok) {
+      return {
+        ok: false,
+        code: 'http_error',
+        status: res.status,
+        error: `Unable to read existing media versions (HTTP ${res.status}).`,
+      };
+    }
+
+    let rawBody: unknown;
+    try {
+      rawBody = await res.json();
+    } catch {
+      return {
+        ok: false,
+        code: 'malformed_response',
+        error: 'Received malformed JSON while reading existing media versions.',
+      };
+    }
+
+    if (!Array.isArray(rawBody)) {
+      return {
+        ok: false,
+        code: 'malformed_response',
+        error: 'Received unexpected format while reading existing media versions.',
+      };
+    }
+
     const versions: number[] = [];
-    for (const r of rows) {
-      if (typeof r.version === 'number' && r.version >= 1) versions.push(r.version);
-      if (typeof r.object_path === 'string') {
-        const m = /-v([1-9][0-9]*)\.[a-z0-9]+$/i.exec(r.object_path);
-        if (m) versions.push(Number(m[1]));
+    for (const entry of rawBody) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        return {
+          ok: false,
+          code: 'malformed_response',
+          error: 'Received invalid row while reading existing media versions.',
+        };
+      }
+      const r = entry as { object_path?: unknown; version?: unknown };
+      if (typeof r.version === 'number' && Number.isFinite(r.version) && r.version >= 1) {
+        versions.push(Math.floor(r.version));
+      }
+      if (typeof r.object_path === 'string' && r.object_path.trim()) {
+        const parsed = parseStructuredStoragePath(r.object_path);
+        if (parsed && parsed.version >= 1) {
+          versions.push(parsed.version);
+        } else {
+          const m = /-v([1-9][0-9]*)(?:-[a-z0-9]{8,32})?\.[a-z0-9]+$/i.exec(r.object_path);
+          if (m) versions.push(Number(m[1]));
+        }
       }
     }
-    return versions;
-  } catch {
-    return [];
+    return { ok: true, versions };
+  } catch (err) {
+    const isAbort = err instanceof Error && err.name === 'AbortError';
+    return {
+      ok: false,
+      code: 'network_or_timeout',
+      error: isAbort
+        ? 'Timed out while checking existing media versions.'
+        : 'Network error while checking existing media versions.',
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Returns currently active storage objects for a slot folder prefix so
+ * `confirm-upload` can detect and reject stale completions without overwriting
+ * a newer committed asset.
+ */
+export async function getActiveObjectsForSlotPrefix(
+  target: SupabaseRestTarget | null,
+  slotPrefix: string,
+  options?: { timeoutMs?: number }
+): Promise<ActiveSlotLookupResult> {
+  if (!target?.url || !target?.serviceRoleKey || !slotPrefix) {
+    return {
+      ok: false,
+      code: 'missing_config',
+      error: 'Storage metadata service is not configured.',
+    };
+  }
+
+  const controller = new AbortController();
+  const timeoutMs = Math.max(50, options?.timeoutMs ?? VERSION_LOOKUP_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const encodedPrefix = encodeURIComponent(`${slotPrefix}%`);
+    const res = await restFetch(
+      target,
+      `storage_objects?object_path=like.${encodedPrefix}&status=eq.active&select=object_path,version,created_at,updated_at`,
+      { signal: controller.signal }
+    );
+    if (!res.ok) {
+      return {
+        ok: false,
+        code: 'http_error',
+        status: res.status,
+        error: `Unable to read active media metadata (HTTP ${res.status}).`,
+      };
+    }
+    let rawBody: unknown;
+    try {
+      rawBody = await res.json();
+    } catch {
+      return {
+        ok: false,
+        code: 'malformed_response',
+        error: 'Malformed active media metadata response.',
+      };
+    }
+    if (!Array.isArray(rawBody)) {
+      return {
+        ok: false,
+        code: 'malformed_response',
+        error: 'Unexpected active media metadata response.',
+      };
+    }
+    const objects: ActiveSlotObject[] = [];
+    for (const entry of rawBody) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+      const r = entry as {
+        object_path?: unknown;
+        version?: unknown;
+        created_at?: unknown;
+        updated_at?: unknown;
+      };
+      if (typeof r.object_path !== 'string' || !r.object_path.trim()) continue;
+      const parsed = parseStructuredStoragePath(r.object_path);
+      const version =
+        typeof r.version === 'number' && Number.isFinite(r.version) && r.version >= 1
+          ? Math.floor(r.version)
+          : parsed?.version ?? 1;
+      const createdRaw =
+        typeof r.created_at === 'string' && r.created_at
+          ? Date.parse(r.created_at)
+          : typeof r.updated_at === 'string' && r.updated_at
+            ? Date.parse(r.updated_at)
+            : 0;
+      objects.push({
+        objectPath: r.object_path.trim(),
+        version,
+        createdAtMs: Number.isFinite(createdRaw) ? createdRaw : 0,
+      });
+    }
+    return { ok: true, objects };
+  } catch (err) {
+    const isAbort = err instanceof Error && err.name === 'AbortError';
+    return {
+      ok: false,
+      code: 'network_or_timeout',
+      error: isAbort
+        ? 'Timed out while checking active media metadata.'
+        : 'Network error while checking active media metadata.',
+    };
+  } finally {
+    clearTimeout(timer);
   }
 }
 

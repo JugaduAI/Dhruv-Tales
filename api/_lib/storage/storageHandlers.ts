@@ -39,6 +39,7 @@ import {
   buildAdminFolderName,
   buildCreatorFolderName,
   computeNextAssetVersion,
+  generateMediaAssetId,
   generateStoryFolderId,
   generateUserCode,
   isValidStoryFolderId,
@@ -62,6 +63,7 @@ import {
   StorageServiceError,
 } from './storageService.js';
 import {
+  getActiveObjectsForSlotPrefix,
   incrementDailyStorageUsage,
   listExistingVersionsForSlotPrefix,
   listRecentMigrationRuns,
@@ -72,6 +74,7 @@ import {
   recordMigrationRunInDb,
   recordStorageObjectInDb,
   saveStorageLimitsToDb,
+  type ActiveSlotObject,
   type SupabaseRestTarget,
 } from './storageTelemetryDb.js';
 import { evaluateStorageUsage } from './usageTracker.js';
@@ -156,6 +159,98 @@ interface StreamTokenPayload {
   uid: string;
   format: 'audio' | 'video';
   exp: number;
+}
+
+interface UploadAllocationTokenPayload {
+  objectPath: string;
+  storyId: string;
+  episodeId: string | null;
+  slotPrefix: string;
+  version: number;
+  assetId: string;
+  issuedAtMs: number;
+}
+
+const ALLOCATION_TOKEN_TTL_SEC = 60 * 60; // 60 minutes (covers upload + verification retries)
+
+async function mintUploadAllocationToken(
+  payload: UploadAllocationTokenPayload,
+  env: StorageEnv
+): Promise<string | null> {
+  const secretBytes = await resolveSigningSecretBytes(env);
+  if (!secretBytes) return null;
+  const fullPayload = { ...payload, exp: payload.issuedAtMs + ALLOCATION_TOKEN_TTL_SEC * 1000 };
+  const encodedPayload = bytesToBase64Url(TEXT_ENCODER.encode(JSON.stringify(fullPayload)));
+  const key = await crypto.subtle.importKey(
+    'raw',
+    secretBytes.buffer.slice(secretBytes.byteOffset, secretBytes.byteOffset + secretBytes.byteLength) as ArrayBuffer,
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const sig = new Uint8Array(
+    await crypto.subtle.sign('HMAC', key, TEXT_ENCODER.encode(`alloc:${encodedPayload}`))
+  );
+  return `${encodedPayload}.${bytesToBase64Url(sig)}`;
+}
+
+async function verifyUploadAllocationToken(
+  token: string,
+  env: StorageEnv
+): Promise<(UploadAllocationTokenPayload & { exp: number }) | null> {
+  const secretBytes = await resolveSigningSecretBytes(env);
+  if (!secretBytes) return null;
+  const parts = token.split('.');
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+  try {
+    const provided = base64UrlToBytes(parts[1]);
+    const key = await crypto.subtle.importKey(
+      'raw',
+      secretBytes.buffer.slice(secretBytes.byteOffset, secretBytes.byteOffset + secretBytes.byteLength) as ArrayBuffer,
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['verify']
+    );
+    const ok = await crypto.subtle.verify(
+      'HMAC',
+      key,
+      provided.buffer.slice(provided.byteOffset, provided.byteOffset + provided.byteLength) as ArrayBuffer,
+      TEXT_ENCODER.encode(`alloc:${parts[0]}`)
+    );
+    if (!ok) return null;
+    const decoded = JSON.parse(TEXT_DECODER.decode(base64UrlToBytes(parts[0]))) as Partial<
+      UploadAllocationTokenPayload & { exp: number }
+    >;
+    if (
+      typeof decoded.objectPath !== 'string' ||
+      typeof decoded.storyId !== 'string' ||
+      typeof decoded.slotPrefix !== 'string' ||
+      typeof decoded.version !== 'number' ||
+      typeof decoded.assetId !== 'string' ||
+      typeof decoded.issuedAtMs !== 'number' ||
+      typeof decoded.exp !== 'number' ||
+      decoded.exp < Date.now()
+    ) {
+      return null;
+    }
+    return decoded as UploadAllocationTokenPayload & { exp: number };
+  } catch {
+    return null;
+  }
+}
+
+function isCandidateOlderThanActive(
+  candidate: { objectPath: string; version: number; issuedAtMs: number },
+  active: ActiveSlotObject
+): boolean {
+  if (active.objectPath === candidate.objectPath) return false;
+  if (candidate.version < active.version) return true;
+  if (candidate.version > active.version) return false;
+  // Same allocated version (concurrent requests): order by server allocation time,
+  // then lexicographically by unique objectPath for strict determinism.
+  if (candidate.issuedAtMs < active.createdAtMs) return true;
+  if (candidate.issuedAtMs > active.createdAtMs) return false;
+  return candidate.objectPath < active.objectPath;
 }
 
 async function mintProxyStreamToken(
@@ -571,7 +666,9 @@ export async function handleStorageApiRequest(
         (typeof storyRow.slug === 'string' && storyRow.slug.trim()) ||
         storyId;
 
-      // Determine exact next version number (v1, v2, v3...) inside the target folder
+      // Determine exact next version number (v1, v2, v3...) inside the target folder.
+      // CRITICAL: Never treat a failed version lookup as empty/v1 — fail safely so
+      // existing working media is never overwritten or collided with.
       const sampleV1Path = generateVersionedObjectPath({
         creatorFolder,
         storyTitleOrSlug,
@@ -583,8 +680,24 @@ export async function handleStorageApiRequest(
         ext: allowed.ext,
       });
       const slotPrefix = sampleV1Path.slice(0, sampleV1Path.lastIndexOf('/') + 1);
-      const existingVersions = await listExistingVersionsForSlotPrefix(supa, slotPrefix);
-      const nextVersion = computeNextAssetVersion(existingVersions);
+      const versionLookup = await listExistingVersionsForSlotPrefix(supa, slotPrefix);
+      if (!versionLookup.ok) {
+        return jsonResp(
+          {
+            code: 'version_lookup_failed',
+            retryable: true,
+            error:
+              'Unable to verify existing media versions right now. Please retry the upload in a moment. Your current media has not been changed.',
+          },
+          503,
+          cors
+        );
+      }
+      const nextVersion = computeNextAssetVersion(versionLookup.versions);
+      // Allocate a collision-resistant CSPRNG asset ID so even 50+ simultaneous uploads
+      // or multi-tab replacements receive strictly unique, immutable object paths.
+      const assetId = generateMediaAssetId();
+      const issuedAtMs = Date.now();
 
       const objectPath = generateVersionedObjectPath({
         creatorFolder,
@@ -594,6 +707,7 @@ export async function handleStorageApiRequest(
         purpose,
         episodeNumber,
         version: nextVersion,
+        assetId,
         ext: allowed.ext,
       });
 
@@ -604,6 +718,19 @@ export async function handleStorageApiRequest(
         config: storageConfig,
         env,
       });
+
+      const allocationToken = await mintUploadAllocationToken(
+        {
+          objectPath: uploadGrant.objectPath,
+          storyId,
+          episodeId: episodeId ?? null,
+          slotPrefix,
+          version: nextVersion,
+          assetId,
+          issuedAtMs,
+        },
+        env
+      );
 
       await incrementDailyStorageUsage(supa, { classCOps: 1 });
 
@@ -617,6 +744,8 @@ export async function handleStorageApiRequest(
           contentType: allowed.mimeType,
           category: allowed.category,
           version: nextVersion,
+          assetId,
+          ...(allocationToken ? { allocationToken } : {}),
           episodeNumber,
           expiresAt: uploadGrant.expiresAt,
         },
@@ -734,6 +863,74 @@ export async function handleStorageApiRequest(
       const slotPrefix = objectPath.slice(0, objectPath.lastIndexOf('/') + 1);
       const version = parsedPath?.version ?? 1;
 
+      const rawAllocationToken =
+        typeof body.allocationToken === 'string' ? body.allocationToken.trim() : '';
+      let issuedAtMs = Date.now();
+      if (rawAllocationToken) {
+        const verifiedAlloc = await verifyUploadAllocationToken(rawAllocationToken, env);
+        if (
+          !verifiedAlloc ||
+          verifiedAlloc.objectPath !== objectPath ||
+          verifiedAlloc.storyId !== storyId
+        ) {
+          return jsonResp(
+            {
+              code: 'invalid_allocation_token',
+              error: 'Upload allocation token is invalid or does not match this media object.',
+            },
+            400,
+            cors
+          );
+        }
+        issuedAtMs = verifiedAlloc.issuedAtMs;
+      }
+
+      // Guard against stale upload completions overwriting a newer committed asset.
+      const activeLookup = await getActiveObjectsForSlotPrefix(supa, slotPrefix);
+      if (activeLookup.ok && activeLookup.objects.length > 0) {
+        const newerActive = activeLookup.objects.find((active) =>
+          isCandidateOlderThanActive({ objectPath, version, issuedAtMs }, active)
+        );
+        if (newerActive) {
+          // Record late upload safely as 'superseded' — NEVER delete it from Backblaze B2
+          // and NEVER supersede the newer active asset.
+          await Promise.all([
+            recordStorageObjectInDb(supa, {
+              objectPath,
+              storyId,
+              episodeId,
+              ownerUid: authRes.user.uid,
+              provider: storageConfig.provider,
+              category,
+              mimeType,
+              sizeBytes: totalSizeBytes,
+              etag,
+              version,
+              status: 'superseded',
+              createdAtIso: new Date(issuedAtMs).toISOString(),
+            }),
+            incrementDailyStorageUsage(supa, {
+              classBOps: 1,
+              originBytes: headerBytes.byteLength,
+            }),
+          ]);
+
+          return jsonResp(
+            {
+              ok: false,
+              code: 'stale_upload_superseded',
+              superseded: true,
+              activeObjectPath: newerActive.objectPath,
+              objectPath,
+              error:
+                'A newer upload is already active for this media slot. Your older upload was preserved without replacing the current asset.',
+            },
+            409,
+            cors
+          );
+        }
+      }
+
       await Promise.all([
         recordStorageObjectInDb(supa, {
           objectPath,
@@ -747,8 +944,10 @@ export async function handleStorageApiRequest(
           etag,
           version,
           status: 'active',
+          createdAtIso: new Date(issuedAtMs).toISOString(),
         }),
-        // Keep old versions in B2, just mark them 'superseded' for manual Admin cleanup
+        // Keep old versions in B2, just mark them 'superseded' strictly within this slotPrefix
+        // (audio replacements never affect video objects, and vice versa).
         markPreviousSlotVersionsSuperseded(supa, slotPrefix, objectPath),
         incrementDailyStorageUsage(supa, {
           classBOps: 1, // Single ranged GET for size + 64-byte magic check
@@ -769,6 +968,7 @@ export async function handleStorageApiRequest(
           mimeType,
           etag,
           version,
+          ...(parsedPath?.assetId ? { assetId: parsedPath.assetId } : {}),
           detectedFormat: magic.detected,
         },
         200,

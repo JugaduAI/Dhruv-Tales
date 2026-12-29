@@ -155,6 +155,29 @@ export function buildStoryFolderName(storyTitleOrSlug: string, storyFolderId: st
 
 export type StructuredMediaPurpose = 'audio' | 'video' | 'demo' | 'trailer' | 'cover';
 
+const MEDIA_ASSET_ID_REGEX = /^[a-z0-9]{8,32}$/;
+
+/**
+ * Generates a collision-resistant lowercase hex media asset identifier (16 chars = 64 bits
+ * of CSPRNG entropy via Web Crypto — zero Node.js built-ins, Cloudflare Worker safe).
+ * Combined with the version prefix (e.g. `ep-1-v2-a1b2c3d4e5f60718.mp3`), guarantees
+ * globally unique immutable object paths even under concurrent uploads.
+ */
+export function generateMediaAssetId(): string {
+  const buf = new Uint8Array(8);
+  globalThis.crypto.getRandomValues(buf);
+  let out = '';
+  for (let i = 0; i < buf.length; i++) {
+    out += buf[i].toString(16).padStart(2, '0');
+  }
+  return out;
+}
+
+export function isValidMediaAssetId(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  return MEDIA_ASSET_ID_REGEX.test(value.trim());
+}
+
 export interface StructuredObjectPathInput {
   creatorFolder: string;
   storyTitleOrSlug: string;
@@ -162,6 +185,8 @@ export interface StructuredObjectPathInput {
   purpose: StructuredMediaPurpose;
   episodeNumber?: number;
   version: number;
+  /** Optional collision-resistant immutable identifier appended after `-v<N>`. */
+  assetId?: string;
   ext: string;
 }
 
@@ -191,23 +216,28 @@ export function buildStructuredStoragePath(input: StructuredObjectPathInput): st
   }
 
   const base = `${STORAGE_ROOT_PREFIX}/${rawCreatorFolder}/${storyFolder}`;
+  const rawAssetId = typeof input.assetId === 'string' ? input.assetId.trim().toLowerCase() : '';
+  if (rawAssetId && !MEDIA_ASSET_ID_REGEX.test(rawAssetId)) {
+    throw new Error('Invalid media asset ID format.');
+  }
+  const versionSuffix = rawAssetId ? `-v${version}-${rawAssetId}` : `-v${version}`;
 
   if (input.purpose === 'cover') {
-    return `${base}/cover/cover-v${version}.${ext}`;
+    return `${base}/cover/cover${versionSuffix}.${ext}`;
   }
 
   if (input.purpose === 'trailer') {
-    return `${base}/${cleanStoryFolderId}_trailer/trailer-v${version}.${ext}`;
+    return `${base}/${cleanStoryFolderId}_trailer/trailer${versionSuffix}.${ext}`;
   }
 
   const epNum = Math.max(1, Math.min(10000, Math.floor(input.episodeNumber ?? 1)));
   if (input.purpose === 'demo') {
-    return `${base}/ep-${epNum}/demo/ep-${epNum}-demo-v${version}.${ext}`;
+    return `${base}/ep-${epNum}/demo/ep-${epNum}-demo${versionSuffix}.${ext}`;
   }
   if (input.purpose === 'video') {
-    return `${base}/ep-${epNum}/video/ep-${epNum}-v${version}.${ext}`;
+    return `${base}/ep-${epNum}/video/ep-${epNum}${versionSuffix}.${ext}`;
   }
-  return `${base}/ep-${epNum}/audio/ep-${epNum}-v${version}.${ext}`;
+  return `${base}/ep-${epNum}/audio/ep-${epNum}${versionSuffix}.${ext}`;
 }
 
 export interface ParsedStructuredStoragePath {
@@ -217,20 +247,22 @@ export interface ParsedStructuredStoragePath {
   purpose: StructuredMediaPurpose;
   episodeNumber?: number;
   version: number;
+  assetId?: string;
   ext: string;
 }
 
 const STRUCTURED_COVER_RE =
-  /^Dhruv-Tales\/([a-z0-9-]+_[0-9]{11})\/([a-z0-9-]+_([a-z0-9]+))\/cover\/cover-v([1-9][0-9]*)\.([a-z0-9]+)$/;
+  /^Dhruv-Tales\/([a-z0-9-]+_[0-9]{11})\/([a-z0-9-]+_([a-z0-9]+))\/cover\/cover-v([1-9][0-9]*)(?:-([a-z0-9]{8,32}))?\.([a-z0-9]+)$/;
 const STRUCTURED_TRAILER_RE =
-  /^Dhruv-Tales\/([a-z0-9-]+_[0-9]{11})\/([a-z0-9-]+_([a-z0-9]+))\/([a-z0-9]+)_trailer\/trailer-v([1-9][0-9]*)\.([a-z0-9]+)$/;
+  /^Dhruv-Tales\/([a-z0-9-]+_[0-9]{11})\/([a-z0-9-]+_([a-z0-9]+))\/([a-z0-9]+)_trailer\/trailer-v([1-9][0-9]*)(?:-([a-z0-9]{8,32}))?\.([a-z0-9]+)$/;
 const STRUCTURED_EP_MEDIA_RE =
-  /^Dhruv-Tales\/([a-z0-9-]+_[0-9]{11})\/([a-z0-9-]+_([a-z0-9]+))\/ep-([1-9][0-9]*)\/(audio|video)\/ep-([1-9][0-9]*)-v([1-9][0-9]*)\.([a-z0-9]+)$/;
+  /^Dhruv-Tales\/([a-z0-9-]+_[0-9]{11})\/([a-z0-9-]+_([a-z0-9]+))\/ep-([1-9][0-9]*)\/(audio|video)\/ep-([1-9][0-9]*)-v([1-9][0-9]*)(?:-([a-z0-9]{8,32}))?\.([a-z0-9]+)$/;
 const STRUCTURED_EP_DEMO_RE =
-  /^Dhruv-Tales\/([a-z0-9-]+_[0-9]{11})\/([a-z0-9-]+_([a-z0-9]+))\/ep-([1-9][0-9]*)\/demo\/ep-([1-9][0-9]*)-demo-v([1-9][0-9]*)\.([a-z0-9]+)$/;
+  /^Dhruv-Tales\/([a-z0-9-]+_[0-9]{11})\/([a-z0-9-]+_([a-z0-9]+))\/ep-([1-9][0-9]*)\/demo\/ep-([1-9][0-9]*)-demo-v([1-9][0-9]*)(?:-([a-z0-9]{8,32}))?\.([a-z0-9]+)$/;
 
 /**
  * Parses and strictly validates a structured `Dhruv-Tales/...` Backblaze B2 relative object path.
+ * Accepts both legacy (`...-v1.mp3`) and collision-resistant (`...-v2-<assetId>.mp3`) paths.
  * Returns null if the path does not match the exact approved folder hierarchy.
  */
 export function parseStructuredStoragePath(objectPath: string): ParsedStructuredStoragePath | null {
@@ -249,7 +281,8 @@ export function parseStructuredStoragePath(objectPath: string): ParsedStructured
       storyFolderId: m[3],
       purpose: 'cover',
       version: Number(m[4]),
-      ext: m[5],
+      ...(m[5] ? { assetId: m[5] } : {}),
+      ext: m[6],
     };
   }
 
@@ -262,7 +295,8 @@ export function parseStructuredStoragePath(objectPath: string): ParsedStructured
       storyFolderId: m[3],
       purpose: 'trailer',
       version: Number(m[5]),
-      ext: m[6],
+      ...(m[6] ? { assetId: m[6] } : {}),
+      ext: m[7],
     };
   }
 
@@ -276,7 +310,8 @@ export function parseStructuredStoragePath(objectPath: string): ParsedStructured
       purpose: m[5] as 'audio' | 'video',
       episodeNumber: Number(m[4]),
       version: Number(m[7]),
-      ext: m[8],
+      ...(m[8] ? { assetId: m[8] } : {}),
+      ext: m[9],
     };
   }
 
@@ -290,7 +325,8 @@ export function parseStructuredStoragePath(objectPath: string): ParsedStructured
       purpose: 'demo',
       episodeNumber: Number(m[4]),
       version: Number(m[6]),
-      ext: m[7],
+      ...(m[7] ? { assetId: m[7] } : {}),
+      ext: m[8],
     };
   }
 

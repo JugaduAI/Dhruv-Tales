@@ -110,6 +110,7 @@ export function generateVersionedObjectPath(input: {
   purpose?: 'episode' | 'trailer' | 'demo' | 'cover';
   episodeNumber?: number;
   version?: number;
+  assetId?: string;
   ext: string;
 }): string {
   let structuredPurpose: StructuredMediaPurpose;
@@ -132,6 +133,7 @@ export function generateVersionedObjectPath(input: {
     purpose: structuredPurpose,
     episodeNumber: input.episodeNumber,
     version: input.version ?? 1,
+    ...(input.assetId ? { assetId: input.assetId } : {}),
     ext: input.ext,
   });
 }
