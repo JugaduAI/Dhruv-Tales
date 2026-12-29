@@ -10,14 +10,34 @@ export type UserPresenceState = 'active' | 'inactive';
 /** Mark a signed-in user inactive after 60 seconds without interaction. */
 export const USER_INACTIVE_TIMEOUT_MS = 60_000;
 
-/** Send an active presence + session-validity heartbeat every 25 seconds while interacting. */
-export const SESSION_HEARTBEAT_INTERVAL_MS = 25_000;
+/** Send an active presence + session-validity heartbeat every 45 seconds (leader tab only). */
+export const SESSION_HEARTBEAT_INTERVAL_MS = 45_000;
 
 /**
- * Fallback staleness window for live Admin Panel presence: if a browser crashes or drops
- * offline without sending an inactive beacon, its status shows inactive after 90s.
+ * Fallback staleness window for live Admin Panel presence: 3x the 45s heartbeat interval
+ * so active users never flicker inactive while dead/crashed tabs drop off cleanly.
  */
-export const ACTIVE_SESSION_STALE_MS = 90_000;
+export const ACTIVE_SESSION_STALE_MS = 135_000;
+
+/**
+ * Minimum gap between routine `profiles.last_seen` writes when presence state hasn't changed.
+ * Keeps `last_seen` accurate without hammering `profiles` UPDATE triggers/Realtime broadcasts.
+ */
+export const PROFILE_LAST_SEEN_MIN_WRITE_MS = 60_000;
+
+export function shouldWriteProfileLastSeen(params: {
+  previousLastSeenMs?: number | null;
+  nowMs?: number;
+  presenceChanged?: boolean;
+  minGapMs?: number;
+}): boolean {
+  if (params.presenceChanged) return true;
+  const prev = typeof params.previousLastSeenMs === 'number' ? params.previousLastSeenMs : 0;
+  if (!Number.isFinite(prev) || prev <= 0) return true;
+  const now = params.nowMs ?? Date.now();
+  const minGap = params.minGapMs ?? PROFILE_LAST_SEEN_MIN_WRITE_MS;
+  return now - prev >= minGap;
+}
 
 /**
  * Maximum concurrent-device warnings before automatic account ban.

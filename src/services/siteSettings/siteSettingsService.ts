@@ -1,5 +1,6 @@
 import { isSupabaseConfigured, supabase } from '../../lib/supabase';
 import type { SiteSettings } from '../../types';
+import { CACHE_TTLS, publicAppCache } from '../cache/appCache';
 import {
   DEFAULT_HERO_BANNERS,
   DEFAULT_HOMEPAGE_SECTIONS,
@@ -25,6 +26,13 @@ export {
 };
 
 const SITE_SETTINGS_STORAGE_KEY = 'dhruvtales_site_settings_cache_v1';
+const SITE_SETTINGS_CACHE_KEY = 'catalog:homepage:site_settings';
+const SITE_SETTINGS_COLUMNS =
+  'id,branding,footer,hero_banners,homepage_sections,languages,default_language,legal_pages,updated_at,updated_by_uid';
+
+export function invalidateSiteSettingsCache(): void {
+  publicAppCache.invalidate(SITE_SETTINGS_CACHE_KEY);
+}
 
 /**
  * Applies validated theme colors and document title from SiteSettings live without redeploy.
@@ -83,38 +91,48 @@ export function saveCachedSiteSettings(settings: SiteSettings): void {
   } catch {
     // Ignore storage quota issues
   }
+  publicAppCache.set(SITE_SETTINGS_CACHE_KEY, settings, CACHE_TTLS.HOMEPAGE_MS);
 }
 
-export async function fetchSiteSettings(): Promise<SiteSettings> {
+export async function fetchSiteSettings(options?: {
+  forceRefresh?: boolean;
+}): Promise<SiteSettings> {
   if (!isSupabaseConfigured) {
     return loadCachedSiteSettings();
   }
-  try {
-    const { data, error } = await supabase
-      .from('site_settings')
-      .select('*')
-      .eq('id', 'main')
-      .maybeSingle();
+  return publicAppCache.getOrLoad(
+    SITE_SETTINGS_CACHE_KEY,
+    CACHE_TTLS.HOMEPAGE_MS,
+    async () => {
+      try {
+        const { data, error } = await supabase
+          .from('site_settings')
+          .select(SITE_SETTINGS_COLUMNS)
+          .eq('id', 'main')
+          .maybeSingle();
 
-    if (error || !data) {
-      return loadCachedSiteSettings();
-    }
+        if (error || !data) {
+          return loadCachedSiteSettings();
+        }
 
-    const row = data as Record<string, unknown>;
-    const sanitized = sanitizeSiteSettings({
-      branding: row.branding,
-      footer: row.footer,
-      heroBanners: row.hero_banners,
-      homepageSections: row.homepage_sections,
-      languages: row.languages,
-      defaultLanguage: row.default_language,
-      legalPages: row.legal_pages,
-      updatedAt: row.updated_at ? Date.parse(String(row.updated_at)) || undefined : undefined,
-      updatedByUid: typeof row.updated_by_uid === 'string' ? row.updated_by_uid : undefined,
-    });
-    saveCachedSiteSettings(sanitized);
-    return sanitized;
-  } catch {
-    return loadCachedSiteSettings();
-  }
+        const row = data as Record<string, unknown>;
+        const sanitized = sanitizeSiteSettings({
+          branding: row.branding,
+          footer: row.footer,
+          heroBanners: row.hero_banners,
+          homepageSections: row.homepage_sections,
+          languages: row.languages,
+          defaultLanguage: row.default_language,
+          legalPages: row.legal_pages,
+          updatedAt: row.updated_at ? Date.parse(String(row.updated_at)) || undefined : undefined,
+          updatedByUid: typeof row.updated_by_uid === 'string' ? row.updated_by_uid : undefined,
+        });
+        saveCachedSiteSettings(sanitized);
+        return sanitized;
+      } catch {
+        return loadCachedSiteSettings();
+      }
+    },
+    { forceRefresh: options?.forceRefresh }
+  );
 }

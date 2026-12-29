@@ -45,6 +45,14 @@ import {
   type DbRow,
 } from './mappers';
 
+import {
+  CATEGORY_COLUMNS,
+  CREATOR_COLUMNS,
+  EPISODE_COLUMNS,
+  STORY_COLUMNS,
+} from './catalogService';
+import { invalidateCatalogCaches } from '../cache/appCache';
+
 export interface AdminDashboardBundle {
   users: UserProfile[];
   creatorRequests: CreatorRequest[];
@@ -56,6 +64,46 @@ export interface AdminDashboardBundle {
   coinPackages: CoinPackage[];
   economySettings: EconomySettings;
   auditLogs: AuditLogEntry[];
+}
+
+export interface AdminDashboardCounts {
+  users: number;
+  bannedUsers: number;
+  pendingRequests: number;
+  stories: number;
+  deletedStories: number;
+  episodes: number;
+  creators: number;
+  auditLogs: number;
+}
+
+export interface AdminPagedResult<T> {
+  items: T[];
+  totalCount: number;
+  page: number;
+  pageSize: number;
+  hasMore: boolean;
+}
+
+export const ADMIN_PROFILE_COLUMNS =
+  'id,email,phone_number,display_name,avatar_url,avatar_initials,bio,preferred_language,preferred_format,user_code,role,banned,is_disabled,warning_count,banned_at,ban_reason,last_seen,created_at,updated_at';
+export const ADMIN_SESSION_COLUMNS = 'user_id,session_id,device_info,updated_at';
+export const ADMIN_REQUEST_COLUMNS =
+  'id,user_id,user_email,user_name,studio_name,handle,language,pitch,sample_link,status,review_note,reviewed_by_uid,created_at,updated_at';
+export const ADMIN_WALLET_COLUMNS =
+  'user_id,stars,lifetime_purchased,lifetime_spent,updated_at';
+export const ADMIN_PACKAGE_COLUMNS =
+  'id,name,name_hi,coins,bonus_coins,price_inr,active,sort_order,created_at,updated_at';
+export const ADMIN_ECONOMY_COLUMNS =
+  'id,daily_free_enabled,daily_free_limit,updated_at,updated_by_uid';
+export const ADMIN_AUDIT_COLUMNS =
+  'id,admin_id,admin_email,action,target,target_id,summary,created_at';
+
+function computeAdminPage(page = 1, pageSize = 50): { page: number; pageSize: number; from: number; to: number } {
+  const safePage = Math.max(1, Math.floor(page));
+  const safeSize = Math.max(1, Math.min(200, Math.floor(pageSize)));
+  const from = (safePage - 1) * safeSize;
+  return { page: safePage, pageSize: safeSize, from, to: from + safeSize - 1 };
 }
 
 function requireConfigured(): void {
@@ -88,6 +136,15 @@ async function recordAdminAudit(
     created_at: nowIso,
   });
 
+  if (
+    targetCollection === 'stories' ||
+    targetCollection === 'episodes' ||
+    targetCollection === 'creators' ||
+    targetCollection === 'categories'
+  ) {
+    invalidateCatalogCaches(targetCollection === 'stories' ? targetId : undefined);
+  }
+
   return {
     id,
     actorUid: actor.uid,
@@ -100,7 +157,159 @@ async function recordAdminAudit(
   };
 }
 
-export async function fetchAdminDashboardBundle(): Promise<AdminDashboardBundle> {
+/**
+ * Lightweight exact DB row counts (head: true — transfers zero row payloads).
+ */
+export async function fetchAdminDashboardCounts(): Promise<AdminDashboardCounts> {
+  if (!isSupabaseConfigured) {
+    return {
+      users: 0,
+      bannedUsers: 0,
+      pendingRequests: 0,
+      stories: 0,
+      deletedStories: 0,
+      episodes: 0,
+      creators: 0,
+      auditLogs: 0,
+    };
+  }
+  const [
+    usersRes,
+    bannedRes,
+    pendingReqRes,
+    storiesRes,
+    deletedStoriesRes,
+    episodesRes,
+    creatorsRes,
+    auditRes,
+  ] = await Promise.all([
+    supabase.from('profiles').select('id', { count: 'exact', head: true }),
+    supabase.from('profiles').select('id', { count: 'exact', head: true }).eq('banned', true),
+    supabase.from('creator_requests').select('id', { count: 'exact', head: true }).eq('status', 'pending'),
+    supabase.from('stories').select('id', { count: 'exact', head: true }).eq('is_deleted', false),
+    supabase.from('stories').select('id', { count: 'exact', head: true }).eq('is_deleted', true),
+    supabase.from('episodes').select('id', { count: 'exact', head: true }).eq('is_deleted', false),
+    supabase.from('creators').select('id', { count: 'exact', head: true }),
+    supabase.from('audit_logs').select('id', { count: 'exact', head: true }),
+  ]);
+
+  return {
+    users: usersRes.count ?? 0,
+    bannedUsers: bannedRes.count ?? 0,
+    pendingRequests: pendingReqRes.count ?? 0,
+    stories: storiesRes.count ?? 0,
+    deletedStories: deletedStoriesRes.count ?? 0,
+    episodes: episodesRes.count ?? 0,
+    creators: creatorsRes.count ?? 0,
+    auditLogs: auditRes.count ?? 0,
+  };
+}
+
+export async function fetchAdminUsersPage(options?: {
+  page?: number;
+  pageSize?: number;
+  search?: string;
+}): Promise<AdminPagedResult<UserProfile>> {
+  const { page, pageSize, from, to } = computeAdminPage(options?.page ?? 1, options?.pageSize ?? 50);
+  if (!isSupabaseConfigured) {
+    return { items: [], totalCount: 0, page, pageSize, hasMore: false };
+  }
+  let query = supabase
+    .from('profiles')
+    .select(ADMIN_PROFILE_COLUMNS, { count: 'exact' });
+  const term = (options?.search ?? '').replace(/[%_,()]/g, ' ').trim().slice(0, 80);
+  if (term) {
+    const p = `%${term}%`;
+    query = query.or(`display_name.ilike.${p},email.ilike.${p},user_code.ilike.${p}`);
+  }
+  const { data, error, count } = await query
+    .order('created_at', { ascending: false })
+    .order('id', { ascending: true })
+    .range(from, to);
+  if (error) throw new Error(error.message);
+
+  const profileRows = (data ?? []) as DbRow[];
+  const userIds = profileRows.map((r) => String(r.id ?? '')).filter(Boolean);
+  const sessionByUid = new Map<string, DbRow>();
+  if (userIds.length > 0) {
+    const { data: sessionRows } = await supabase
+      .from('sessions')
+      .select(ADMIN_SESSION_COLUMNS)
+      .in('user_id', userIds);
+    for (const s of (sessionRows ?? []) as DbRow[]) {
+      if (typeof s.user_id === 'string') sessionByUid.set(s.user_id, s);
+    }
+  }
+  const items = profileRows.map((r) => mapProfileRow(r, sessionByUid.get(String(r.id ?? '')) ?? null));
+  const totalCount = typeof count === 'number' ? count : items.length;
+  return { items, totalCount, page, pageSize, hasMore: from + items.length < totalCount };
+}
+
+export async function fetchAdminEpisodesForStory(
+  storyId: string,
+  options?: { page?: number; pageSize?: number }
+): Promise<AdminPagedResult<Episode>> {
+  const { page, pageSize, from, to } = computeAdminPage(options?.page ?? 1, options?.pageSize ?? 50);
+  if (!isSupabaseConfigured || !storyId) {
+    return { items: [], totalCount: 0, page, pageSize, hasMore: false };
+  }
+  const { data, error, count } = await supabase
+    .from('episodes')
+    .select(EPISODE_COLUMNS, { count: 'exact' })
+    .eq('story_id', storyId)
+    .order('episode_number', { ascending: true })
+    .order('id', { ascending: true })
+    .range(from, to);
+  if (error) throw new Error(error.message);
+  const items = ((data ?? []) as DbRow[]).map(mapEpisodeRow);
+  const totalCount = typeof count === 'number' ? count : items.length;
+  return { items, totalCount, page, pageSize, hasMore: from + items.length < totalCount };
+}
+
+export async function fetchAdminAuditLogsPage(options?: {
+  page?: number;
+  pageSize?: number;
+  action?: string;
+}): Promise<AdminPagedResult<AuditLogEntry>> {
+  const { page, pageSize, from, to } = computeAdminPage(options?.page ?? 1, options?.pageSize ?? 50);
+  if (!isSupabaseConfigured) {
+    return { items: [], totalCount: 0, page, pageSize, hasMore: false };
+  }
+  let query = supabase
+    .from('audit_logs')
+    .select(ADMIN_AUDIT_COLUMNS, { count: 'exact' });
+  if (options?.action && options.action !== 'all') {
+    query = query.eq('action', options.action);
+  }
+  const { data, error, count } = await query
+    .order('created_at', { ascending: false })
+    .order('id', { ascending: true })
+    .range(from, to);
+  if (error) throw new Error(error.message);
+  const items = ((data ?? []) as DbRow[]).map(mapAuditLogRow);
+  const totalCount = typeof count === 'number' ? count : items.length;
+  return { items, totalCount, page, pageSize, hasMore: from + items.length < totalCount };
+}
+
+export async function fetchAdminSessionsSnapshot(): Promise<Map<string, DbRow>> {
+  const sessionByUid = new Map<string, DbRow>();
+  if (!isSupabaseConfigured) return sessionByUid;
+  const { data } = await supabase
+    .from('sessions')
+    .select(ADMIN_SESSION_COLUMNS)
+    .order('updated_at', { ascending: false })
+    .limit(200);
+  for (const row of (data ?? []) as DbRow[]) {
+    if (typeof row.user_id === 'string') {
+      sessionByUid.set(row.user_id, row);
+    }
+  }
+  return sessionByUid;
+}
+
+export async function fetchAdminDashboardBundle(options?: {
+  activeTab?: string;
+}): Promise<AdminDashboardBundle> {
   if (!isSupabaseConfigured) {
     return {
       users: [],
@@ -116,6 +325,10 @@ export async function fetchAdminDashboardBundle(): Promise<AdminDashboardBundle>
     };
   }
 
+  // Explicit columns — eliminates select('*') over-fetching while keeping all tabs populated
+  const tab = options?.activeTab;
+  const includeEpisodes = !tab || tab === 'stories' || tab === 'economy';
+
   const [
     profilesRes,
     sessionsRes,
@@ -129,25 +342,59 @@ export async function fetchAdminDashboardBundle(): Promise<AdminDashboardBundle>
     economyRes,
     auditRes,
   ] = await Promise.all([
-    supabase.from('profiles').select('*').order('created_at', { ascending: false }).limit(500),
-    supabase.from('sessions').select('*').limit(500),
     supabase
-      .from('creator_requests')
-      .select('*')
+      .from('profiles')
+      .select(ADMIN_PROFILE_COLUMNS)
       .order('created_at', { ascending: false })
       .limit(200),
-    supabase.from('stories').select('*').order('updated_at', { ascending: false }).limit(500),
-    supabase.from('episodes').select('*').order('episode_number', { ascending: true }).limit(2000),
-    supabase.from('creators').select('*').order('followers_count', { ascending: false }).limit(300),
-    supabase.from('categories').select('*').order('sort_order', { ascending: true }).limit(100),
-    supabase.from('wallets').select('*').limit(500),
-    supabase.from('coin_packages').select('*').order('sort_order', { ascending: true }).limit(50),
-    supabase.from('economy_settings').select('*').eq('id', 'economy').maybeSingle(),
+    supabase
+      .from('sessions')
+      .select(ADMIN_SESSION_COLUMNS)
+      .order('updated_at', { ascending: false })
+      .limit(200),
+    supabase
+      .from('creator_requests')
+      .select(ADMIN_REQUEST_COLUMNS)
+      .order('created_at', { ascending: false })
+      .limit(100),
+    supabase
+      .from('stories')
+      .select(STORY_COLUMNS)
+      .order('updated_at', { ascending: false })
+      .limit(200),
+    includeEpisodes
+      ? supabase
+          .from('episodes')
+          .select(EPISODE_COLUMNS)
+          .order('episode_number', { ascending: true })
+          .limit(500)
+      : Promise.resolve({ data: [] as DbRow[], error: null }),
+    supabase
+      .from('creators')
+      .select(CREATOR_COLUMNS)
+      .order('followers_count', { ascending: false })
+      .limit(200),
+    supabase
+      .from('categories')
+      .select(CATEGORY_COLUMNS)
+      .order('sort_order', { ascending: true })
+      .limit(100),
+    supabase.from('wallets').select(ADMIN_WALLET_COLUMNS).limit(200),
+    supabase
+      .from('coin_packages')
+      .select(ADMIN_PACKAGE_COLUMNS)
+      .order('sort_order', { ascending: true })
+      .limit(50),
+    supabase
+      .from('economy_settings')
+      .select(ADMIN_ECONOMY_COLUMNS)
+      .eq('id', 'economy')
+      .maybeSingle(),
     supabase
       .from('audit_logs')
-      .select('*')
+      .select(ADMIN_AUDIT_COLUMNS)
       .order('created_at', { ascending: false })
-      .limit(250),
+      .limit(100),
   ]);
 
   const sessionByUid = new Map<string, DbRow>();

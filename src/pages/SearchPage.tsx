@@ -1,13 +1,14 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { Search as SearchIcon, X } from 'lucide-react';
 import { StoryCard } from '../components/StoryCard';
 import { useAppData } from '../hooks/useAuthAndActivity';
 import { useLanguage } from '../hooks/useLanguage';
 import { filterAndSortStories } from '../services/access/episodeAccess';
-import type { Category, ListeningHistoryEntry } from '../types';
+import { fetchStoriesPage } from '../services/supabase/catalogService';
+import type { Category, ListeningHistoryEntry, Story } from '../types';
 
-const RESULTS_PAGE_SIZE = 10;
+const RESULTS_PAGE_SIZE = 15;
 
 export const SearchPage: React.FC = () => {
   const { lang, t } = useLanguage();
@@ -20,10 +21,16 @@ export const SearchPage: React.FC = () => {
   const selectedCreator = searchParams.get('creator') ?? 'all';
   const sortBy = (searchParams.get('sort') as 'popular' | 'rating' | 'recent') || 'popular';
 
-  // Local search state + 200ms debounce so typing stays crisp and avoids thrashing URL/filter work
+  // Local search state + 250ms debounce so typing stays crisp and avoids thrashing DB queries
   const [inputValue, setInputValue] = useState(urlQueryText);
   const [debouncedQuery, setDebouncedQuery] = useState(urlQueryText);
-  const [visibleCount, setVisibleCount] = useState(RESULTS_PAGE_SIZE);
+  const [page, setPage] = useState(1);
+  const [remoteStories, setRemoteStories] = useState<Story[]>([]);
+  const [remoteTotal, setRemoteTotal] = useState<number | null>(null);
+  const [remoteHasMore, setRemoteHasMore] = useState(false);
+  const [remoteLoading, setRemoteLoading] = useState(false);
+  const [remoteError, setRemoteError] = useState(false);
+  const requestSeqRef = useRef(0);
 
   useEffect(() => {
     setInputValue(urlQueryText);
@@ -54,19 +61,65 @@ export const SearchPage: React.FC = () => {
       if (inputValue !== urlQueryText) {
         updateParam('q', inputValue);
       }
-    }, 200);
+    }, 250);
     return () => window.clearTimeout(timer);
   }, [inputValue, urlQueryText, updateParam]);
 
   // Reset pagination whenever active filters change
   useEffect(() => {
-    setVisibleCount(RESULTS_PAGE_SIZE);
+    setPage(1);
   }, [debouncedQuery, selectedGenre, selectedLang, selectedCreator, sortBy]);
+
+  // DB-backed paginated search so results include stories beyond loaded pages
+  useEffect(() => {
+    const seq = ++requestSeqRef.current;
+    let active = true;
+    setRemoteLoading(true);
+    setRemoteError(false);
+
+    void fetchStoriesPage({
+      query: debouncedQuery,
+      genreId: selectedGenre,
+      language: selectedLang,
+      creatorId: selectedCreator,
+      sortBy,
+      page,
+      pageSize: RESULTS_PAGE_SIZE,
+    })
+      .then((res) => {
+        if (!active || seq !== requestSeqRef.current) return;
+        if (res.error) {
+          setRemoteError(true);
+          return;
+        }
+        setRemoteStories((prev) => {
+          if (page === 1) return res.stories;
+          const seen = new Set(prev.map((s) => s.id));
+          return [...prev, ...res.stories.filter((s) => !seen.has(s.id))];
+        });
+        setRemoteTotal(res.totalCount);
+        setRemoteHasMore(res.hasMore);
+      })
+      .catch(() => {
+        if (active && seq === requestSeqRef.current) {
+          setRemoteError(true);
+        }
+      })
+      .finally(() => {
+        if (active && seq === requestSeqRef.current) {
+          setRemoteLoading(false);
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [debouncedQuery, selectedGenre, selectedLang, selectedCreator, sortBy, page]);
 
   const resetFilters = () => {
     setInputValue('');
     setDebouncedQuery('');
-    setVisibleCount(RESULTS_PAGE_SIZE);
+    setPage(1);
     setSearchParams(new URLSearchParams(), { replace: true });
   };
 
@@ -86,7 +139,7 @@ export const SearchPage: React.FC = () => {
     return map;
   }, [history]);
 
-  const results = useMemo(
+  const localResults = useMemo(
     () =>
       filterAndSortStories(stories, {
         query: debouncedQuery,
@@ -98,12 +151,18 @@ export const SearchPage: React.FC = () => {
     [stories, debouncedQuery, selectedGenre, selectedLang, selectedCreator, sortBy]
   );
 
+  const usingRemote = !remoteError && remoteTotal !== null;
   const visibleResults = useMemo(
-    () => results.slice(0, visibleCount),
-    [results, visibleCount]
+    () => (usingRemote ? remoteStories : localResults.slice(0, page * RESULTS_PAGE_SIZE)),
+    [usingRemote, remoteStories, localResults, page]
   );
-
-  const hasMoreResults = visibleCount < results.length;
+  const results = useMemo(
+    () => (usingRemote ? { length: remoteTotal } : localResults),
+    [usingRemote, remoteTotal, localResults]
+  );
+  const hasMoreResults = usingRemote
+    ? remoteHasMore
+    : page * RESULTS_PAGE_SIZE < localResults.length;
 
   const hasActiveFilters =
     Boolean(inputValue) ||
@@ -328,7 +387,7 @@ export const SearchPage: React.FC = () => {
               <button
                 type="button"
                 data-testid="search-load-more"
-                onClick={() => setVisibleCount((prev) => prev + RESULTS_PAGE_SIZE)}
+                onClick={() => setPage((prev) => prev + 1)}
                 className="min-h-[44px] px-6 rounded-xl bg-[#141418] border border-white/15 text-xs font-semibold text-[#F5F3EE] hover:border-[#E5A93C]/50 hover:text-[#F3C669] transition-colors tabular-nums"
               >
                 {lang === 'hi'

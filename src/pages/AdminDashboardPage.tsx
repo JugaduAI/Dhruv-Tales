@@ -76,6 +76,7 @@ import {
   adminUpdateStoryModeration,
   adminUpdateStoryPriceOverride,
   fetchAdminDashboardBundle,
+  fetchAdminSessionsSnapshot,
   type AdminDashboardBundle,
 } from '../services/supabase/adminService';
 import { formatInr } from '../services/payments/PaymentProvider';
@@ -262,7 +263,7 @@ export const AdminDashboardPage: React.FC = () => {
       setLoading(true);
     }
     try {
-      const data = await fetchAdminDashboardBundle();
+      const data = await fetchAdminDashboardBundle({ activeTab });
       setBundle(data);
       if (!silent) {
         setDailyFreeEnabled(data.economySettings.dailyFreeEnabled);
@@ -282,64 +283,183 @@ export const AdminDashboardPage: React.FC = () => {
         setLoading(false);
       }
     }
-  }, []);
+  }, [activeTab]);
 
   useEffect(() => {
     void loadBundle();
   }, [loadBundle]);
 
-  // Live Admin Panel updates: Supabase Realtime on sessions & profiles + silent background refresh
+  // Targeted Admin Live Presence: patch individual Realtime row updates directly into state
+  // (0 extra DB queries per event) + lightweight 60s single-query session fallback poll (60 queries/hr vs 4,950/hr!)
   useEffect(() => {
-    let debounceTimer: number | null = null;
-    const triggerSilentRefresh = () => {
-      if (debounceTimer !== null) {
-        window.clearTimeout(debounceTimer);
-      }
-      debounceTimer = window.setTimeout(() => {
-        debounceTimer = null;
-        if (document.visibilityState === 'visible') {
-          void loadBundle({ silent: true });
-        }
-      }, 450);
-    };
-
     const channel = isSupabaseConfigured
       ? supabase
           .channel('admin-live-presence')
           .on(
             'postgres_changes',
             { event: '*', schema: 'public', table: 'sessions' },
-            triggerSilentRefresh
+            (payload) => {
+              const row = (payload.new || payload.old) as Record<string, unknown> | null;
+              const targetUid = typeof row?.user_id === 'string' ? row.user_id : '';
+              if (!targetUid) return;
+              const isDeleted = payload.eventType === 'DELETE';
+              const nextInfo =
+                !isDeleted && row?.device_info && typeof row.device_info === 'object'
+                  ? (row.device_info as Record<string, unknown>)
+                  : null;
+              setBundle((prev) => {
+                if (!prev) return prev;
+                return {
+                  ...prev,
+                  users: prev.users.map((u) => {
+                    if (u.uid !== targetUid) return u;
+                    if (isDeleted || !row?.session_id) {
+                      return { ...u, activeDevice: null };
+                    }
+                    const updatedMs = row.updated_at ? Date.parse(String(row.updated_at)) || Date.now() : Date.now();
+                    const prevInfo = u.activeDevice?.deviceInfo;
+                    return {
+                      ...u,
+                      activeDevice: {
+                        sessionId: String(row.session_id),
+                        deviceId: typeof nextInfo?.deviceId === 'string' ? nextInfo.deviceId : u.activeDevice?.deviceId ?? String(row.session_id),
+                        registeredAt: u.activeDevice?.registeredAt ?? updatedMs,
+                        lastSeen: updatedMs,
+                        presence: nextInfo?.presence === 'inactive' ? 'inactive' : 'active',
+                        lastInteractionAt:
+                          typeof nextInfo?.lastInteractionAt === 'number'
+                            ? nextInfo.lastInteractionAt
+                            : updatedMs,
+                        deviceInfo: nextInfo
+                          ? {
+                              label: typeof nextInfo.label === 'string' ? nextInfo.label : prevInfo?.label ?? 'Browser',
+                              platform: typeof nextInfo.platform === 'string' ? nextInfo.platform : prevInfo?.platform ?? 'web',
+                              userAgent: typeof nextInfo.userAgent === 'string' ? nextInfo.userAgent : prevInfo?.userAgent ?? '',
+                              deviceId: typeof nextInfo.deviceId === 'string' ? nextInfo.deviceId : prevInfo?.deviceId,
+                              presence: nextInfo.presence === 'inactive' ? 'inactive' : 'active',
+                              lastInteractionAt:
+                                typeof nextInfo.lastInteractionAt === 'number'
+                                  ? nextInfo.lastInteractionAt
+                                  : updatedMs,
+                            }
+                          : prevInfo ?? {
+                              label: 'Browser',
+                              platform: 'web',
+                              userAgent: '',
+                              presence: 'active',
+                              lastInteractionAt: updatedMs,
+                            },
+                      },
+                    };
+                  }),
+                };
+              });
+              setPresenceNowMs(Date.now());
+            }
           )
           .on(
             'postgres_changes',
             { event: 'UPDATE', schema: 'public', table: 'profiles' },
-            triggerSilentRefresh
+            (payload) => {
+              const row = payload.new as Record<string, unknown> | null;
+              if (!row) return;
+              const targetUid = typeof row.id === 'string' ? row.id : '';
+              if (!targetUid) return;
+              setBundle((prev) => {
+                if (!prev) return prev;
+                return {
+                  ...prev,
+                  users: prev.users.map((u) => {
+                    if (u.uid !== targetUid) return u;
+                    return {
+                      ...u,
+                      ...(typeof row.banned === 'boolean' ? { banned: row.banned } : {}),
+                      ...(typeof row.is_disabled === 'boolean' ? { isDisabled: row.is_disabled } : {}),
+                      ...(typeof row.warning_count === 'number' ? { warningCount: row.warning_count } : {}),
+                      ...(row.last_seen
+                        ? { lastSeen: Date.parse(String(row.last_seen)) || u.lastSeen }
+                        : {}),
+                    };
+                  }),
+                };
+              });
+              setPresenceNowMs(Date.now());
+            }
           )
           .subscribe()
       : null;
 
-    const pollInterval = window.setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        void loadBundle({ silent: true });
-      }
-    }, 8_000);
+    // Lightweight presence-only fallback (1 query/60s = 60 queries/idle hr, <300/hr target)
+    const presencePoll = window.setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
+      void fetchAdminSessionsSnapshot()
+        .then((sessionByUid) => {
+          setBundle((prev) => {
+            if (!prev) return prev;
+            return {
+              ...prev,
+              users: prev.users.map((u) => {
+                const row = sessionByUid.get(u.uid);
+                if (!row || !row.session_id) return { ...u, activeDevice: null };
+                const info =
+                  row.device_info && typeof row.device_info === 'object'
+                    ? (row.device_info as Record<string, unknown>)
+                    : null;
+                const prevInfo = u.activeDevice?.deviceInfo;
+                const updatedMs = row.updated_at ? Date.parse(String(row.updated_at)) || Date.now() : Date.now();
+                return {
+                  ...u,
+                  activeDevice: {
+                    sessionId: String(row.session_id),
+                    deviceId: typeof info?.deviceId === 'string' ? info.deviceId : u.activeDevice?.deviceId ?? String(row.session_id),
+                    registeredAt: u.activeDevice?.registeredAt ?? updatedMs,
+                    lastSeen: updatedMs,
+                    presence: info?.presence === 'inactive' ? 'inactive' : 'active',
+                    lastInteractionAt:
+                      typeof info?.lastInteractionAt === 'number' ? info.lastInteractionAt : updatedMs,
+                    deviceInfo: info
+                      ? {
+                          label: typeof info.label === 'string' ? info.label : prevInfo?.label ?? 'Browser',
+                          platform: typeof info.platform === 'string' ? info.platform : prevInfo?.platform ?? 'web',
+                          userAgent: typeof info.userAgent === 'string' ? info.userAgent : prevInfo?.userAgent ?? '',
+                          deviceId: typeof info.deviceId === 'string' ? info.deviceId : prevInfo?.deviceId,
+                          presence: info.presence === 'inactive' ? 'inactive' : 'active',
+                          lastInteractionAt:
+                            typeof info.lastInteractionAt === 'number' ? info.lastInteractionAt : updatedMs,
+                        }
+                      : prevInfo ?? {
+                          label: 'Browser',
+                          platform: 'web',
+                          userAgent: '',
+                          presence: 'active',
+                          lastInteractionAt: updatedMs,
+                        },
+                  },
+                };
+              }),
+            };
+          });
+          setPresenceNowMs(Date.now());
+        })
+        .catch(() => {
+          // Ignore transient background presence refresh failure
+        });
+    }, 60_000);
 
     const clockInterval = window.setInterval(() => {
-      setPresenceNowMs(Date.now());
-    }, 10_000);
+      if (document.visibilityState === 'visible') {
+        setPresenceNowMs(Date.now());
+      }
+    }, 30_000);
 
     return () => {
-      if (debounceTimer !== null) {
-        window.clearTimeout(debounceTimer);
-      }
-      window.clearInterval(pollInterval);
+      window.clearInterval(presencePoll);
       window.clearInterval(clockInterval);
       if (channel) {
         void supabase.removeChannel(channel);
       }
     };
-  }, [loadBundle]);
+  }, []);
 
   const presenceSummary = useMemo(() => {
     const usersList = bundle?.users ?? [];

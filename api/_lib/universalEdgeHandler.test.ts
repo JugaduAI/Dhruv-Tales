@@ -825,7 +825,7 @@ test('edge /api/admin/analytics enforces admin auth and returns platform report 
         { status: 200 }
       );
     }
-    if (url.includes('/rest/v1/profiles?select=*')) {
+    if (url.includes('/rest/v1/profiles?select=')) {
       return new Response(
         JSON.stringify([{ id: listenerUid, email: 'listener@example.com', display_name: 'Aria', role: 'listener' }]),
         { status: 200 }

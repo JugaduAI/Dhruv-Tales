@@ -15,6 +15,8 @@ import type {
 import {
   computeAdminAnalyticsReport,
   computePerUserAnalytics,
+  isMissingAnalyticsRpcError,
+  mapRpcAnalyticsSummaryToReport,
   resolveDateRangeBounds,
 } from '../_lib/analyticsEngine.js';
 import { requireAdmin, sendAuthErrorResponse } from '../_lib/auth.js';
@@ -34,6 +36,15 @@ import {
 } from '../_lib/dbMappers.js';
 
 const MAX_SCAN_ROWS = 10000;
+const TX_COLS = 'id,user_id,type,stars,balance_after,amount_inr,episode_id,story_id,creator_id,note,created_at';
+const HIST_COLS = 'id,user_id,story_id,story_owner_uid,episode_id,episode_number,position_sec,duration_sec,completed,updated_at';
+const WALLET_COLS = 'user_id,stars,lifetime_purchased,lifetime_spent,updated_at';
+const PROFILE_COLS = 'id,email,phone_number,display_name,avatar_initials,role,banned,is_disabled,warning_count,ban_reason,last_seen,created_at';
+const SESSION_COLS = 'user_id,session_id,device_info,updated_at';
+const STORY_COLS = 'id,title,title_hi,genre_id,language,creator_id,creator_name,total_plays,episode_count,visibility,is_deleted,price_override_coins';
+const EPISODE_COLS = 'id,story_id,episode_number,title,title_hi,duration_sec,price_stars,is_deleted';
+const CREATOR_COLS = 'id,owner_uid,name,handle,language,followers_count,stories_count,verified';
+const CATEGORY_COLS = 'id,slug,name_en,name_hi,accent_hex,sort_order,is_active';
 
 function getQueryString(req: VercelRequest, key: string): string {
   const raw = req.query?.[key];
@@ -82,7 +93,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
 
     const userIdParam = getQueryString(req, 'userId');
 
-    // Per-user deep-dive query mode
+    // Per-user deep-dive query mode (explicit column projections)
     if (userIdParam) {
       if (!isValidUuid(userIdParam)) {
         res.status(400).json({ code: 'invalid_user', error: 'Provide a valid userId.' });
@@ -91,29 +102,29 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
 
       const [profileRes, sessionRes, walletRes, storiesRes, episodesRes, txRes, histRes, sessLogsRes] =
         await Promise.all([
-          supabase.from('profiles').select('*').eq('id', userIdParam).maybeSingle(),
-          supabase.from('sessions').select('*').eq('user_id', userIdParam).maybeSingle(),
-          supabase.from('wallets').select('*').eq('user_id', userIdParam).maybeSingle(),
-          supabase.from('stories').select('*'),
-          supabase.from('episodes').select('*'),
+          supabase.from('profiles').select(PROFILE_COLS).eq('id', userIdParam).maybeSingle(),
+          supabase.from('sessions').select(SESSION_COLS).eq('user_id', userIdParam).maybeSingle(),
+          supabase.from('wallets').select(WALLET_COLS).eq('user_id', userIdParam).maybeSingle(),
+          supabase.from('stories').select(STORY_COLS),
+          supabase.from('episodes').select(EPISODE_COLS),
           supabase
             .from('transactions')
-            .select('*')
+            .select(TX_COLS)
             .eq('user_id', userIdParam)
             .order('created_at', { ascending: false })
-            .limit(3000),
+            .limit(1000),
           supabase
             .from('listening_history')
-            .select('*')
+            .select(HIST_COLS)
             .eq('user_id', userIdParam)
             .order('updated_at', { ascending: false })
-            .limit(3000),
+            .limit(1000),
           supabase
             .from('session_logs')
-            .select('*')
+            .select('id,user_id,device_id,device_info,event_type,warning_count_after,banned_after,note,created_at')
             .eq('user_id', userIdParam)
             .order('created_at', { ascending: false })
-            .limit(500),
+            .limit(200),
         ]);
 
       if (!profileRes.data) {
@@ -150,15 +161,39 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
       return;
     }
 
-    // Platform-wide aggregated analytics
+    // 1. Primary path: PostgreSQL aggregation RPC (zero 10k-row scan cap!)
+    const rpcRes = await supabase.rpc('get_admin_analytics_summary', {
+      p_start_at: startMs !== null ? new Date(startMs).toISOString() : null,
+      p_end_at: endMs !== null ? new Date(endMs).toISOString() : null,
+      p_granularity: granularity,
+    });
+
+    if (!rpcRes.error && rpcRes.data && typeof rpcRes.data === 'object') {
+      const report = mapRpcAnalyticsSummaryToReport({
+        payload: rpcRes.data as Record<string, unknown>,
+        preset,
+        granularity,
+        startMs,
+        endMs,
+        nowMs,
+      });
+      res.status(200).json({ ok: true, report, engine: 'postgres_rpc' });
+      return;
+    }
+
+    if (rpcRes.error && !isMissingAnalyticsRpcError(rpcRes.error)) {
+      console.warn('[api/admin/analytics] RPC error, falling back:', rpcRes.error.message);
+    }
+
+    // 2. Fallback path (when Phase 2 SQL migration has not yet been applied): explicit-column bounded scan
     let txQuery = supabase
       .from('transactions')
-      .select('*')
+      .select(TX_COLS)
       .order('created_at', { ascending: false })
       .limit(MAX_SCAN_ROWS);
     let histQuery = supabase
       .from('listening_history')
-      .select('*')
+      .select(HIST_COLS)
       .order('updated_at', { ascending: false })
       .limit(MAX_SCAN_ROWS);
 
@@ -186,13 +221,13 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     ] = await Promise.all([
       txQuery,
       histQuery,
-      supabase.from('wallets').select('*'),
-      supabase.from('profiles').select('*'),
-      supabase.from('sessions').select('*'),
-      supabase.from('stories').select('*'),
-      supabase.from('episodes').select('*'),
-      supabase.from('creators').select('*'),
-      supabase.from('categories').select('*'),
+      supabase.from('wallets').select(WALLET_COLS),
+      supabase.from('profiles').select(PROFILE_COLS),
+      supabase.from('sessions').select(SESSION_COLS),
+      supabase.from('stories').select(STORY_COLS),
+      supabase.from('episodes').select(EPISODE_COLS),
+      supabase.from('creators').select(CREATOR_COLS),
+      supabase.from('categories').select(CATEGORY_COLS),
     ]);
 
     const sessionsByUser = new Map<string, DbRow>();
@@ -241,7 +276,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
       },
     });
 
-    res.status(200).json({ ok: true, report });
+    res.status(200).json({ ok: true, report, engine: 'fallback_scan' });
   } catch (err) {
     if (sendAuthErrorResponse(res, err)) return;
     console.error('[api/admin/analytics] Unexpected error:', err);

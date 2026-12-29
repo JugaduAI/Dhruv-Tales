@@ -213,7 +213,8 @@ export async function syncEpisodeEngagementFromServer(
         .select('id, episode_id, user_id, author_name, author_initials, author_avatar_url, text, created_at')
         .eq('episode_id', episodeId)
         .order('created_at', { ascending: false })
-        .limit(200),
+        .order('id', { ascending: false })
+        .limit(50),
       supabase
         .from('episode_reactions')
         .select('user_id, emoji')
@@ -252,6 +253,39 @@ export async function syncEpisodeEngagementFromServer(
   } catch {
     return getEpisodeEngagement(episodeId, currentUserId);
   }
+}
+
+export async function fetchEpisodeCommentsPage(
+  episodeId: string,
+  page = 1,
+  pageSize = 25
+): Promise<{ comments: EpisodeCommentRecord[]; totalCount: number; hasMore: boolean }> {
+  if (!episodeId || !isSupabaseConfigured || supabaseTablesAvailable === false) {
+    return { comments: [], totalCount: 0, hasMore: false };
+  }
+  const safePage = Math.max(1, Math.floor(page));
+  const safeSize = Math.max(1, Math.min(100, Math.floor(pageSize)));
+  const from = (safePage - 1) * safeSize;
+  const to = from + safeSize - 1;
+
+  const { data, error, count } = await supabase
+    .from('episode_comments')
+    .select('id, episode_id, user_id, author_name, author_initials, author_avatar_url, text, created_at', {
+      count: 'exact',
+    })
+    .eq('episode_id', episodeId)
+    .order('created_at', { ascending: false })
+    .order('id', { ascending: false })
+    .range(from, to);
+
+  if (error) {
+    if (isMissingTableError(error)) supabaseTablesAvailable = false;
+    return { comments: [], totalCount: 0, hasMore: false };
+  }
+
+  const comments = (data ?? []).map((row) => mapCommentRow(row as Record<string, unknown>));
+  const totalCount = typeof count === 'number' ? count : comments.length;
+  return { comments, totalCount, hasMore: from + comments.length < totalCount };
 }
 
 let channelSeq = 0;

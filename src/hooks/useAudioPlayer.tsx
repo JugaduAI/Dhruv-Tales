@@ -36,6 +36,13 @@ import {
   AUTOPLAY_COUNTDOWN_SEC,
   shouldShowAutoPlayCountdown,
 } from '../utils/retentionLogic';
+import {
+  buildProgressScopeId,
+  normalizeProgressSnapshot,
+  PlaybackProgressCoordinator,
+  SEEK_SYNC_DEBOUNCE_MS,
+  type ProgressSyncReason,
+} from '../services/player/progressSync';
 import { useAppData } from './useAuthAndActivity';
 
 export const PLAYBACK_SPEEDS = [0.75, 1, 1.25, 1.5, 1.75, 2] as const;
@@ -143,7 +150,10 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
   const [videoElVersion, setVideoElVersion] = useState(0);
 
   const lastSavedSecRef = useRef<number>(-10);
-  const lastPersistedSnapshotRef = useRef<{ key: string; at: number } | null>(null);
+  const progressCoordinatorRef = useRef<PlaybackProgressCoordinator>(new PlaybackProgressCoordinator());
+  const seekSyncTimerRef = useRef<number | null>(null);
+  const profileUidRef = useRef<string | null>(profile?.uid ?? null);
+  profileUidRef.current = profile?.uid ?? null;
   const triggeredChoicesRef = useRef<Set<string>>(new Set());
   const pendingHandoffRef = useRef<PendingMediaHandoff | null>(null);
   const mediaExpiresAtRef = useRef<number | null>(null);
@@ -326,39 +336,69 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
   }, [currentStory, currentEpisode, currentIdx, storyEpisodes, activeFormat, profile, episodeUnlocks, dailyUnlocks, economySettings]);
 
   const persistProgress = useCallback(
-    (posSec: number, durSec: number, completed = false) => {
+    (
+      posSec: number,
+      durSec: number,
+      completed = false,
+      reason: ProgressSyncReason = completed ? 'completed' : 'pause'
+    ) => {
       const story = currentStoryRef.current;
       const episode = currentEpisodeRef.current;
       if (!story || !episode) return;
-      const rawDur = Number.isFinite(durSec) && durSec > 0 ? durSec : episode.durationSec;
-      const safeDur = Math.max(1, Math.min(86400, Math.round(rawDur)));
-      const rawPos = Number.isFinite(posSec) ? posSec : 0;
-      const safePos = Math.max(0, Math.min(safeDur, Math.round(rawPos)));
 
-      // Deduplicate rapid identical saves (e.g., togglePlayPause + native onPause event)
-      const snapKey = `${episode.id}:${safePos}:${safeDur}:${completed ? 1 : 0}`;
-      const now = Date.now();
-      if (
-        lastPersistedSnapshotRef.current &&
-        lastPersistedSnapshotRef.current.key === snapKey &&
-        now - lastPersistedSnapshotRef.current.at < 1200
-      ) {
-        return;
-      }
-      lastPersistedSnapshotRef.current = { key: snapKey, at: now };
-
-      void saveProgress({
+      const scopeId = buildProgressScopeId(profileUidRef.current);
+      const snapshot = normalizeProgressSnapshot({
+        scopeId,
         storyId: story.id,
         storyOwnerUid: story.creatorOwnerUid,
         episodeId: episode.id,
         episodeNumber: episode.episodeNumber,
-        positionSec: safePos,
-        durationSec: safeDur,
+        positionSec: posSec,
+        durationSec: durSec > 0 ? durSec : episode.durationSec,
         completed,
+      });
+
+      const decision = progressCoordinatorRef.current.evaluate(snapshot, reason);
+      if (!decision.saveLocal && !decision.syncCloud) {
+        return;
+      }
+
+      const seq = progressCoordinatorRef.current.nextWriteSeq();
+      void saveProgress(
+        {
+          storyId: snapshot.storyId,
+          storyOwnerUid: snapshot.storyOwnerUid,
+          episodeId: snapshot.episodeId,
+          episodeNumber: snapshot.episodeNumber,
+          positionSec: snapshot.positionSec,
+          durationSec: snapshot.durationSec,
+          completed: snapshot.completed,
+        },
+        { syncCloud: decision.syncCloud }
+      ).then((cloudOk) => {
+        if (decision.syncCloud && !cloudOk) {
+          progressCoordinatorRef.current.markCloudFailed(decision.snapshotKey);
+        }
+        progressCoordinatorRef.current.markWriteCompleted(seq);
       });
     },
     [saveProgress]
   );
+
+  // Reset progress coordinator whenever signed-in user changes
+  useEffect(() => {
+    progressCoordinatorRef.current.setScope(buildProgressScopeId(profile?.uid));
+  }, [profile?.uid]);
+
+  // Clear pending seek debounce timer on unmount
+  useEffect(() => {
+    return () => {
+      if (seekSyncTimerRef.current !== null) {
+        window.clearTimeout(seekSyncTimerRef.current);
+        seekSyncTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const applyPendingHandoff = useCallback((el: HTMLMediaElement, expectedFormat: PlaybackFormat) => {
     const handoff = pendingHandoffRef.current;
@@ -918,7 +958,28 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
       }
       setCurrentTime(clamped);
       lastSavedSecRef.current = clamped;
-      persistProgress(clamped, maxDur, false);
+      // Save local immediately, debounce cloud sync across rapid scrubbing/seeks
+      if (currentStoryRef.current && currentEpisodeRef.current) {
+        void saveProgress(
+          {
+            storyId: currentStoryRef.current.id,
+            storyOwnerUid: currentStoryRef.current.creatorOwnerUid,
+            episodeId: currentEpisodeRef.current.id,
+            episodeNumber: currentEpisodeRef.current.episodeNumber,
+            positionSec: Math.round(clamped),
+            durationSec: Math.max(1, Math.round(maxDur || currentEpisodeRef.current.durationSec || 1)),
+            completed: false,
+          },
+          { syncCloud: false }
+        );
+      }
+      if (seekSyncTimerRef.current !== null) {
+        window.clearTimeout(seekSyncTimerRef.current);
+      }
+      seekSyncTimerRef.current = window.setTimeout(() => {
+        seekSyncTimerRef.current = null;
+        persistProgress(clamped, maxDur, false, 'seek');
+      }, SEEK_SYNC_DEBOUNCE_MS);
 
       // Check if seeking directly into/past a choice point should open it
       const ep = currentEpisodeRef.current;
@@ -933,6 +994,7 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
       isSignedUrlExpiringSoon,
       persistProgress,
       refreshSignedStreamIfNeeded,
+      saveProgress,
       triggerChoiceOverlayForEpisode,
     ]
   );
@@ -1203,10 +1265,10 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
         const d = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : durationRef.current;
         setCurrentTime(t);
 
-        // Save resume progress to Supabase listening_history every ~10 seconds
-        if (Math.abs(t - lastSavedSecRef.current) >= 10) {
+        // Hybrid sync: coordinator saves local every ~5s and syncs Supabase every ~30s
+        if (Math.abs(t - lastSavedSecRef.current) >= 5) {
           lastSavedSecRef.current = t;
-          persistProgress(t, d, false);
+          persistProgress(t, d, false, 'tick');
         }
 
         // Check interactive choicePoint trigger

@@ -95,6 +95,13 @@ export function saveLocalActivityForUser(uid: string, state: UserActivityState):
   }
 }
 
+const LISTENING_HISTORY_COLUMNS =
+  'id,user_id,story_id,story_owner_uid,episode_id,episode_number,position_sec,duration_sec,completed,updated_at';
+const BOOKMARK_COLUMNS = 'id,user_id,target_type,target_id,created_at';
+const DAILY_UNLOCK_COLUMNS = 'id,user_id,story_id,episode_id,unlock_date,created_at';
+const STORY_CHOICE_COLUMNS =
+  'id,user_id,story_id,episode_id,choice_point_id,option_id,option_label_en,option_label_hi,next_episode_id,chosen_at';
+
 export async function fetchUserActivity(uid: string): Promise<FetchedUserActivityState> {
   if (!uid || !isSupabaseConfigured) {
     return {
@@ -106,40 +113,40 @@ export async function fetchUserActivity(uid: string): Promise<FetchedUserActivit
   const [historyRes, bookmarksRes, dailyRes, choicesRes] = await Promise.allSettled([
     supabase
       .from('listening_history')
-      .select('*')
+      .select(LISTENING_HISTORY_COLUMNS)
       .eq('user_id', uid)
       .order('updated_at', { ascending: false })
-      .limit(200)
+      .limit(100)
       .then(({ data, error }) => {
         if (error) throw new Error(error.message);
         return (data ?? []).map((row) => mapListeningHistoryRow(row as DbRow));
       }),
     supabase
       .from('bookmarks')
-      .select('*')
+      .select(BOOKMARK_COLUMNS)
       .eq('user_id', uid)
       .order('created_at', { ascending: false })
-      .limit(300)
+      .limit(150)
       .then(({ data, error }) => {
         if (error) throw new Error(error.message);
         return (data ?? []).map((row) => mapBookmarkRow(row as DbRow));
       }),
     supabase
       .from('daily_unlocks')
-      .select('*')
+      .select(DAILY_UNLOCK_COLUMNS)
       .eq('user_id', uid)
       .order('created_at', { ascending: false })
-      .limit(200)
+      .limit(100)
       .then(({ data, error }) => {
         if (error) throw new Error(error.message);
         return (data ?? []).map((row) => mapDailyUnlockRow(row as DbRow));
       }),
     supabase
       .from('story_choices')
-      .select('*')
+      .select(STORY_CHOICE_COLUMNS)
       .eq('user_id', uid)
       .order('chosen_at', { ascending: true })
-      .limit(400)
+      .limit(200)
       .then(({ data, error }) => {
         if (error) throw new Error(error.message);
         return (data ?? []).map((row) => mapUserChoiceRow(row as DbRow));
@@ -152,6 +159,65 @@ export async function fetchUserActivity(uid: string): Promise<FetchedUserActivit
     dailyUnlocks: dailyRes,
     userChoices: choicesRes,
   });
+}
+
+export async function fetchListeningHistoryPage(
+  uid: string,
+  page = 1,
+  pageSize = 25
+): Promise<{ items: ListeningHistoryEntry[]; totalCount: number; hasMore: boolean }> {
+  if (!uid || !isSupabaseConfigured) {
+    return { items: [], totalCount: 0, hasMore: false };
+  }
+  const safePage = Math.max(1, Math.floor(page));
+  const safeSize = Math.max(1, Math.min(100, Math.floor(pageSize)));
+  const from = (safePage - 1) * safeSize;
+  const to = from + safeSize - 1;
+
+  const { data, error, count } = await supabase
+    .from('listening_history')
+    .select(LISTENING_HISTORY_COLUMNS, { count: 'exact' })
+    .eq('user_id', uid)
+    .order('updated_at', { ascending: false })
+    .order('id', { ascending: true })
+    .range(from, to);
+
+  if (error) throw new Error(error.message);
+  const items = ((data ?? []) as DbRow[]).map(mapListeningHistoryRow);
+  const totalCount = typeof count === 'number' ? count : items.length;
+  return { items, totalCount, hasMore: from + items.length < totalCount };
+}
+
+export async function fetchBookmarksPage(
+  uid: string,
+  page = 1,
+  pageSize = 25,
+  targetType?: BookmarkTargetType
+): Promise<{ items: BookmarkEntry[]; totalCount: number; hasMore: boolean }> {
+  if (!uid || !isSupabaseConfigured) {
+    return { items: [], totalCount: 0, hasMore: false };
+  }
+  const safePage = Math.max(1, Math.floor(page));
+  const safeSize = Math.max(1, Math.min(100, Math.floor(pageSize)));
+  const from = (safePage - 1) * safeSize;
+  const to = from + safeSize - 1;
+
+  let query = supabase
+    .from('bookmarks')
+    .select(BOOKMARK_COLUMNS, { count: 'exact' })
+    .eq('user_id', uid);
+  if (targetType) {
+    query = query.eq('target_type', targetType);
+  }
+  const { data, error, count } = await query
+    .order('created_at', { ascending: false })
+    .order('id', { ascending: true })
+    .range(from, to);
+
+  if (error) throw new Error(error.message);
+  const items = ((data ?? []) as DbRow[]).map(mapBookmarkRow);
+  const totalCount = typeof count === 'number' ? count : items.length;
+  return { items, totalCount, hasMore: from + items.length < totalCount };
 }
 
 export async function saveListeningProgress(

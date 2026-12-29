@@ -827,3 +827,157 @@ export function buildPerUserAnalyticsCsv(detail: PerUserAnalyticsDetail): {
     ),
   };
 }
+
+export function isMissingAnalyticsRpcError(err: { code?: string; message?: string } | null | undefined): boolean {
+  if (!err) return false;
+  if (err.code === 'PGRST202' || err.code === '42883') return true;
+  const msg = (err.message ?? '').toLowerCase();
+  return msg.includes('could not find the function') || msg.includes('does not exist');
+}
+
+function toSafeNum(value: unknown): number {
+  const n = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(n) ? n : 0;
+}
+
+/**
+ * Pure mapper converting PostgreSQL `get_admin_analytics_summary` JSONB output
+ * into the exact `AdminAnalyticsReport` contract used by the Admin UI & CSV export.
+ * Safe across Cloudflare Workers and Node.js (zero built-ins).
+ */
+export function mapRpcAnalyticsSummaryToReport(params: {
+  payload: Record<string, unknown>;
+  preset: AnalyticsDateRangePreset;
+  granularity: AnalyticsTimeGranularity;
+  startMs: number | null;
+  endMs: number | null;
+  nowMs?: number;
+}): AdminAnalyticsReport {
+  const { payload, preset, granularity, startMs, endMs, nowMs = Date.now() } = params;
+  const rawCounts =
+    payload.counts && typeof payload.counts === 'object'
+      ? (payload.counts as Record<string, unknown>)
+      : {};
+  const rawKpis =
+    payload.kpis && typeof payload.kpis === 'object'
+      ? (payload.kpis as Record<string, unknown>)
+      : {};
+
+  const timeSeries = Array.isArray(payload.timeSeries)
+    ? (payload.timeSeries as AnalyticsTimeSeriesBucket[]).map((b) => ({
+        bucketKey: String(b.bucketKey ?? ''),
+        label: String(b.label ?? ''),
+        purchasedCoins: toSafeNum(b.purchasedCoins),
+        spentCoins: toSafeNum(b.spentCoins),
+        bonusCoins: toSafeNum(b.bonusCoins),
+        refundCoins: toSafeNum(b.refundCoins),
+        adminAdjustCoins: toSafeNum(b.adminAdjustCoins),
+        unlockCount: toSafeNum(b.unlockCount),
+        playCount: toSafeNum(b.playCount),
+      }))
+    : [];
+
+  const mapBreakdownList = (raw: unknown): AnalyticsBreakdownItem[] =>
+    Array.isArray(raw)
+      ? (raw as Record<string, unknown>[]).map((item) => ({
+          id: String(item.id ?? ''),
+          label: String(item.label ?? ''),
+          ...(typeof item.secondaryLabel === 'string'
+            ? { secondaryLabel: item.secondaryLabel }
+            : {}),
+          coinsSpent: toSafeNum(item.coinsSpent),
+          unlockCount: toSafeNum(item.unlockCount),
+          uniqueSpenders: toSafeNum(item.uniqueSpenders),
+          sharePct: toSafeNum(item.sharePct),
+        }))
+      : [];
+
+  const spendByStory = mapBreakdownList(payload.spendByStory);
+  const spendByGenre = mapBreakdownList(payload.spendByGenre);
+  const spendByCreator = mapBreakdownList(payload.spendByCreator);
+  const spendByLanguage = mapBreakdownList(payload.spendByLanguage);
+
+  const spendByEpisode: AnalyticsEpisodeBreakdownItem[] = Array.isArray(payload.spendByEpisode)
+    ? (payload.spendByEpisode as Record<string, unknown>[]).map((item) => ({
+        id: String(item.id ?? ''),
+        label: String(item.label ?? ''),
+        ...(typeof item.secondaryLabel === 'string'
+          ? { secondaryLabel: item.secondaryLabel }
+          : {}),
+        storyId: String(item.storyId ?? ''),
+        storyTitle: String(item.storyTitle ?? ''),
+        episodeNumber: toSafeNum(item.episodeNumber),
+        coinsSpent: toSafeNum(item.coinsSpent),
+        unlockCount: toSafeNum(item.unlockCount),
+        uniqueSpenders: toSafeNum(item.uniqueSpenders),
+        sharePct: toSafeNum(item.sharePct),
+      }))
+    : [];
+
+  const topSpenders: AnalyticsSpenderItem[] = Array.isArray(payload.topSpenders)
+    ? (payload.topSpenders as Record<string, unknown>[]).map((item) => ({
+        uid: String(item.uid ?? ''),
+        displayName: String(item.displayName ?? 'Listener'),
+        email: String(item.email ?? ''),
+        totalSpent: toSafeNum(item.totalSpent),
+        totalPurchased: toSafeNum(item.totalPurchased),
+        currentBalance: toSafeNum(item.currentBalance),
+        unlockCount: toSafeNum(item.unlockCount),
+        banned: Boolean(item.banned),
+        warningCount: toSafeNum(item.warningCount),
+      }))
+    : [];
+
+  const conversionByStory: AnalyticsConversionRow[] = Array.isArray(payload.conversionByStory)
+    ? (payload.conversionByStory as Record<string, unknown>[]).map((item) => ({
+        storyId: String(item.storyId ?? ''),
+        storyTitle: String(item.storyTitle ?? ''),
+        creatorName: String(item.creatorName ?? 'Creator'),
+        trackedPlays: toSafeNum(item.trackedPlays),
+        uniqueListeners: toSafeNum(item.uniqueListeners),
+        unlockCount: toSafeNum(item.unlockCount),
+        coinsEarned: toSafeNum(item.coinsEarned),
+        conversionRatePct: toSafeNum(item.conversionRatePct),
+      }))
+    : [];
+
+  return {
+    source: 'server',
+    generatedAt: nowMs,
+    range: {
+      preset,
+      startMs,
+      endMs,
+      granularity,
+    },
+    pagination: {
+      transactionsScanned: toSafeNum(rawCounts.transactionsScanned),
+      historyScanned: toSafeNum(rawCounts.historyScanned),
+      truncated: Boolean(rawCounts.truncated),
+    },
+    kpis: {
+      totalPurchasedCoins: toSafeNum(rawKpis.totalPurchasedCoins),
+      totalSpentCoins: toSafeNum(rawKpis.totalSpentCoins),
+      totalBonusCoins: toSafeNum(rawKpis.totalBonusCoins),
+      totalRefundCoins: toSafeNum(rawKpis.totalRefundCoins),
+      totalAdminAdjustCoins: toSafeNum(rawKpis.totalAdminAdjustCoins),
+      balanceOutstandingCoins: toSafeNum(rawKpis.balanceOutstandingCoins),
+      totalUnlocks: toSafeNum(rawKpis.totalUnlocks),
+      totalTrackedPlays: toSafeNum(rawKpis.totalTrackedPlays),
+      overallConversionPct: toSafeNum(rawKpis.overallConversionPct),
+      activeSpenders: toSafeNum(rawKpis.activeSpenders),
+      totalUsers: toSafeNum(rawKpis.totalUsers),
+      bannedUsers: toSafeNum(rawKpis.bannedUsers),
+    },
+    timeSeries,
+    spendByStory,
+    spendByEpisode,
+    spendByGenre,
+    spendByCreator,
+    spendByLanguage,
+    topSpenders,
+    topStoriesByCoins: spendByStory.slice(0, 10),
+    topCreatorsByCoins: spendByCreator.slice(0, 10),
+    conversionByStory,
+  };
+}

@@ -4,7 +4,9 @@ import { applyCorsHeaders } from '../_lib/cors.js';
 import { sanitizeDeviceInfo } from '../_lib/dbMappers.js';
 import {
   isDeviceWarningImmuneRole,
+  parseTimestampMs,
   resolveServerRoleTier,
+  shouldWriteProfileLastSeen,
 } from '../_lib/sessionPresenceCore.js';
 
 function parseBody(req: VercelRequest): Record<string, unknown> {
@@ -99,10 +101,15 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
       return;
     }
 
+    const prevLastSeenMs = parseTimestampMs(auth.profile.lastSeen);
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
     if (isImmune && currentSid !== sessionId) {
-      const nowMs = Date.now();
-      const nowIso = new Date(nowMs).toISOString();
-      if (presence === 'active') {
+      if (
+        presence === 'active' &&
+        shouldWriteProfileLastSeen({ previousLastSeenMs: prevLastSeenMs, nowMs })
+      ) {
         await supabase.from('profiles').update({ last_seen: nowIso }).eq('id', uid);
       }
       res.status(200).json({
@@ -115,10 +122,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
       return;
     }
 
-    const nowMs = Date.now();
-    const nowIso = new Date(nowMs).toISOString();
     const prevInfo = sanitizeDeviceInfo(existing?.device_info);
     const incomingInfo = body.deviceInfo ? sanitizeDeviceInfo(body.deviceInfo) : null;
+    const presenceChanged = prevInfo.presence !== presence;
 
     const nextDeviceInfo = {
       ...prevInfo,
@@ -148,7 +154,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
       throw new Error(`Failed to update session presence: ${updateErr.message}`);
     }
 
-    if (presence === 'active') {
+    if (
+      presence === 'active' &&
+      shouldWriteProfileLastSeen({
+        previousLastSeenMs: prevLastSeenMs,
+        nowMs,
+        presenceChanged,
+      })
+    ) {
       await supabase
         .from('profiles')
         .update({ last_seen: nowIso })

@@ -44,6 +44,7 @@ import {
 import {
   computeAdminAnalyticsReport,
   computePerUserAnalytics,
+  mapRpcAnalyticsSummaryToReport,
   resolveDateRangeBounds,
 } from './analyticsEngine.js';
 import {
@@ -74,7 +75,9 @@ import {
   evaluateMultiDeviceStrike,
   getServerRoleRank,
   isDeviceWarningImmuneRole,
+  parseTimestampMs,
   resolveServerRoleTier,
+  shouldWriteProfileLastSeen,
 } from './sessionPresenceCore.js';
 import {
   DEFAULT_COIN_PACKAGES,
@@ -1829,10 +1832,15 @@ async function handleSessionHeartbeatEdge(
       );
     }
 
+    const prevLastSeenMs = parseTimestampMs(authCheck.profile?.lastSeen);
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
     if (isImmune && currentSid !== sessionId) {
-      const nowMs = Date.now();
-      const nowIso = new Date(nowMs).toISOString();
-      if (presence === 'active') {
+      if (
+        presence === 'active' &&
+        shouldWriteProfileLastSeen({ previousLastSeenMs: prevLastSeenMs, nowMs })
+      ) {
         await fetch(
           `${authCheck.supabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(authCheck.uid)}`,
           {
@@ -1852,10 +1860,9 @@ async function handleSessionHeartbeatEdge(
       );
     }
 
-    const nowMs = Date.now();
-    const nowIso = new Date(nowMs).toISOString();
     const prevInfo = sanitizeDeviceInfo(existing?.device_info);
     const incomingInfo = body.deviceInfo ? sanitizeDeviceInfo(body.deviceInfo) : null;
+    const presenceChanged = prevInfo.presence !== presence;
 
     const nextDeviceInfo = {
       ...prevInfo,
@@ -1887,7 +1894,14 @@ async function handleSessionHeartbeatEdge(
       }
     );
 
-    if (presence === 'active') {
+    if (
+      presence === 'active' &&
+      shouldWriteProfileLastSeen({
+        previousLastSeenMs: prevLastSeenMs,
+        nowMs,
+        presenceChanged,
+      })
+    ) {
       await fetch(
         `${authCheck.supabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(authCheck.uid)}`,
         {
@@ -3575,8 +3589,50 @@ async function handleAdminAnalyticsEdge(
       return jsonResponse({ ok: true, userDetail: detail }, 200, cors);
     }
 
-    const txFilters = ['select=*', 'order=created_at.desc', `limit=${ANALYTICS_MAX_SCAN_ROWS}`];
-    const histFilters = ['select=*', 'order=updated_at.desc', `limit=${ANALYTICS_MAX_SCAN_ROWS}`];
+    // 1. Primary path: PostgreSQL aggregation RPC (zero 10k-row scan cap!)
+    let rpcReport: ReturnType<typeof mapRpcAnalyticsSummaryToReport> | null = null;
+    try {
+      const rpcRes = await fetch(
+        `${admin.supabaseUrl}/rest/v1/rpc/get_admin_analytics_summary`,
+        {
+          method: 'POST',
+          headers: supabaseServiceHeaders(admin.serviceRoleKey, {
+            'Content-Type': 'application/json',
+          }),
+          body: JSON.stringify({
+            p_start_at: startMs !== null ? new Date(startMs).toISOString() : null,
+            p_end_at: endMs !== null ? new Date(endMs).toISOString() : null,
+            p_granularity: granularity,
+          }),
+        }
+      );
+
+      if (rpcRes?.ok) {
+        const rpcData = (await rpcRes.json()) as unknown;
+        if (rpcData && typeof rpcData === 'object' && !Array.isArray(rpcData)) {
+          rpcReport = mapRpcAnalyticsSummaryToReport({
+            payload: rpcData as Record<string, unknown>,
+            preset,
+            granularity,
+            startMs,
+            endMs,
+            nowMs,
+          });
+        }
+      }
+    } catch {
+      rpcReport = null;
+    }
+
+    if (rpcReport) {
+      return jsonResponse({ ok: true, report: rpcReport, engine: 'postgres_rpc' }, 200, cors);
+    }
+
+    // 2. Fallback path (when Phase 2 SQL migration has not yet been applied): explicit-column scan
+    const txCols = 'id,user_id,type,stars,balance_after,amount_inr,episode_id,story_id,creator_id,note,created_at';
+    const histCols = 'id,user_id,story_id,story_owner_uid,episode_id,episode_number,position_sec,duration_sec,completed,updated_at';
+    const txFilters = [`select=${txCols}`, 'order=created_at.desc', `limit=${ANALYTICS_MAX_SCAN_ROWS}`];
+    const histFilters = [`select=${histCols}`, 'order=updated_at.desc', `limit=${ANALYTICS_MAX_SCAN_ROWS}`];
     if (startMs !== null) {
       const startIso = encodeURIComponent(new Date(startMs).toISOString());
       txFilters.push(`created_at=gte.${startIso}`);
@@ -3601,13 +3657,13 @@ async function handleAdminAnalyticsEdge(
     ] = await Promise.all([
       fetchRestRowsEdge(admin.supabaseUrl, admin.serviceRoleKey, `transactions?${txFilters.join('&')}`),
       fetchRestRowsEdge(admin.supabaseUrl, admin.serviceRoleKey, `listening_history?${histFilters.join('&')}`),
-      fetchRestRowsEdge(admin.supabaseUrl, admin.serviceRoleKey, 'wallets?select=*'),
-      fetchRestRowsEdge(admin.supabaseUrl, admin.serviceRoleKey, 'profiles?select=*'),
-      fetchRestRowsEdge(admin.supabaseUrl, admin.serviceRoleKey, 'sessions?select=*'),
-      fetchRestRowsEdge(admin.supabaseUrl, admin.serviceRoleKey, 'stories?select=*'),
-      fetchRestRowsEdge(admin.supabaseUrl, admin.serviceRoleKey, 'episodes?select=*'),
-      fetchRestRowsEdge(admin.supabaseUrl, admin.serviceRoleKey, 'creators?select=*'),
-      fetchRestRowsEdge(admin.supabaseUrl, admin.serviceRoleKey, 'categories?select=*'),
+      fetchRestRowsEdge(admin.supabaseUrl, admin.serviceRoleKey, 'wallets?select=user_id,stars,lifetime_purchased,lifetime_spent,updated_at'),
+      fetchRestRowsEdge(admin.supabaseUrl, admin.serviceRoleKey, 'profiles?select=id,email,phone_number,display_name,avatar_initials,role,banned,is_disabled,warning_count,ban_reason,last_seen,created_at'),
+      fetchRestRowsEdge(admin.supabaseUrl, admin.serviceRoleKey, 'sessions?select=user_id,session_id,device_info,updated_at'),
+      fetchRestRowsEdge(admin.supabaseUrl, admin.serviceRoleKey, 'stories?select=id,title,title_hi,genre_id,language,creator_id,creator_name,total_plays,episode_count,visibility,is_deleted,price_override_coins'),
+      fetchRestRowsEdge(admin.supabaseUrl, admin.serviceRoleKey, 'episodes?select=id,story_id,episode_number,title,title_hi,duration_sec,price_stars,is_deleted'),
+      fetchRestRowsEdge(admin.supabaseUrl, admin.serviceRoleKey, 'creators?select=id,owner_uid,name,handle,language,followers_count,stories_count,verified'),
+      fetchRestRowsEdge(admin.supabaseUrl, admin.serviceRoleKey, 'categories?select=id,slug,name_en,name_hi,accent_hex,sort_order,is_active'),
     ]);
 
     const sessionsByUser = new Map<string, DbRow>();
@@ -3652,7 +3708,7 @@ async function handleAdminAnalyticsEdge(
       },
     });
 
-    return jsonResponse({ ok: true, report }, 200, cors);
+    return jsonResponse({ ok: true, report, engine: 'fallback_scan' }, 200, cors);
   } catch (err) {
     console.error('[admin/analytics] Unexpected error:', err);
     return jsonResponse(

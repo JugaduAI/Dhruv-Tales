@@ -59,6 +59,24 @@ import {
   type SessionReplacedNotice,
 } from '../services/session/sessionService';
 import {
+  clearAllPrivateCaches,
+  setActivePrivateCacheUser,
+} from '../services/cache/appCache';
+import {
+  buildProgressScopeId,
+  enqueuePendingProgress,
+  normalizeProgressSnapshot,
+  readPendingProgressQueue,
+  writePendingProgressQueue,
+} from '../services/player/progressSync';
+import {
+  broadcastHeartbeatEvent,
+  createTabId,
+  HEARTBEAT_BROADCAST_CHANNEL,
+  releaseHeartbeatLease,
+  tryAcquireHeartbeatLease,
+} from '../services/session/heartbeatCoordinator';
+import {
   applySiteBrandingToDocument,
   DEFAULT_SITE_SETTINGS,
   fetchSiteSettings,
@@ -267,8 +285,9 @@ interface AppDataContextValue {
   userChoices: UserChoiceEntry[];
   dailyUnlocksRemaining: number;
   saveProgress: (
-    entry: Omit<ListeningHistoryEntry, 'id' | 'userId' | 'updatedAt'>
-  ) => Promise<void>;
+    entry: Omit<ListeningHistoryEntry, 'id' | 'userId' | 'updatedAt'>,
+    options?: { syncCloud?: boolean }
+  ) => Promise<boolean>;
   toggleBookmark: (targetType: BookmarkTargetType, targetId: string) => Promise<boolean>;
   isBookmarked: (targetType: BookmarkTargetType, targetId: string) => boolean;
   claimDailyUnlock: (storyId: string, episodeId: string) => Promise<DailyUnlockEntry | undefined>;
@@ -525,11 +544,12 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
         void pollBanStatus();
       }, 1_200);
 
+      // Relaxed fallback poll (30s) since Realtime + BroadcastChannel handle instant unban updates
       pollTimer = window.setInterval(() => {
         if (document.visibilityState === 'visible') {
           void pollBanStatus();
         }
-      }, 3_000);
+      }, 30_000);
 
       window.addEventListener('focus', onFocusOrVisible);
       document.addEventListener('visibilitychange', onFocusOrVisible);
@@ -1078,11 +1098,47 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
     let lastInteractionMs = Date.now();
     let lastMouseMoveMs = 0;
     let idleTimer: number | null = null;
+    const tabId = createTabId();
 
-    const pushPresence = (presence: 'active' | 'inactive', keepalive = false) => {
+    setActivePrivateCacheUser(authUser.id);
+
+    // Cross-tab BroadcastChannel listener so displaced session logs out all tabs immediately
+    let hbChannel: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        hbChannel = new BroadcastChannel(HEARTBEAT_BROADCAST_CHANNEL);
+        hbChannel.onmessage = (evt) => {
+          const msg = evt.data as { type?: string; uid?: string } | null;
+          if (!disposed && msg?.type === 'session_replaced' && msg.uid === authUser.id) {
+            triggerSessionReplaced(
+              'You were signed out because your account was logged in on another device or signed out.'
+            );
+          }
+        };
+      } catch {
+        hbChannel = null;
+      }
+    }
+
+    const pushPresence = (
+      presence: 'active' | 'inactive',
+      keepalive = false,
+      forceClaim = false
+    ) => {
       if (disposed || isSessionRegistrationInFlight()) return;
+      if (
+        !forceClaim &&
+        !keepalive &&
+        !tryAcquireHeartbeatLease(authUser.id, tabId, { forceClaim: false })
+      ) {
+        return;
+      }
+      if (forceClaim) {
+        tryAcquireHeartbeatLease(authUser.id, tabId, { forceClaim: true });
+      }
       void sendSessionHeartbeat(authUser, presence, { keepalive }).then((status) => {
         if (!disposed && status === 'replaced') {
+          broadcastHeartbeatEvent({ type: 'session_replaced', uid: authUser.id });
           triggerSessionReplaced(
             'You were signed out because your account was logged in on another device or signed out.'
           );
@@ -1110,7 +1166,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
       scheduleIdleTimer();
       if (!isCurrentlyActive) {
         isCurrentlyActive = true;
-        pushPresence('active');
+        pushPresence('active', false, true);
       }
     };
 
@@ -1135,16 +1191,18 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
         lastInteractionMs = Date.now();
         isCurrentlyActive = true;
         scheduleIdleTimer();
-        pushPresence('active');
+        pushPresence('active', false, true);
       }
     };
 
     const onPageHide = () => {
       isCurrentlyActive = false;
+      releaseHeartbeatLease(authUser.id, tabId);
       pushPresence('inactive', true);
     };
 
     if (isCurrentlyActive) {
+      tryAcquireHeartbeatLease(authUser.id, tabId, { forceClaim: true });
       scheduleIdleTimer();
     }
 
@@ -1180,6 +1238,14 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     return () => {
       disposed = true;
+      releaseHeartbeatLease(authUser.id, tabId);
+      if (hbChannel) {
+        try {
+          hbChannel.close();
+        } catch {
+          // Ignore close errors
+        }
+      }
       if (idleTimer !== null) {
         window.clearTimeout(idleTimer);
       }
@@ -1216,6 +1282,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
     hydratingForUidRef.current = null;
     sessionRegisteredForUidRef.current = null;
     await logoutDeviceSession(current);
+    clearAllPrivateCaches();
     await signOutAccount();
     setAuthUser(null);
     setProfile(null);
@@ -1425,8 +1492,44 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [episodeUnlocks]
   );
 
+  // Flush any offline-queued listening progress when network reconnects
+  useEffect(() => {
+    if (!authUser || typeof window === 'undefined') return;
+    const scopeId = buildProgressScopeId(authUser.id);
+    const flushPendingQueue = async () => {
+      const pending = readPendingProgressQueue(scopeId);
+      if (pending.length === 0) return;
+      const remaining: typeof pending = [];
+      for (const item of pending) {
+        try {
+          await saveListeningProgress(authUser.id, {
+            storyId: item.storyId,
+            storyOwnerUid: item.storyOwnerUid,
+            episodeId: item.episodeId,
+            episodeNumber: item.episodeNumber,
+            positionSec: item.positionSec,
+            durationSec: item.durationSec,
+            completed: item.completed,
+          });
+        } catch {
+          remaining.push(item);
+        }
+      }
+      writePendingProgressQueue(scopeId, remaining);
+    };
+    void flushPendingQueue();
+    const onOnline = () => {
+      void flushPendingQueue();
+    };
+    window.addEventListener('online', onOnline);
+    return () => window.removeEventListener('online', onOnline);
+  }, [authUser]);
+
   const saveProgress = useCallback(
-    async (entry: Omit<ListeningHistoryEntry, 'id' | 'userId' | 'updatedAt'>) => {
+    async (
+      entry: Omit<ListeningHistoryEntry, 'id' | 'userId' | 'updatedAt'>,
+      options?: { syncCloud?: boolean }
+    ): Promise<boolean> => {
       const uid = authUser?.id ?? 'guest';
       const now = Date.now();
       const id = `${uid}_${entry.episodeId}`.slice(0, 128);
@@ -1444,16 +1547,44 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
       syncGuest({ history: nextHistory });
 
-      if (authUser) {
+      const shouldSyncCloud = options?.syncCloud !== false;
+      if (authUser && shouldSyncCloud) {
+        const scopeId = buildProgressScopeId(authUser.id);
         try {
           await saveListeningProgress(authUser.id, {
             ...entry,
             storyOwnerUid: entry.storyOwnerUid,
           });
+          // Clear any queued older entry for this episode once cloud sync succeeds
+          const pending = readPendingProgressQueue(scopeId);
+          if (pending.some((p) => p.episodeId === entry.episodeId)) {
+            writePendingProgressQueue(
+              scopeId,
+              pending.filter((p) => p.episodeId !== entry.episodeId)
+            );
+          }
+          return true;
         } catch (err) {
-          console.warn('Could not persist listening progress:', err);
+          console.warn('Could not persist listening progress (queued for retry):', err);
+          const snap = normalizeProgressSnapshot({
+            scopeId,
+            storyId: entry.storyId,
+            storyOwnerUid: entry.storyOwnerUid,
+            episodeId: entry.episodeId,
+            episodeNumber: entry.episodeNumber,
+            positionSec: entry.positionSec,
+            durationSec: entry.durationSec,
+            completed: entry.completed,
+            updatedAt: now,
+          });
+          writePendingProgressQueue(
+            scopeId,
+            enqueuePendingProgress(readPendingProgressQueue(scopeId), snap)
+          );
+          return false;
         }
       }
+      return true;
     },
     [authUser, syncGuest]
   );
