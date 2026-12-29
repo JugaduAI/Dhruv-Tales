@@ -485,20 +485,19 @@ export async function loadEpisodeByIdWithCache(
   return cache.getOrLoad(
     `catalog:episode:${cleanId}`,
     CACHE_TTLS.EPISODE_META_MS,
-    async () => {
-      const ep = await loader();
-      if (ep && !ep.isDeleted) {
-        cache.set(
-          `catalog:episode:${ep.storyId}:num:${ep.episodeNumber}`,
-          ep,
-          CACHE_TTLS.EPISODE_META_MS
-        );
-      }
-      return ep;
-    },
+    loader,
     {
       forceRefresh: options?.forceRefresh,
       shouldCache: (val) => val !== null && !val.isDeleted,
+      onCommit: (ep) => {
+        if (ep && !ep.isDeleted) {
+          cache.set(
+            `catalog:episode:${ep.storyId}:num:${ep.episodeNumber}`,
+            ep,
+            CACHE_TTLS.EPISODE_META_MS
+          );
+        }
+      },
     }
   );
 }
@@ -728,8 +727,17 @@ export async function fetchStoriesByIds(
 }
 
 /**
- * Fetches specific episodes by ID in bounded batches while reusing both cached
- * entries and any concurrent in-flight `fetchEpisodeById` promises.
+ * Fetches specific episodes by ID in bounded batches using shared per-episode
+ * in-flight promises under `catalog:episode:<id>`.
+ *
+ * Deduplicates in ALL orders:
+ *  - single -> batch
+ *  - batch -> single
+ *  - overlapping batches ([a, b] + [b, c])
+ *  - identical concurrent batches
+ *
+ * Cleans up in-flight promises on both resolve and reject, never caches null or
+ * deleted records, and guards writes against mid-flight invalidation or forceRefresh.
  */
 export async function fetchEpisodesByIdsWithCache(
   ids: string[],
@@ -744,7 +752,7 @@ export async function fetchEpisodesByIdsWithCache(
   if (uniqueIds.length === 0) return [];
 
   const resultsById = new Map<string, Episode>();
-  const inFlightPromises: Array<Promise<Episode | null>> = [];
+  const pendingPromises: Array<Promise<Episode | null>> = [];
   const missing: string[] = [];
 
   for (const id of uniqueIds) {
@@ -756,48 +764,50 @@ export async function fetchEpisodesByIdsWithCache(
       }
       const pending = cache.getInFlight<Episode | null>(`catalog:episode:${id}`);
       if (pending) {
-        inFlightPromises.push(pending);
+        pendingPromises.push(pending);
         continue;
       }
     }
     missing.push(id);
   }
 
-  const batchPromises: Array<Promise<Episode[]>> = [];
   for (let i = 0; i < missing.length; i += 25) {
     const chunk = missing.slice(i, i + 25);
-    const batchKey = `catalog:episodes:batch:${[...chunk].sort().join(',')}`;
-    batchPromises.push(
-      cache.getOrLoad(
-        batchKey,
-        0,
-        async () => {
-          const loaded = await batchLoader(chunk);
-          for (const ep of loaded) {
-            cacheEpisodeRecord(ep, cache);
-          }
-          return loaded;
-        },
-        { forceRefresh: options?.forceRefresh, shouldCache: () => false }
-      )
-    );
-  }
+    let rawBatch: Promise<Episode[]>;
+    try {
+      rawBatch = batchLoader(chunk);
+    } catch (err) {
+      rawBatch = Promise.reject(err);
+    }
 
-  const [inFlightResolved, batchResolved] = await Promise.all([
-    inFlightPromises.length > 0 ? Promise.all(inFlightPromises) : Promise.resolve([]),
-    batchPromises.length > 0 ? Promise.all(batchPromises) : Promise.resolve([]),
-  ]);
+    const batchMapPromise = rawBatch.then((loaded) => {
+      const byId = new Map<string, Episode>();
+      for (const ep of loaded) {
+        if (ep && ep.id && !ep.isDeleted) {
+          byId.set(ep.id, ep);
+        }
+      }
+      return byId;
+    });
 
-  for (const ep of inFlightResolved) {
-    if (ep && !ep.isDeleted) {
-      resultsById.set(ep.id, ep);
+    for (const id of chunk) {
+      const epKey = `catalog:episode:${id}`;
+      const perEpPromise: Promise<Episode | null> = batchMapPromise.then((byId) => {
+        const ep = byId.get(id) ?? null;
+        if (ep && !ep.isDeleted && cache.getInFlight(epKey) === perEpPromise) {
+          cacheEpisodeRecord(ep, cache);
+        }
+        return ep;
+      });
+      cache.registerInFlight(epKey, perEpPromise);
+      pendingPromises.push(perEpPromise);
     }
   }
-  for (const batch of batchResolved) {
-    for (const ep of batch) {
-      if (ep && !ep.isDeleted) {
-        resultsById.set(ep.id, ep);
-      }
+
+  const settled = pendingPromises.length > 0 ? await Promise.all(pendingPromises) : [];
+  for (const ep of settled) {
+    if (ep && !ep.isDeleted) {
+      resultsById.set(ep.id, ep);
     }
   }
 

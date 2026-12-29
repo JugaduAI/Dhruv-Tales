@@ -177,6 +177,7 @@ export const AdminDashboardPage: React.FC = () => {
   const [editingUser, setEditingUser] = useState<UserProfile | null>(null);
   const [bundle, setBundle] = useState<AdminDashboardBundle | null>(null);
   const [serverCounts, setServerCounts] = useState<AdminDashboardCounts | null>(null);
+  const [countsError, setCountsError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(
@@ -267,13 +268,22 @@ export const AdminDashboardPage: React.FC = () => {
       setLoading(true);
     }
     try {
-      const [data, countsRes] = await Promise.all([
+      const [data, countsOutcome] = await Promise.all([
         fetchAdminDashboardBundle({ activeTab }),
-        fetchAdminDashboardCounts().catch(() => null),
+        fetchAdminDashboardCounts()
+          .then((counts) => ({ ok: true as const, counts }))
+          .catch((err) => ({
+            ok: false as const,
+            error: getSafeErrorMessage(err, 'Unable to load authoritative counts.'),
+          })),
       ]);
       setBundle(data);
-      if (countsRes) {
-        setServerCounts(countsRes);
+      if (countsOutcome.ok) {
+        setServerCounts(countsOutcome.counts);
+        setCountsError(null);
+      } else {
+        // Preserve previous valid serverCounts on transient failure; never coerce to fake 0
+        setCountsError(countsOutcome.error);
       }
       if (!silent) {
         setDailyFreeEnabled(data.economySettings.dailyFreeEnabled);
@@ -499,8 +509,8 @@ export const AdminDashboardPage: React.FC = () => {
   }, [categoryModalOpen, pkgModalOpen, sessionModal]);
 
   const summaryCounts = useMemo(
-    () => resolveAdminSummaryCounts(serverCounts, bundle),
-    [serverCounts, bundle]
+    () => resolveAdminSummaryCounts(serverCounts, bundle, { countsError: Boolean(countsError) }),
+    [serverCounts, bundle, countsError]
   );
 
   const pendingRequestsCount = summaryCounts.pendingRequests;
@@ -1134,58 +1144,71 @@ export const AdminDashboardPage: React.FC = () => {
       )}
 
       {/* 4 Clean Summary Cards */}
-      <section className="grid grid-cols-2 lg:grid-cols-4 gap-3.5 tabular-nums">
-        <div className="rounded-2xl bg-[#141418] border border-white/[0.08] p-4 sm:p-5 space-y-1.5">
-          <div className="flex items-center justify-between text-xs text-[#A39E93]">
-            <span>{t('admin.statUsers')}</span>
-            <Users className="w-4 h-4 text-[#E5A93C]" aria-hidden="true" />
+      <section className="space-y-2 tabular-nums">
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+          <div className="rounded-2xl bg-[#141418] border border-white/[0.08] p-4 sm:p-5 space-y-1.5">
+            <div className="flex items-center justify-between text-xs text-[#A39E93]">
+              <span>{t('admin.statUsers')}</span>
+              <Users className="w-4 h-4 text-[#E5A93C]" aria-hidden="true" />
+            </div>
+            <div className="flex items-baseline justify-between gap-2">
+              <p className="font-display text-2xl sm:text-3xl font-semibold text-[#F5F3EE]">
+                {summaryCounts.isAvailable ? summaryCounts.users : '—'}
+              </p>
+              {bundle && (
+                <span className="text-[11px] font-medium text-emerald-400">
+                  {presenceSummary.activeCount} {lang === 'hi' ? 'सक्रिय' : 'online'}
+                </span>
+              )}
+            </div>
           </div>
-          <div className="flex items-baseline justify-between gap-2">
+
+          <div className="rounded-2xl bg-[#141418] border border-white/[0.08] p-4 sm:p-5 space-y-1.5">
+            <div className="flex items-center justify-between text-xs text-[#A39E93]">
+              <span>{t('admin.statStories')}</span>
+              <BookOpen className="w-4 h-4 text-[#E5A93C]" aria-hidden="true" />
+            </div>
             <p className="font-display text-2xl sm:text-3xl font-semibold text-[#F5F3EE]">
-              {bundle || serverCounts ? summaryCounts.users : '—'}
+              {summaryCounts.isAvailable ? activeStoriesCount : '—'}
             </p>
-            {bundle && (
-              <span className="text-[11px] font-medium text-emerald-400">
-                {presenceSummary.activeCount} {lang === 'hi' ? 'सक्रिय' : 'online'}
-              </span>
-            )}
           </div>
-        </div>
 
-        <div className="rounded-2xl bg-[#141418] border border-white/[0.08] p-4 sm:p-5 space-y-1.5">
-          <div className="flex items-center justify-between text-xs text-[#A39E93]">
-            <span>{t('admin.statStories')}</span>
-            <BookOpen className="w-4 h-4 text-[#E5A93C]" aria-hidden="true" />
+          <div className="rounded-2xl bg-[#141418] border border-white/[0.08] p-4 sm:p-5 space-y-1.5">
+            <div className="flex items-center justify-between text-xs text-[#A39E93]">
+              <span>{t('admin.statEpisodes')}</span>
+              <Layers className="w-4 h-4 text-[#E5A93C]" aria-hidden="true" />
+            </div>
+            <p className="font-display text-2xl sm:text-3xl font-semibold text-[#F5F3EE]">
+              {summaryCounts.isAvailable ? activeEpisodesCount : '—'}
+            </p>
           </div>
-          <p className="font-display text-2xl sm:text-3xl font-semibold text-[#F5F3EE]">
-            {bundle || serverCounts ? activeStoriesCount : '—'}
-          </p>
-        </div>
 
-        <div className="rounded-2xl bg-[#141418] border border-white/[0.08] p-4 sm:p-5 space-y-1.5">
-          <div className="flex items-center justify-between text-xs text-[#A39E93]">
-            <span>{t('admin.statEpisodes')}</span>
-            <Layers className="w-4 h-4 text-[#E5A93C]" aria-hidden="true" />
-          </div>
-          <p className="font-display text-2xl sm:text-3xl font-semibold text-[#F5F3EE]">
-            {bundle || serverCounts ? activeEpisodesCount : '—'}
-          </p>
+          <button
+            type="button"
+            disabled={!allowedTabs.includes('requests')}
+            onClick={() => allowedTabs.includes('requests') && setActiveTab('requests')}
+            className="text-left rounded-2xl bg-[#141418] border border-white/[0.08] hover:border-[#E5A93C]/40 disabled:hover:border-white/[0.08] p-4 sm:p-5 space-y-1.5 transition-colors"
+          >
+            <div className="flex items-center justify-between text-xs text-[#A39E93]">
+              <span>{t('admin.statPendingReqs')}</span>
+              <ClipboardList className="w-4 h-4 text-[#E5A93C]" aria-hidden="true" />
+            </div>
+            <p className="font-display text-2xl sm:text-3xl font-semibold text-[#F3C669]">
+              {summaryCounts.isAvailable ? pendingRequestsCount : '—'}
+            </p>
+          </button>
         </div>
-
-        <button
-          type="button"
-          disabled={!allowedTabs.includes('requests')}
-          onClick={() => allowedTabs.includes('requests') && setActiveTab('requests')}
-          className="text-left rounded-2xl bg-[#141418] border border-white/[0.08] hover:border-[#E5A93C]/40 disabled:hover:border-white/[0.08] p-4 sm:p-5 space-y-1.5 transition-colors"
-        >
-          <div className="flex items-center justify-between text-xs text-[#A39E93]">
-            <span>{t('admin.statPendingReqs')}</span>
-            <ClipboardList className="w-4 h-4 text-[#E5A93C]" aria-hidden="true" />
-          </div>
-          <p className="font-display text-2xl sm:text-3xl font-semibold text-[#F3C669]">
-            {pendingRequestsCount}
+        {countsError && (
+          <p role="status" className="text-xs text-[#F3C669]/90 px-1">
+            {summaryCounts.status === 'stale'
+              ? lang === 'hi'
+                ? 'लाइव काउंट अपडेट नहीं हो सके — पिछली सही संख्याएँ दिखाई जा रही हैं।'
+                : 'Unable to refresh live counts — showing last verified totals.'
+              : lang === 'hi'
+                ? 'सर्वर काउंट अभी उपलब्ध नहीं हैं।'
+                : 'Server counts are temporarily unavailable.'}
           </p>
-        </button>
+        )}
       </section>
 
       {/* Simplified 5-Group Navigation (strictly filtered by role permissions) */}

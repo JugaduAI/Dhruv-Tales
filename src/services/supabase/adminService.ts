@@ -157,22 +157,59 @@ async function recordAdminAudit(
   };
 }
 
+export interface AdminCountQueryResponse {
+  count: number | null;
+  error?: { message?: string } | null;
+}
+
+/**
+ * Validates exact Supabase `head: true` count responses so failed or null count
+ * queries never silently become `0` and masquerade as authoritative data.
+ */
+export function parseAdminCountQueryResults(responses: {
+  users: AdminCountQueryResponse;
+  bannedUsers: AdminCountQueryResponse;
+  pendingRequests: AdminCountQueryResponse;
+  stories: AdminCountQueryResponse;
+  deletedStories: AdminCountQueryResponse;
+  episodes: AdminCountQueryResponse;
+  creators: AdminCountQueryResponse;
+  auditLogs: AdminCountQueryResponse;
+}): AdminDashboardCounts {
+  const failed: string[] = [];
+  const readExact = (key: string, res: AdminCountQueryResponse): number => {
+    if (res.error || typeof res.count !== 'number' || !Number.isFinite(res.count) || res.count < 0) {
+      failed.push(key);
+      return 0;
+    }
+    return Math.floor(res.count);
+  };
+
+  const parsed: AdminDashboardCounts = {
+    users: readExact('users', responses.users),
+    bannedUsers: readExact('bannedUsers', responses.bannedUsers),
+    pendingRequests: readExact('pendingRequests', responses.pendingRequests),
+    stories: readExact('stories', responses.stories),
+    deletedStories: readExact('deletedStories', responses.deletedStories),
+    episodes: readExact('episodes', responses.episodes),
+    creators: readExact('creators', responses.creators),
+    auditLogs: readExact('auditLogs', responses.auditLogs),
+  };
+
+  if (failed.length > 0) {
+    throw new Error(`Unable to load authoritative admin counts (${failed.join(', ')}).`);
+  }
+
+  return parsed;
+}
+
 /**
  * Lightweight exact DB row counts (head: true — transfers zero row payloads).
+ * Throws when unconfigured or when any count query errors/returns null so the UI
+ * preserves previous valid counts or shows an unavailable state instead of fake 0.
  */
 export async function fetchAdminDashboardCounts(): Promise<AdminDashboardCounts> {
-  if (!isSupabaseConfigured) {
-    return {
-      users: 0,
-      bannedUsers: 0,
-      pendingRequests: 0,
-      stories: 0,
-      deletedStories: 0,
-      episodes: 0,
-      creators: 0,
-      auditLogs: 0,
-    };
-  }
+  requireConfigured();
   const [
     usersRes,
     bannedRes,
@@ -193,17 +230,19 @@ export async function fetchAdminDashboardCounts(): Promise<AdminDashboardCounts>
     supabase.from('audit_logs').select('id', { count: 'exact', head: true }),
   ]);
 
-  return {
-    users: usersRes.count ?? 0,
-    bannedUsers: bannedRes.count ?? 0,
-    pendingRequests: pendingReqRes.count ?? 0,
-    stories: storiesRes.count ?? 0,
-    deletedStories: deletedStoriesRes.count ?? 0,
-    episodes: episodesRes.count ?? 0,
-    creators: creatorsRes.count ?? 0,
-    auditLogs: auditRes.count ?? 0,
-  };
+  return parseAdminCountQueryResults({
+    users: usersRes,
+    bannedUsers: bannedRes,
+    pendingRequests: pendingReqRes,
+    stories: storiesRes,
+    deletedStories: deletedStoriesRes,
+    episodes: episodesRes,
+    creators: creatorsRes,
+    auditLogs: auditRes,
+  });
 }
+
+export type AdminSummaryCountStatus = 'authoritative' | 'stale' | 'unavailable' | 'fallback';
 
 export interface ResolvedAdminSummaryCounts {
   users: number;
@@ -214,16 +253,22 @@ export interface ResolvedAdminSummaryCounts {
   creators: number;
   auditLogs: number;
   isServerAuthoritative: boolean;
+  isAvailable: boolean;
+  status: AdminSummaryCountStatus;
 }
 
 /**
  * Resolves Admin Dashboard summary statistics independently of partially loaded
  * tab bundles (e.g. when the default Analytics tab skips fetching episode rows).
+ * Preserves previous valid server counts on refresh failure, or marks counts
+ * `unavailable` when no valid server counts exist and the count query failed.
  */
 export function resolveAdminSummaryCounts(
   serverCounts: AdminDashboardCounts | null,
-  bundle: AdminDashboardBundle | null
+  bundle: AdminDashboardBundle | null,
+  options?: { countsError?: boolean }
 ): ResolvedAdminSummaryCounts {
+  const hasError = Boolean(options?.countsError);
   if (serverCounts) {
     return {
       users: Math.max(0, serverCounts.users),
@@ -234,6 +279,22 @@ export function resolveAdminSummaryCounts(
       creators: Math.max(0, serverCounts.creators),
       auditLogs: Math.max(0, serverCounts.auditLogs),
       isServerAuthoritative: true,
+      isAvailable: true,
+      status: hasError ? 'stale' : 'authoritative',
+    };
+  }
+  if (hasError) {
+    return {
+      users: 0,
+      stories: 0,
+      deletedStories: 0,
+      episodes: 0,
+      pendingRequests: 0,
+      creators: 0,
+      auditLogs: 0,
+      isServerAuthoritative: false,
+      isAvailable: false,
+      status: 'unavailable',
     };
   }
   return {
@@ -245,6 +306,8 @@ export function resolveAdminSummaryCounts(
     creators: bundle?.creators.length ?? 0,
     auditLogs: bundle?.auditLogs.length ?? 0,
     isServerAuthoritative: false,
+    isAvailable: bundle !== null,
+    status: 'fallback',
   };
 }
 

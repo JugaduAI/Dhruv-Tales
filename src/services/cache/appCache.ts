@@ -83,12 +83,18 @@ export class AppCache {
 
   /**
    * Fetches from cache or deduplicates concurrent callers via a single in-flight promise.
+   * Guards cache writes so an invalidated or superseded (forceRefresh) request never
+   * writes stale data back into the cache.
    */
   async getOrLoad<T>(
     key: string,
     ttlMs: number,
     loader: () => Promise<T>,
-    options?: { forceRefresh?: boolean; shouldCache?: (value: T) => boolean }
+    options?: {
+      forceRefresh?: boolean;
+      shouldCache?: (value: T) => boolean;
+      onCommit?: (value: T) => void;
+    }
   ): Promise<T> {
     if (!options?.forceRefresh) {
       const cached = this.get<T>(key);
@@ -102,11 +108,19 @@ export class AppCache {
       return existingPromise as Promise<T>;
     }
 
-    const promise = loader()
+    let rawPromise: Promise<T>;
+    try {
+      rawPromise = loader();
+    } catch (err) {
+      return Promise.reject(err);
+    }
+
+    const promise = rawPromise
       .then((result) => {
         const allowCache = options?.shouldCache ? options.shouldCache(result) : true;
-        if (allowCache) {
+        if (allowCache && this.inFlight.get(key) === promise) {
           this.set(key, result, ttlMs);
+          options?.onCommit?.(result);
         }
         return result;
       })
@@ -121,10 +135,40 @@ export class AppCache {
   }
 
   /**
+   * Registers an external in-flight promise under a key (e.g. a per-episode promise
+   * derived from a batch fetch) and cleans it up on resolve or reject without
+   * creating unhandled rejections or clobbering a newer replacement promise.
+   */
+  registerInFlight<T>(key: string, promise: Promise<T>): Promise<T> {
+    this.inFlight.set(key, promise);
+    const cleanup = () => {
+      if (this.inFlight.get(key) === promise) {
+        this.inFlight.delete(key);
+      }
+    };
+    promise.then(cleanup, cleanup);
+    return promise;
+  }
+
+  /**
    * Returns an active in-flight promise for the given key without starting a new load.
    */
   getInFlight<T>(key: string): Promise<T> | undefined {
     return this.inFlight.get(key) as Promise<T> | undefined;
+  }
+
+  /**
+   * Removes cached entries matching a predicate (leaves unrelated keys untouched).
+   */
+  deleteWhere(predicate: (key: string, value: unknown) => boolean): number {
+    let removed = 0;
+    for (const [key, entry] of Array.from(this.entries.entries())) {
+      if (predicate(key, entry.value)) {
+        this.entries.delete(key);
+        removed += 1;
+      }
+    }
+    return removed;
   }
 
   invalidate(key: string): void {
@@ -230,6 +274,17 @@ export function invalidateCatalogCaches(storyId?: string): void {
     publicAppCache.invalidatePrefix(`catalog:episode:${storyId}:num:`);
     publicAppCache.invalidatePrefix(`catalog:episode:${storyId}:next:`);
     publicAppCache.invalidatePrefix(`catalog:episode:${storyId}:previous:`);
+    publicAppCache.deleteWhere((key, value) => {
+      if (!key.startsWith('catalog:episode:') || key.includes(':num:') || key.includes(':next:') || key.includes(':previous:')) {
+        return false;
+      }
+      return Boolean(
+        value &&
+          typeof value === 'object' &&
+          'storyId' in value &&
+          (value as { storyId?: unknown }).storyId === storyId
+      );
+    });
   } else {
     publicAppCache.invalidatePrefix('catalog:story:');
     publicAppCache.invalidatePrefix('catalog:episodes:');
