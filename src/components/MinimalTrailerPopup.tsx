@@ -6,6 +6,7 @@ import { useAppData } from '../hooks/useAuthAndActivity';
 import { useLanguage } from '../hooks/useLanguage';
 import { getMediaProvider } from '../services/media';
 import { getStoryTrailer, TRAILERS_UPDATED_EVENT } from '../services/media/trailerStore';
+import { fetchEpisodeByNumber } from '../services/supabase/catalogService';
 import { isMediaRefUnavailable, MEDIA_UNAVAILABLE_SHORT } from '../utils/mediaAvailability';
 import { resolveStoryTrailerMediaRef } from '../utils/shortsReelLogic';
 import type { Episode, MediaRef, Story } from '../types';
@@ -93,9 +94,21 @@ export const MinimalTrailerPopup: React.FC<MinimalTrailerPopupProps> = ({
 
     const resolveTrailer = async () => {
       const savedTrailer = getStoryTrailer(story.id);
+      let candidateEpisodes = episodes;
+      if (
+        mediaRefOverride === undefined &&
+        !savedTrailer &&
+        !candidateEpisodes.some((ep) => ep.storyId === story.id && ep.episodeNumber === 1)
+      ) {
+        const fetchedEp1 = await fetchEpisodeByNumber(story.id, 1);
+        if (cancelled) return;
+        if (fetchedEp1) {
+          candidateEpisodes = [fetchedEp1, ...candidateEpisodes];
+        }
+      }
       const resolvedFromStore = resolveStoryTrailerMediaRef(
         story,
-        episodes,
+        candidateEpisodes,
         savedTrailer
       );
       const preferredRef =

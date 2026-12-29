@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ArrowRight, Clapperboard, Film, Mic, Play } from 'lucide-react';
 import { MinimalTrailerPopup } from '../components/MinimalTrailerPopup';
@@ -10,6 +10,8 @@ import {
   getAllStoryTrailers,
   TRAILERS_UPDATED_EVENT,
 } from '../services/media/trailerStore';
+import { collectMissingReferenceIds } from '../services/player/episodeWindow';
+import { fetchEpisodesByIds, fetchStoriesByIds } from '../services/supabase/catalogService';
 import { buildUploadedDemoReels, type DemoReelItem } from '../utils/demoReelsLogic';
 import { isMediaRefUnavailable, MEDIA_UNAVAILABLE_SHORT } from '../utils/mediaAvailability';
 import { canAccessCreatorStudio } from '../utils/roleHierarchy';
@@ -26,16 +28,50 @@ function formatDurationBadge(sec?: number): string | null {
 
 export const DemoReelsPage: React.FC = () => {
   const { lang } = useLanguage();
-  const { profile, stories, episodes, siteSettings } = useAppData();
+  const { profile, stories, episodes, siteSettings, upsertStories, upsertEpisodes } = useAppData();
   const [storeVersion, setStoreVersion] = useState(0);
   const [filter, setFilter] = useState<ReelScopeFilter>('all');
   const [activeReel, setActiveReel] = useState<DemoReelItem | null>(null);
+  const attemptedStoryIdsRef = useRef<Set<string>>(new Set());
+  const attemptedEpisodeIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     const onUpdated = () => setStoreVersion((v) => v + 1);
     window.addEventListener(TRAILERS_UPDATED_EVENT, onUpdated);
     return () => window.removeEventListener(TRAILERS_UPDATED_EVENT, onUpdated);
   }, []);
+
+  useEffect(() => {
+    void storeVersion;
+    const storyTrailers = getAllStoryTrailers();
+    const episodeReels = getAllEpisodeDemoReels();
+    const missingStoryIds = collectMissingReferenceIds(
+      [
+        ...Object.keys(storyTrailers),
+        ...Object.values(episodeReels).map((r) => r.storyId),
+      ],
+      new Set<string>([...stories.map((s) => s.id), ...Array.from(attemptedStoryIdsRef.current)])
+    );
+    const missingEpisodeIds = collectMissingReferenceIds(
+      Object.keys(episodeReels),
+      new Set<string>([...episodes.map((e) => e.id), ...Array.from(attemptedEpisodeIdsRef.current)])
+    );
+    if (missingStoryIds.length === 0 && missingEpisodeIds.length === 0) return;
+    missingStoryIds.forEach((id) => attemptedStoryIdsRef.current.add(id));
+    missingEpisodeIds.forEach((id) => attemptedEpisodeIdsRef.current.add(id));
+    let cancelled = false;
+    void Promise.all([
+      missingStoryIds.length > 0 ? fetchStoriesByIds(missingStoryIds) : Promise.resolve([]),
+      missingEpisodeIds.length > 0 ? fetchEpisodesByIds(missingEpisodeIds) : Promise.resolve([]),
+    ]).then(([fetchedStories, fetchedEpisodes]) => {
+      if (cancelled) return;
+      if (fetchedStories.length > 0) upsertStories(fetchedStories);
+      if (fetchedEpisodes.length > 0) upsertEpisodes(fetchedEpisodes);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [episodes, stories, storeVersion, upsertEpisodes, upsertStories]);
 
   const allReels = useMemo(() => {
     void storeVersion;

@@ -214,11 +214,13 @@ export function clearAllPrivateCaches(): void {
 
 export function invalidateCatalogCaches(storyId?: string): void {
   publicAppCache.invalidatePrefix('catalog:homepage');
+  publicAppCache.invalidatePrefix('catalog:genre_counts');
   publicAppCache.invalidatePrefix('catalog:search:');
   publicAppCache.invalidatePrefix('catalog:stories:');
   if (storyId) {
     publicAppCache.invalidate(`catalog:story:${storyId}`);
     publicAppCache.invalidatePrefix(`catalog:episodes:${storyId}:`);
+    publicAppCache.invalidatePrefix(`catalog:episode:${storyId}:num:`);
   } else {
     publicAppCache.invalidatePrefix('catalog:story:');
     publicAppCache.invalidatePrefix('catalog:episodes:');

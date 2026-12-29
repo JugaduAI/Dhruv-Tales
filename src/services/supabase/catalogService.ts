@@ -1,10 +1,15 @@
 import { isSupabaseConfigured, supabase } from '../../lib/supabase';
-import type { Category, Creator, Episode, Story } from '../../types';
+import type { Category, Creator, Episode, SiteSettings, Story } from '../../types';
 import {
   CACHE_TTLS,
   invalidateCatalogCaches,
   publicAppCache,
 } from '../cache/appCache';
+import {
+  DEFAULT_EPISODES_PAGE_SIZE,
+  HOMEPAGE_SECTION_LIMIT,
+  mergeUniqueStories,
+} from '../player/episodeWindow';
 import { DEFAULT_CATEGORIES } from './defaultCategories';
 import {
   mapCategoryRow,
@@ -14,14 +19,23 @@ import {
   type DbRow,
 } from './mappers';
 
+export { DEFAULT_EPISODES_PAGE_SIZE, HOMEPAGE_SECTION_LIMIT };
+
 export interface CatalogBundle {
   categories: Category[];
   creators: Creator[];
   stories: Story[];
   episodes: Episode[];
+  genreCounts?: Record<string, number>;
   source: 'supabase';
   isDemoFallback?: boolean;
   error?: string;
+}
+
+export interface HomepageQueryPlan {
+  sectionLimit: number;
+  pinnedStoryIds: string[];
+  sections: Array<'popular' | 'recent' | 'rating' | 'featured'>;
 }
 
 export interface RawCatalogQueryResult {
@@ -160,13 +174,15 @@ async function fetchAllPagedRows(
     error: { message?: string } | null;
   }>,
   chunkSize = 1000,
-  maxRows = 5000
+  maxRows = Number.POSITIVE_INFINITY
 ): Promise<{ data: DbRow[]; error: { message?: string } | null }> {
   const all: DbRow[] = [];
   let offset = 0;
 
   while (offset < maxRows) {
-    const end = Math.min(offset + chunkSize, maxRows) - 1;
+    const end = Number.isFinite(maxRows)
+      ? Math.min(offset + chunkSize, maxRows) - 1
+      : offset + chunkSize - 1;
     const { data, error } = await buildQuery(offset, end);
     if (error) {
       return { data: all, error };
@@ -496,8 +512,291 @@ export async function fetchEpisodeByNumber(
 }
 
 /**
- * Fetches the live catalog bundle with explicit columns, TTL caching, and
- * deterministic pagination past PostgREST's 1,000-row API cap.
+ * Pure helper computing bounded homepage section queries (10–15 stories per section)
+ * plus any pinned story IDs from active hero banners or manual homepage sections.
+ */
+export function buildHomepageStorySectionsQueryPlan(
+  siteSettings?: Pick<SiteSettings, 'heroBanners' | 'homepageSections'>,
+  sectionLimit = HOMEPAGE_SECTION_LIMIT
+): HomepageQueryPlan {
+  const safeLimit = Math.max(10, Math.min(15, Math.floor(sectionLimit || HOMEPAGE_SECTION_LIMIT)));
+  const pinned = new Set<string>();
+
+  if (siteSettings?.heroBanners) {
+    for (const banner of siteSettings.heroBanners) {
+      if (banner?.active && typeof banner.storyId === 'string' && banner.storyId.trim()) {
+        pinned.add(banner.storyId.trim());
+      }
+    }
+  }
+  if (siteSettings?.homepageSections) {
+    for (const section of siteSettings.homepageSections) {
+      if (!section?.visible) continue;
+      if (section.source === 'manual_stories' && Array.isArray(section.storyIds)) {
+        for (const id of section.storyIds.slice(0, safeLimit)) {
+          if (typeof id === 'string' && id.trim()) pinned.add(id.trim());
+        }
+      }
+    }
+  }
+
+  return {
+    sectionLimit: safeLimit,
+    pinnedStoryIds: Array.from(pinned).slice(0, 30),
+    sections: ['popular', 'recent', 'rating', 'featured'],
+  };
+}
+
+/**
+ * Fetches exact published story counts per genre using head-only COUNT queries
+ * so counts stay accurate even beyond 5,000 stories without downloading rows.
+ */
+export async function fetchGenreStoryCounts(
+  categories: Category[],
+  options?: { forceRefresh?: boolean }
+): Promise<Record<string, number>> {
+  if (!isSupabaseConfigured || categories.length === 0) return {};
+  const cacheKey = `catalog:genre_counts:${categories.map((c) => c.id).sort().join(',')}`;
+
+  return publicAppCache.getOrLoad(
+    cacheKey,
+    CACHE_TTLS.HOMEPAGE_MS,
+    async () => {
+      const entries = await Promise.all(
+        categories.map(async (cat) => {
+          const { count, error } = await supabase
+            .from('stories')
+            .select('id', { count: 'exact', head: true })
+            .eq('is_deleted', false)
+            .eq('visibility', 'published')
+            .eq('genre_id', cat.id);
+          return [cat.id, !error && typeof count === 'number' ? count : 0] as const;
+        })
+      );
+      return Object.fromEntries(entries);
+    },
+    { forceRefresh: options?.forceRefresh }
+  );
+}
+
+/**
+ * Fetches specific stories by ID in bounded batches (populates per-story cache).
+ */
+export async function fetchStoriesByIds(
+  ids: string[],
+  options?: { forceRefresh?: boolean; maxIds?: number }
+): Promise<Story[]> {
+  if (!isSupabaseConfigured) return [];
+  const cap = Math.max(1, Math.min(100, options?.maxIds ?? 50));
+  const uniqueIds = Array.from(
+    new Set(ids.map((id) => (typeof id === 'string' ? id.trim() : '')).filter(Boolean))
+  ).slice(0, cap);
+  if (uniqueIds.length === 0) return [];
+
+  const results: Story[] = [];
+  const missing: string[] = [];
+
+  for (const id of uniqueIds) {
+    if (!options?.forceRefresh) {
+      const cached = publicAppCache.get<Story>(`catalog:story:${id}`);
+      if (cached) {
+        results.push(cached);
+        continue;
+      }
+    }
+    missing.push(id);
+  }
+
+  for (let i = 0; i < missing.length; i += 25) {
+    const chunk = missing.slice(i, i + 25);
+    const { data, error } = await supabase
+      .from('stories')
+      .select(STORY_COLUMNS)
+      .in('id', chunk)
+      .eq('is_deleted', false);
+    if (error || !data) continue;
+    for (const row of data as DbRow[]) {
+      const story = mapStoryRow(row);
+      publicAppCache.set(`catalog:story:${story.id}`, story, CACHE_TTLS.STORY_META_MS);
+      results.push(story);
+    }
+  }
+
+  return results;
+}
+
+/**
+ * Fetches specific episodes by ID in bounded batches (populates per-episode cache).
+ */
+export async function fetchEpisodesByIds(
+  ids: string[],
+  options?: { forceRefresh?: boolean; maxIds?: number }
+): Promise<Episode[]> {
+  if (!isSupabaseConfigured) return [];
+  const cap = Math.max(1, Math.min(100, options?.maxIds ?? 50));
+  const uniqueIds = Array.from(
+    new Set(ids.map((id) => (typeof id === 'string' ? id.trim() : '')).filter(Boolean))
+  ).slice(0, cap);
+  if (uniqueIds.length === 0) return [];
+
+  const results: Episode[] = [];
+  const missing: string[] = [];
+
+  for (const id of uniqueIds) {
+    if (!options?.forceRefresh) {
+      const cached = publicAppCache.get<Episode>(`catalog:episode:${id}`);
+      if (cached) {
+        results.push(cached);
+        continue;
+      }
+    }
+    missing.push(id);
+  }
+
+  for (let i = 0; i < missing.length; i += 25) {
+    const chunk = missing.slice(i, i + 25);
+    const { data, error } = await supabase
+      .from('episodes')
+      .select(EPISODE_COLUMNS)
+      .in('id', chunk)
+      .eq('is_deleted', false);
+    if (error || !data) continue;
+    for (const row of data as DbRow[]) {
+      const ep = mapEpisodeRow(row);
+      publicAppCache.set(`catalog:episode:${ep.id}`, ep, CACHE_TTLS.EPISODE_META_MS);
+      publicAppCache.set(
+        `catalog:episode:${ep.storyId}:num:${ep.episodeNumber}`,
+        ep,
+        CACHE_TTLS.EPISODE_META_MS
+      );
+      results.push(ep);
+    }
+  }
+
+  return results;
+}
+
+/**
+ * Bounded, section-based homepage catalog loader (Phase 2.1).
+ * Fetches ONLY 10–15 stories per section (popular, recent, rating, featured, + pinned hero/manual IDs),
+ * exact head-only genre counts, categories, and creators.
+ * NEVER globally downloads episode metadata (`episodes: []`).
+ */
+export async function fetchHomepageCatalogBundle(
+  siteSettings?: Pick<SiteSettings, 'heroBanners' | 'homepageSections'>,
+  options?: { forceRefresh?: boolean; sectionLimit?: number }
+): Promise<CatalogBundle> {
+  if (!isSupabaseConfigured) {
+    return buildEmptyCatalogBundle(
+      'Story catalog service is not configured for this environment.'
+    );
+  }
+
+  const plan = buildHomepageStorySectionsQueryPlan(siteSettings, options?.sectionLimit);
+  const pinnedKey = [...plan.pinnedStoryIds].sort().join(',');
+  const cacheKey = `catalog:homepage:sections:${plan.sectionLimit}:${pinnedKey}`;
+
+  return publicAppCache.getOrLoad(
+    cacheKey,
+    CACHE_TTLS.HOMEPAGE_MS,
+    async () => {
+      try {
+        const rangeEnd = plan.sectionLimit - 1;
+        const [categories, creators, popularRes, recentRes, ratingRes, featuredRes, pinnedStories] =
+          await Promise.all([
+            fetchCategoriesCached(options?.forceRefresh),
+            fetchCreatorsCached(options?.forceRefresh),
+            supabase
+              .from('stories')
+              .select(STORY_COLUMNS)
+              .eq('is_deleted', false)
+              .eq('visibility', 'published')
+              .order('total_plays', { ascending: false })
+              .order('id', { ascending: true })
+              .range(0, rangeEnd),
+            supabase
+              .from('stories')
+              .select(STORY_COLUMNS)
+              .eq('is_deleted', false)
+              .eq('visibility', 'published')
+              .order('updated_at', { ascending: false })
+              .order('id', { ascending: true })
+              .range(0, rangeEnd),
+            supabase
+              .from('stories')
+              .select(STORY_COLUMNS)
+              .eq('is_deleted', false)
+              .eq('visibility', 'published')
+              .order('rating', { ascending: false })
+              .order('total_plays', { ascending: false })
+              .order('id', { ascending: true })
+              .range(0, rangeEnd),
+            supabase
+              .from('stories')
+              .select(STORY_COLUMNS)
+              .eq('is_deleted', false)
+              .eq('visibility', 'published')
+              .or('is_featured.eq.true,is_trending.eq.true')
+              .order('total_plays', { ascending: false })
+              .order('id', { ascending: true })
+              .range(0, rangeEnd),
+            plan.pinnedStoryIds.length > 0
+              ? fetchStoriesByIds(plan.pinnedStoryIds, {
+                  forceRefresh: options?.forceRefresh,
+                  maxIds: 30,
+                })
+              : Promise.resolve([] as Story[]),
+          ]);
+
+        const firstError =
+          popularRes.error || recentRes.error || ratingRes.error || featuredRes.error;
+
+        let merged: Story[] = [];
+        const addRows = (rows: unknown[] | null) => {
+          if (!rows) return;
+          const mapped = (rows as DbRow[]).map(mapStoryRow);
+          for (const st of mapped) {
+            publicAppCache.set(`catalog:story:${st.id}`, st, CACHE_TTLS.STORY_META_MS);
+          }
+          merged = mergeUniqueStories(merged, mapped);
+        };
+
+        addRows(featuredRes.data);
+        addRows(popularRes.data);
+        addRows(recentRes.data);
+        addRows(ratingRes.data);
+        merged = mergeUniqueStories(merged, pinnedStories);
+
+        const genreCounts = await fetchGenreStoryCounts(categories, {
+          forceRefresh: options?.forceRefresh,
+        });
+
+        return {
+          categories: categories.length > 0 ? categories : DEFAULT_CATEGORIES,
+          creators,
+          stories: merged,
+          episodes: [],
+          genreCounts,
+          source: 'supabase',
+          isDemoFallback: false,
+          ...(firstError ? { error: sanitizeCatalogErrorMessage(firstError.message) } : {}),
+        };
+      } catch (err) {
+        return buildEmptyCatalogBundle(
+          sanitizeCatalogErrorMessage(err instanceof Error ? err.message : undefined)
+        );
+      }
+    },
+    {
+      forceRefresh: options?.forceRefresh,
+      shouldCache: (bundle) => !bundle.error,
+    }
+  );
+}
+
+/**
+ * Legacy full-catalog fetcher retained for explicit maintenance/test compatibility.
+ * Production homepage boot uses `fetchHomepageCatalogBundle` (bounded, zero global episodes).
  */
 export async function fetchCatalog(options?: {
   forceRefresh?: boolean;
@@ -541,8 +840,7 @@ export async function fetchCatalog(options?: {
                     .order('total_plays', { ascending: false })
                     .order('id', { ascending: true })
                     .range(from, to),
-                1000,
-                5000
+                1000
               );
 
         const epPromise = includeEpisodes
@@ -555,8 +853,7 @@ export async function fetchCatalog(options?: {
                   .order('episode_number', { ascending: true })
                   .order('id', { ascending: true })
                   .range(from, to),
-              1000,
-              5000
+              1000
             )
           : Promise.resolve({ data: [] as DbRow[], error: null });
 

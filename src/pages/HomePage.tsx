@@ -14,6 +14,12 @@ import {
   getNextSlideIndex,
   resolveSectionStories,
 } from '../services/siteSettings/siteSettingsPure';
+import { collectMissingReferenceIds } from '../services/player/episodeWindow';
+import {
+  fetchEpisodeById,
+  fetchEpisodeByNumber,
+  fetchStoriesByIds,
+} from '../services/supabase/catalogService';
 import type { Category, ListeningHistoryEntry, Story } from '../types';
 
 const HomeSkeleton: React.FC = () => (
@@ -42,6 +48,7 @@ export const HomePage: React.FC = () => {
     categories,
     stories,
     episodes,
+    genreCounts,
     history,
     dailyUnlocks,
     episodeUnlocks,
@@ -50,11 +57,14 @@ export const HomePage: React.FC = () => {
     catalogLoading,
     catalogError,
     refreshCatalog,
+    upsertStories,
+    upsertEpisodes,
   } = useAppData();
   const role = profile?.role ?? 'user';
   const { playEpisode } = useAudioPlayer();
   const [slideIndex, setSlideIndex] = useState(0);
   const [activeGenreModal, setActiveGenreModal] = useState<Category | null>(null);
+  const attemptedHistoryStoryIdsRef = React.useRef<Set<string>>(new Set());
 
   const categoriesById = useMemo(() => {
     const map: Record<string, Category> = {};
@@ -109,6 +119,30 @@ export const HomePage: React.FC = () => {
     return () => window.clearInterval(timer);
   }, [heroSlides.length]);
 
+  useEffect(() => {
+    if (history.length === 0) return;
+    const knownIds = new Set<string>([
+      ...stories.map((s) => s.id),
+      ...Array.from(attemptedHistoryStoryIdsRef.current),
+    ]);
+    const missingIds = collectMissingReferenceIds(
+      history.map((item) => item.storyId),
+      knownIds,
+      12
+    );
+    if (missingIds.length === 0) return;
+    missingIds.forEach((id) => attemptedHistoryStoryIdsRef.current.add(id));
+    let cancelled = false;
+    void fetchStoriesByIds(missingIds).then((fetched) => {
+      if (!cancelled && fetched.length > 0) {
+        upsertStories(fetched);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [history, stories, upsertStories]);
+
   const continueListeningStories = useMemo(() => {
     const seen = new Set<string>();
     const list: Story[] = [];
@@ -135,14 +169,31 @@ export const HomePage: React.FC = () => {
     return <HomeSkeleton />;
   }
 
-  const handlePlayHeroStory = () => {
+  const handlePlayHeroStory = async () => {
     if (!heroStory) return;
     const saved = progressByStoryId[heroStory.id];
     const storyEps = episodes
       .filter((e) => e.storyId === heroStory.id)
       .sort((a, b) => a.episodeNumber - b.episodeNumber);
-    const targetEp =
-      (saved && storyEps.find((e) => e.id === saved.episodeId)) || storyEps[0];
+    let targetEp =
+      (saved && storyEps.find((e) => e.id === saved.episodeId)) ||
+      (saved
+        ? storyEps.find((e) => e.episodeNumber === saved.episodeNumber)
+        : storyEps.find((e) => e.episodeNumber === 1)) ||
+      null;
+
+    if (!targetEp) {
+      if (saved?.episodeId) {
+        targetEp = await fetchEpisodeById(saved.episodeId);
+      }
+      if (!targetEp) {
+        targetEp = await fetchEpisodeByNumber(heroStory.id, saved?.episodeNumber ?? 1);
+      }
+      if (targetEp) {
+        upsertEpisodes([targetEp]);
+      }
+    }
+
     if (!targetEp) {
       navigate(`/story/${heroStory.id}`);
       return;
@@ -312,7 +363,7 @@ export const HomePage: React.FC = () => {
                 <>
                   <button
                     type="button"
-                    onClick={handlePlayHeroStory}
+                    onClick={() => void handlePlayHeroStory()}
                     className="min-h-[44px] px-6 py-2.5 rounded-xl bg-[var(--accent-gold,#E5A93C)] text-[#0B0B0E] text-sm font-semibold hover:bg-[var(--accent-gold-hover,#F3C669)] transition-colors inline-flex items-center gap-2 whitespace-nowrap"
                   >
                     <Play className="w-4 h-4 fill-current" aria-hidden="true" />
@@ -413,6 +464,7 @@ export const HomePage: React.FC = () => {
         <GenreCardGrid
           categories={categories}
           stories={stories}
+          genreCounts={genreCounts}
           lang={lang}
           onSelectGenre={setActiveGenreModal}
         />
@@ -507,6 +559,8 @@ export const HomePage: React.FC = () => {
           category={activeGenreModal}
           stories={stories}
           episodes={episodes}
+          expectedStoryCount={genreCounts[activeGenreModal.id]}
+          onStoriesLoaded={upsertStories}
           onClose={() => setActiveGenreModal(null)}
         />
       )}

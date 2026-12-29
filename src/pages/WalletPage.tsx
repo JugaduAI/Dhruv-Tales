@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   ArrowDownLeft,
@@ -24,6 +24,8 @@ import {
 import { formatInr, type CoinCheckoutReceipt } from '../services/payments/PaymentProvider';
 import { RazorpayCheckoutCancelledError } from '../services/payments/razorpayClient';
 import { canWatchRewardedAd, sanitizeRewardedAdConfig } from '../utils/retentionLogic';
+import { collectMissingReferenceIds } from '../services/player/episodeWindow';
+import { fetchEpisodesByIds, fetchStoriesByIds } from '../services/supabase/catalogService';
 import { MyCoinsAnalytics } from '../components/MyCoinsAnalytics';
 import { RewardedAdModal } from '../components/RewardedAdModal';
 
@@ -61,7 +63,45 @@ export const WalletPage: React.FC = () => {
     economySettings,
     siteSettings,
     buyCoinPackageWithRazorpay,
+    upsertStories,
+    upsertEpisodes,
   } = useAppData();
+  const attemptedStoryIdsRef = useRef<Set<string>>(new Set());
+  const attemptedEpisodeIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    const candidateStoryIds = [
+      ...coinTransactions.map((tx) => tx.storyId),
+      ...episodeUnlocks.map((u) => u.storyId),
+    ];
+    const candidateEpisodeIds = [
+      ...coinTransactions.map((tx) => tx.episodeId),
+      ...episodeUnlocks.map((u) => u.episodeId),
+    ];
+    const missingStoryIds = collectMissingReferenceIds(
+      candidateStoryIds,
+      new Set<string>([...stories.map((s) => s.id), ...Array.from(attemptedStoryIdsRef.current)])
+    );
+    const missingEpisodeIds = collectMissingReferenceIds(
+      candidateEpisodeIds,
+      new Set<string>([...episodes.map((e) => e.id), ...Array.from(attemptedEpisodeIdsRef.current)])
+    );
+    if (missingStoryIds.length === 0 && missingEpisodeIds.length === 0) return;
+    missingStoryIds.forEach((id) => attemptedStoryIdsRef.current.add(id));
+    missingEpisodeIds.forEach((id) => attemptedEpisodeIdsRef.current.add(id));
+    let cancelled = false;
+    void Promise.all([
+      missingStoryIds.length > 0 ? fetchStoriesByIds(missingStoryIds) : Promise.resolve([]),
+      missingEpisodeIds.length > 0 ? fetchEpisodesByIds(missingEpisodeIds) : Promise.resolve([]),
+    ]).then(([fetchedStories, fetchedEpisodes]) => {
+      if (cancelled) return;
+      if (fetchedStories.length > 0) upsertStories(fetchedStories);
+      if (fetchedEpisodes.length > 0) upsertEpisodes(fetchedEpisodes);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [coinTransactions, episodeUnlocks, episodes, stories, upsertEpisodes, upsertStories]);
 
   const [selectedPkg, setSelectedPkg] = useState<CoinPackage | null>(null);
   const [purchasing, setPurchasing] = useState(false);

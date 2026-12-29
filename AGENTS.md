@@ -4,14 +4,18 @@ This file defines mandatory engineering and documentation conventions for all AI
 
 ## 1. Mandatory Automatic Modification History (`modification/`)
 
-After **every** implementation or modification request — including bug fixes, optimizations, new features, refactors, security fixes, and configuration changes — create the next sequential Markdown report inside `/modification/`:
+After **every** implementation or modification request — including bug fixes, optimizations, new features, refactors, security fixes, and configuration changes — create a new phase-matched Markdown report inside `/modification/`:
 
-- Naming format: `modification/v1.md`, `modification/v2.md`, `modification/v3.md`, ...
-- **Always inspect** existing files in `modification/` first, find the highest numeric version `N`, and create `modification/v{N+1}.md`.
+- **Phase-based versioning (permanent rule):**
+  - **Major phases:** `modification/v1.md`, `modification/v2.md`, `modification/v3.md`, ...
+  - **Minor improvements, bug fixes, and incomplete phase corrections:** `modification/v2.1.md`, `modification/v2.2.md`, `modification/v2.3.md`, ...
+  - **Always match** the documentation filename with the requested phase number (e.g., Phase 2.1 creates `modification/v2.1.md`, reserving `modification/v3.md` for Phase 3).
+- **Always inspect** existing files in `modification/` first before choosing a filename.
 - **Never overwrite or delete** any previous version report.
 - **Never expose** `modification/` through public website routes or bundle it into `dist/`. Keep it in the project root so it stays in all project exports and GitHub updates.
 - **Never include secrets**, API keys, service-role keys, passwords, access tokens, or private URLs in any report.
 - Reports must describe **actual implemented changes and executed test results** — never planned work or fabricated checks.
+- **Database rollback scripts:** Always place SQL rollback scripts inside `supabase/rollback/` (never inside `supabase/migrations/`), and never execute SQL migrations automatically against live databases.
 
 Every version report must include:
 1. Version number, date, and modification title.

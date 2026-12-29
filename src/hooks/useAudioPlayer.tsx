@@ -43,6 +43,11 @@ import {
   SEEK_SYNC_DEBOUNCE_MS,
   type ProgressSyncReason,
 } from '../services/player/progressSync';
+import { resolveAdjacentEpisodeTarget } from '../services/player/episodeWindow';
+import {
+  fetchEpisodeById,
+  fetchEpisodeByNumber,
+} from '../services/supabase/catalogService';
 import { useAppData } from './useAuthAndActivity';
 
 export const PLAYBACK_SPEEDS = [0.75, 1, 1.25, 1.5, 1.75, 2] as const;
@@ -135,6 +140,7 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
     preferredFormat,
     setPreferredFormat,
     episodes,
+    upsertEpisodes,
     history,
     dailyUnlocks,
     episodeUnlocks,
@@ -294,21 +300,80 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
     return storyEpisodes.findIndex((e) => e.id === currentEpisode.id);
   }, [currentEpisode, storyEpisodes]);
 
-  const hasPrevious = currentIdx > 0;
+  const currentStoryTotalCount = useMemo(() => {
+    if (!currentStory) return 0;
+    const maxLoaded =
+      storyEpisodes.length > 0 ? storyEpisodes[storyEpisodes.length - 1].episodeNumber : 0;
+    return Math.max(currentStory.episodeCount || 0, currentEpisode?.episodeNumber ?? 0, maxLoaded);
+  }, [currentStory, currentEpisode?.episodeNumber, storyEpisodes]);
+  const currentStoryTotalCountRef = useRef<number>(currentStoryTotalCount);
+  currentStoryTotalCountRef.current = currentStoryTotalCount;
+
+  const prevTarget = useMemo(
+    () =>
+      resolveAdjacentEpisodeTarget({
+        currentEpisode,
+        loadedStoryEpisodes: storyEpisodes,
+        totalEpisodesCount: currentStoryTotalCount,
+        direction: 'previous',
+      }),
+    [currentEpisode, storyEpisodes, currentStoryTotalCount]
+  );
+
+  const nextTarget = useMemo(
+    () =>
+      resolveAdjacentEpisodeTarget({
+        currentEpisode,
+        loadedStoryEpisodes: storyEpisodes,
+        totalEpisodesCount: currentStoryTotalCount,
+        direction: 'next',
+      }),
+    [currentEpisode, storyEpisodes, currentStoryTotalCount]
+  );
+
+  const hasPrevious = prevTarget.hasTarget;
   const hasNext = useMemo(() => {
     if (!currentEpisode) return false;
     if (currentEpisode.isEnding) return false;
     if (currentEpisode.choicePoint) return true;
-    return currentIdx >= 0 && currentIdx < storyEpisodes.length - 1;
-  }, [currentEpisode, currentIdx, storyEpisodes.length]);
+    return nextTarget.hasTarget;
+  }, [currentEpisode, nextTarget.hasTarget]);
   const storyEpisodesRef = useRef<Episode[]>(storyEpisodes);
   storyEpisodesRef.current = storyEpisodes;
   const currentIdxRef = useRef<number>(currentIdx);
   currentIdxRef.current = currentIdx;
 
-  // Silently prefetch signed playback URL for the upcoming episode & alternate format
+  const resolveAndLoadAdjacentEpisode = useCallback(
+    async (
+      story: Story,
+      episode: Episode,
+      direction: 'next' | 'previous'
+    ): Promise<Episode | null> => {
+      const target = resolveAdjacentEpisodeTarget({
+        currentEpisode: episode,
+        loadedStoryEpisodes: storyEpisodesRef.current,
+        totalEpisodesCount: Math.max(
+          story.episodeCount || 0,
+          currentStoryTotalCountRef.current,
+          episode.episodeNumber
+        ),
+        direction,
+      });
+      if (target.episode) return target.episode;
+      if (!target.hasTarget || !target.fetchNumber) return null;
+      const fetched = await fetchEpisodeByNumber(story.id, target.fetchNumber);
+      if (fetched) {
+        upsertEpisodes([fetched]);
+      }
+      return fetched;
+    },
+    [upsertEpisodes]
+  );
+
+  // Silently prefetch signed playback URL (and metadata across page boundary) for the upcoming episode & alternate format
   useEffect(() => {
     if (!currentStory || !currentEpisode) return;
+    let active = true;
     const formats = getEpisodeFormats(currentEpisode);
     if (formats.canSwitch) {
       const altRef = activeFormat === 'video' ? formats.audioRef : formats.videoRef;
@@ -316,8 +381,17 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
         void prefetchMediaPlaybackUrl(altRef, profile, currentEpisode);
       }
     }
-    const nextEp = currentIdx >= 0 ? storyEpisodes[currentIdx + 1] : null;
-    if (nextEp) {
+
+    const prefetchNext = async () => {
+      const nextEp =
+        nextTarget.episode ??
+        (nextTarget.hasTarget && nextTarget.fetchNumber
+          ? await fetchEpisodeByNumber(currentStory.id, nextTarget.fetchNumber)
+          : null);
+      if (!active || !nextEp) return;
+      if (!nextTarget.episode) {
+        upsertEpisodes([nextEp]);
+      }
       const access = canAccessEpisode(profile, nextEp, {
         story: currentStory,
         episodeUnlocks,
@@ -332,8 +406,25 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
             : nextFormats.audioRef ?? nextEp.mediaRef;
         void prefetchMediaPlaybackUrl(preferredRef, profile, nextEp);
       }
-    }
-  }, [currentStory, currentEpisode, currentIdx, storyEpisodes, activeFormat, profile, episodeUnlocks, dailyUnlocks, economySettings]);
+    };
+
+    void prefetchNext();
+    return () => {
+      active = false;
+    };
+  }, [
+    currentStory,
+    currentEpisode,
+    nextTarget.episode,
+    nextTarget.hasTarget,
+    nextTarget.fetchNumber,
+    activeFormat,
+    profile,
+    episodeUnlocks,
+    dailyUnlocks,
+    economySettings,
+    upsertEpisodes,
+  ]);
 
   const persistProgress = useCallback(
     (
@@ -1066,15 +1157,22 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
       persistProgress(durationRef.current || episode.durationSec, durationRef.current || episode.durationSec, true);
       setActiveChoicePoint(null);
 
-      const nextEp = episodes.find(
+      let nextEp = episodes.find(
         (e) => e.storyId === story.id && e.id === option.nextEpisodeId
       );
+      if (!nextEp) {
+        const fetched = await fetchEpisodeById(option.nextEpisodeId);
+        if (fetched) {
+          upsertEpisodes([fetched]);
+          nextEp = fetched;
+        }
+      }
       if (nextEp) {
         const keepFormat = activeFormatRef.current === 'video' ? 'video' : undefined;
         await playEpisode(story, nextEp, 0, undefined, keepFormat);
       }
     },
-    [episodes, persistProgress, playEpisode, recordUserChoice]
+    [episodes, persistProgress, playEpisode, recordUserChoice, upsertEpisodes]
   );
 
   const dismissChoiceAndRewind = useCallback(() => {
@@ -1123,7 +1221,14 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
         (c) => c.storyId === story.id && c.episodeId === ep.id
       );
       if (existingChoice) {
-        const chosenEp = storyEpisodes.find((e) => e.id === existingChoice.nextEpisodeId);
+        let chosenEp = storyEpisodesRef.current.find((e) => e.id === existingChoice.nextEpisodeId);
+        if (!chosenEp) {
+          const fetched = await fetchEpisodeById(existingChoice.nextEpisodeId);
+          if (fetched) {
+            upsertEpisodes([fetched]);
+            chosenEp = fetched;
+          }
+        }
         if (chosenEp) {
           const keepFormat = activeFormatRef.current === 'video' ? 'video' : undefined;
           await playEpisode(story, chosenEp, 0, undefined, keepFormat);
@@ -1134,34 +1239,34 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
       return;
     }
 
-    if (currentIdx >= 0 && currentIdx < storyEpisodes.length - 1) {
-      const nextEp = storyEpisodes[currentIdx + 1];
-      if (nextEp) {
-        const keepFormat = activeFormatRef.current === 'video' ? 'video' : undefined;
-        await playEpisode(story, nextEp, undefined, undefined, keepFormat, undefined, {
-          autoExpand: isExpandedRef.current,
-        });
-      }
+    const nextEp = await resolveAndLoadAdjacentEpisode(story, ep, 'next');
+    if (nextEp) {
+      const keepFormat = activeFormatRef.current === 'video' ? 'video' : undefined;
+      await playEpisode(story, nextEp, undefined, undefined, keepFormat, undefined, {
+        autoExpand: isExpandedRef.current,
+      });
     }
   }, [
-    currentIdx,
     getActiveMediaElement,
     playEpisode,
-    storyEpisodes,
+    resolveAndLoadAdjacentEpisode,
     triggerChoiceOverlayForEpisode,
+    upsertEpisodes,
     userChoices,
   ]);
 
   const playPreviousEpisode = useCallback(async () => {
-    if (!currentStory || !hasPrevious) return;
-    const prevEp = storyEpisodes[currentIdx - 1];
+    const story = currentStoryRef.current;
+    const ep = currentEpisodeRef.current;
+    if (!story || !ep || !hasPrevious) return;
+    const prevEp = await resolveAndLoadAdjacentEpisode(story, ep, 'previous');
     if (prevEp) {
       const keepFormat = activeFormatRef.current === 'video' ? 'video' : undefined;
-      await playEpisode(currentStory, prevEp, undefined, undefined, keepFormat, undefined, {
+      await playEpisode(story, prevEp, undefined, undefined, keepFormat, undefined, {
         autoExpand: isExpandedRef.current,
       });
     }
-  }, [currentStory, hasPrevious, storyEpisodes, currentIdx, playEpisode]);
+  }, [hasPrevious, playEpisode, resolveAndLoadAdjacentEpisode]);
 
   const confirmAutoPlayNext = useCallback(async () => {
     const targetEp = autoPlayNextEpisode;
@@ -1293,22 +1398,41 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
 
         persistProgress(d, d, true);
 
-        const nextEp =
-          currentIdxRef.current >= 0
-            ? storyEpisodesRef.current[currentIdxRef.current + 1] ?? null
-            : null;
-        if (
-          shouldShowAutoPlayCountdown({
-            autoPlayEnabled: autoPlayEnabledRef.current,
-            hasNextEpisode: Boolean(nextEp),
-            hasChoicePoint: Boolean(ep?.choicePoint),
-            isEnding: Boolean(ep?.isEnding),
-            episodeEnded: true,
-            cancelledForEpisode: false,
-          }) &&
-          nextEp
-        ) {
-          startAutoPlayCountdown(nextEp);
+        const storyNow = currentStoryRef.current;
+        if (ep && storyNow) {
+          const startCountdownIfReady = (nextEp: Episode | null) => {
+            if (
+              currentEpisodeRef.current?.id !== ep.id ||
+              !shouldShowAutoPlayCountdown({
+                autoPlayEnabled: autoPlayEnabledRef.current,
+                hasNextEpisode: Boolean(nextEp),
+                hasChoicePoint: Boolean(ep.choicePoint),
+                isEnding: Boolean(ep.isEnding),
+                episodeEnded: true,
+                cancelledForEpisode: false,
+              }) ||
+              !nextEp
+            ) {
+              return;
+            }
+            startAutoPlayCountdown(nextEp);
+          };
+
+          const target = resolveAdjacentEpisodeTarget({
+            currentEpisode: ep,
+            loadedStoryEpisodes: storyEpisodesRef.current,
+            totalEpisodesCount: Math.max(
+              storyNow.episodeCount || 0,
+              currentStoryTotalCountRef.current,
+              ep.episodeNumber
+            ),
+            direction: 'next',
+          });
+          if (target.episode) {
+            startCountdownIfReady(target.episode);
+          } else if (target.hasTarget && target.fetchNumber) {
+            void resolveAndLoadAdjacentEpisode(storyNow, ep, 'next').then(startCountdownIfReady);
+          }
         }
       };
 

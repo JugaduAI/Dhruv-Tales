@@ -17,12 +17,19 @@ import {
   resolveHorizontalSwipeAction,
   stepCircularIndex,
 } from '../utils/genreShowcaseLogic';
+import {
+  HOMEPAGE_SECTION_LIMIT,
+  mergeUniqueStories,
+} from '../services/player/episodeWindow';
+import { fetchStoriesPage } from '../services/supabase/catalogService';
 import type { Category, Episode, Story } from '../types';
 
 interface GenreRollSliderModalProps {
   category: Category;
   stories: Story[];
   episodes: Episode[];
+  expectedStoryCount?: number;
+  onStoriesLoaded?: (stories: Story[]) => void;
   onClose: () => void;
 }
 
@@ -41,15 +48,62 @@ export const GenreRollSliderModal: React.FC<GenreRollSliderModalProps> = ({
   category,
   stories,
   episodes,
+  expectedStoryCount,
+  onStoriesLoaded,
   onClose,
 }) => {
   const { lang } = useLanguage();
   const navigate = useNavigate();
 
-  const genreStories = useMemo(
+  const [fetchedGenreStories, setFetchedGenreStories] = useState<Story[]>([]);
+  const [loadingGenreStories, setLoadingGenreStories] = useState(false);
+
+  const localGenreStories = useMemo(
     () => stories.filter((s) => s.genreId === category.id),
     [stories, category.id]
   );
+
+  const genreStories = useMemo(
+    () => mergeUniqueStories(localGenreStories, fetchedGenreStories),
+    [localGenreStories, fetchedGenreStories]
+  );
+
+  useEffect(() => {
+    setFetchedGenreStories([]);
+    const targetCount =
+      typeof expectedStoryCount === 'number' && expectedStoryCount >= 0
+        ? Math.min(expectedStoryCount, HOMEPAGE_SECTION_LIMIT)
+        : HOMEPAGE_SECTION_LIMIT;
+    if (localGenreStories.length >= targetCount && targetCount > 0) {
+      setLoadingGenreStories(false);
+      return;
+    }
+    if (expectedStoryCount === 0) {
+      setLoadingGenreStories(false);
+      return;
+    }
+    let cancelled = false;
+    setLoadingGenreStories(true);
+    void fetchStoriesPage({
+      genreId: category.id,
+      page: 1,
+      pageSize: HOMEPAGE_SECTION_LIMIT,
+      sortBy: 'popular',
+    })
+      .then((res) => {
+        if (cancelled) return;
+        if (res.stories.length > 0) {
+          setFetchedGenreStories(res.stories);
+          onStoriesLoaded?.(res.stories);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingGenreStories(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [category.id, expectedStoryCount, localGenreStories.length, onStoriesLoaded]);
 
   const [activeIndex, setActiveIndex] = useState(0);
   const [dragNorm, setDragNorm] = useState(0); // live drag offset normalized to [-1, +1]
@@ -430,9 +484,13 @@ export const GenreRollSliderModal: React.FC<GenreRollSliderModalProps> = ({
                 ? lang === 'hi'
                   ? `रोल करने के लिए स्वाइप या स्क्रॉल करें · ${displayIndex + 1} / ${totalStories}`
                   : `Swipe or scroll to roll · ${displayIndex + 1} of ${totalStories}`
-                : lang === 'hi'
-                  ? 'जल्द आ रही कहानियाँ'
-                  : 'Stories arriving soon'}
+                : loadingGenreStories
+                  ? lang === 'hi'
+                    ? 'कहानियाँ लोड हो रही हैं…'
+                    : 'Loading stories…'
+                  : lang === 'hi'
+                    ? 'जल्द आ रही कहानियाँ'
+                    : 'Stories arriving soon'}
             </p>
           </div>
           <button
@@ -647,9 +705,13 @@ export const GenreRollSliderModal: React.FC<GenreRollSliderModalProps> = ({
                 {genreLabel}
               </h2>
               <p className="text-xs sm:text-sm text-[#A39E93] leading-relaxed">
-                {lang === 'hi'
-                  ? 'इस शैली की नई मूल कहानियाँ जल्द आ रही हैं। तब तक अन्य शैलियों का आनंद लें।'
-                  : 'New original stories for this genre are arriving soon. Explore other genres in the meantime.'}
+                {loadingGenreStories
+                  ? lang === 'hi'
+                    ? 'इस शैली की कहानियाँ लोड की जा रही हैं…'
+                    : 'Loading stories for this genre…'
+                  : lang === 'hi'
+                    ? 'इस शैली की नई मूल कहानियाँ जल्द आ रही हैं। तब तक अन्य शैलियों का आनंद लें।'
+                    : 'New original stories for this genre are arriving soon. Explore other genres in the meantime.'}
               </p>
               <button
                 type="button"

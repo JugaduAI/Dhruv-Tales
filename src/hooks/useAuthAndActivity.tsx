@@ -102,7 +102,16 @@ import {
   updateUserProfileRecord,
 } from '../services/supabase/authService';
 import { normalizeRole } from '../services/supabase/mappers';
-import { fetchCatalog } from '../services/supabase/catalogService';
+import {
+  fetchEpisodeById,
+  fetchHomepageCatalogBundle,
+  fetchStoryById,
+  invalidateCatalogCaches,
+} from '../services/supabase/catalogService';
+import {
+  mergeUniqueEpisodes,
+  mergeUniqueStories,
+} from '../services/player/episodeWindow';
 import { DEFAULT_CATEGORIES } from '../services/supabase/defaultCategories';
 import {
   deleteCreatorRequestForAccount,
@@ -237,10 +246,15 @@ interface AppDataContextValue {
   creators: Creator[];
   stories: Story[];
   episodes: Episode[];
+  genreCounts: Record<string, number>;
   catalogLoading: boolean;
   catalogSource: 'supabase';
   catalogError: string | null;
-  refreshCatalog: () => Promise<void>;
+  refreshCatalog: (options?: { forceRefresh?: boolean }) => Promise<void>;
+  upsertStories: (incoming: Story[]) => void;
+  upsertEpisodes: (incoming: Episode[]) => void;
+  ensureStoryLoaded: (storyId: string) => Promise<Story | null>;
+  ensureEpisodeLoaded: (episodeId: string) => Promise<Episode | null>;
 
   // Site Settings
   siteSettings: SiteSettings;
@@ -336,13 +350,20 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const creatorsRef = useRef<Creator[]>(creators);
   creatorsRef.current = creators;
   const [stories, setStories] = useState<Story[]>([]);
+  const storiesRef = useRef<Story[]>(stories);
+  storiesRef.current = stories;
   const [episodes, setEpisodes] = useState<Episode[]>([]);
+  const episodesRef = useRef<Episode[]>(episodes);
+  episodesRef.current = episodes;
+  const [genreCounts, setGenreCounts] = useState<Record<string, number>>({});
   const [catalogLoading, setCatalogLoading] = useState(true);
   const [catalogSource] = useState<'supabase'>('supabase');
   const [catalogError, setCatalogError] = useState<string | null>(null);
 
   // Site Settings
   const [siteSettings, setSiteSettings] = useState<SiteSettings>(() => loadCachedSiteSettings());
+  const siteSettingsRef = useRef<SiteSettings>(siteSettings);
+  siteSettingsRef.current = siteSettings;
 
   // Star Wallet & Economy state
   const [wallet, setWallet] = useState<CoinWallet>(() => createEmptyWallet('guest'));
@@ -604,17 +625,83 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const refreshCatalog = useCallback(async () => {
+  const upsertStories = useCallback((incoming: Story[]) => {
+    if (!incoming || incoming.length === 0) return;
+    setStories((prev) => {
+      const merged = mergeUniqueStories(prev, incoming);
+      storiesRef.current = merged;
+      return merged;
+    });
+  }, []);
+
+  const upsertEpisodes = useCallback((incoming: Episode[]) => {
+    if (!incoming || incoming.length === 0) return;
+    setEpisodes((prev) => {
+      const merged = mergeUniqueEpisodes(prev, incoming);
+      episodesRef.current = merged;
+      return merged;
+    });
+  }, []);
+
+  const ensureStoryLoaded = useCallback(
+    async (storyId: string): Promise<Story | null> => {
+      const cleanId = storyId.trim();
+      if (!cleanId) return null;
+      const existing = storiesRef.current.find((s) => s.id === cleanId);
+      if (existing) return existing;
+      const fetched = await fetchStoryById(cleanId);
+      if (fetched) {
+        upsertStories([fetched]);
+      }
+      return fetched;
+    },
+    [upsertStories]
+  );
+
+  const ensureEpisodeLoaded = useCallback(
+    async (episodeId: string): Promise<Episode | null> => {
+      const cleanId = episodeId.trim();
+      if (!cleanId) return null;
+      const existing = episodesRef.current.find((e) => e.id === cleanId);
+      if (existing) return existing;
+      const fetched = await fetchEpisodeById(cleanId);
+      if (fetched) {
+        upsertEpisodes([fetched]);
+      }
+      return fetched;
+    },
+    [upsertEpisodes]
+  );
+
+  const refreshCatalog = useCallback(async (options?: { forceRefresh?: boolean }) => {
+    const forceRefresh = options?.forceRefresh ?? true;
     setCatalogLoading(true);
     try {
+      if (forceRefresh) {
+        invalidateCatalogCaches();
+      }
       const [bundle, economyConfig] = await Promise.all([
-        fetchCatalog(),
+        fetchHomepageCatalogBundle(siteSettingsRef.current, { forceRefresh }),
         fetchPublicEconomyConfig(),
       ]);
       setCategories(bundle.categories.length > 0 ? bundle.categories : DEFAULT_CATEGORIES);
       setCreators(bundle.creators);
-      setStories(bundle.stories);
-      setEpisodes(bundle.episodes);
+      setStories((prev) => {
+        // On forced refresh replace stale homepage slice cleanly; preserve none from deleted stories
+        if (forceRefresh) {
+          storiesRef.current = bundle.stories;
+          return bundle.stories;
+        }
+        const merged = mergeUniqueStories(bundle.stories, prev);
+        storiesRef.current = merged;
+        return merged;
+      });
+      if (forceRefresh) {
+        // Clear cached episode metadata only when explicitly refreshing catalog after admin/creator edits
+        episodesRef.current = [];
+        setEpisodes([]);
+      }
+      setGenreCounts(bundle.genreCounts ?? {});
       setCatalogError(bundle.error ?? null);
       setCoinPackages(economyConfig.packages);
       setEconomySettings(economyConfig.economySettings);
@@ -624,7 +711,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, []);
 
   useEffect(() => {
-    void refreshCatalog();
+    void refreshCatalog({ forceRefresh: false });
   }, [refreshCatalog]);
 
   const loadWalletForUser = useCallback(async (user: User | null) => {
@@ -1642,9 +1729,13 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const claimDailyUnlock = useCallback(
     async (storyId: string, episodeId: string): Promise<DailyUnlockEntry | undefined> => {
       if (!economySettings.dailyFreeEnabled) return undefined;
-      const targetEp = episodes.find((e) => e.id === episodeId);
-      const targetStory = stories.find((s) => s.id === storyId);
-      if (targetEp && resolveEffectiveEpisodePrice(targetEp, targetStory) === 0) {
+      const targetEp =
+        episodesRef.current.find((e) => e.id === episodeId) ??
+        (await ensureEpisodeLoaded(episodeId));
+      const targetStory =
+        storiesRef.current.find((s) => s.id === storyId) ??
+        (await ensureStoryLoaded(storyId));
+      if (targetEp && resolveEffectiveEpisodePrice(targetEp, targetStory ?? undefined) === 0) {
         return undefined;
       }
 
@@ -1682,7 +1773,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
       return localEntry;
     },
-    [authUser, economySettings, episodes, stories, syncGuest]
+    [authUser, economySettings, ensureEpisodeLoaded, ensureStoryLoaded, syncGuest]
   );
 
   const recordUserChoice = useCallback(
@@ -1895,10 +1986,15 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
         creators,
         stories,
         episodes,
+        genreCounts,
         catalogLoading,
         catalogSource,
         catalogError,
         refreshCatalog,
+        upsertStories,
+        upsertEpisodes,
+        ensureStoryLoaded,
+        ensureEpisodeLoaded,
         siteSettings,
         refreshSiteSettings,
         applyLocalSiteSettings,

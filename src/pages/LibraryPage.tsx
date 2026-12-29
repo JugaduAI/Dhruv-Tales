@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Play, Trash2, UserCheck } from 'lucide-react';
 import { StoryArtwork } from '../components/StoryArtwork';
@@ -7,6 +7,8 @@ import { useAudioPlayer } from '../hooks/useAudioPlayer';
 import { useAppData } from '../hooks/useAuthAndActivity';
 import { useLanguage } from '../hooks/useLanguage';
 import { formatDuration } from '../services/access/episodeAccess';
+import { collectMissingReferenceIds } from '../services/player/episodeWindow';
+import { fetchEpisodesByIds, fetchStoriesByIds } from '../services/supabase/catalogService';
 import { extractEpisodeIdFromBookmarkTarget } from '../utils/shortsReelLogic';
 import type { Category } from '../types';
 
@@ -25,10 +27,84 @@ export const LibraryPage: React.FC = () => {
     episodeUnlocks,
     dailyUnlocks,
     toggleBookmark,
+    upsertStories,
+    upsertEpisodes,
   } = useAppData();
   const { playEpisode } = useAudioPlayer();
 
   const [activeTab, setActiveTab] = useState<LibraryTab>('history');
+  const attemptedStoryIdsRef = useRef<Set<string>>(new Set());
+  const attemptedEpisodeIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    const candidateStoryIds = [
+      ...history.map((h) => h.storyId),
+      ...episodeUnlocks.map((u) => u.storyId),
+      ...dailyUnlocks.map((u) => u.storyId),
+      ...bookmarks
+        .filter((b) => b.targetType === 'story_bookmark' || b.targetType === 'story_favorite')
+        .map((b) => b.targetId)
+        .filter((id) => !extractEpisodeIdFromBookmarkTarget(id)),
+    ];
+    const candidateEpisodeIds = [
+      ...history.map((h) => h.episodeId),
+      ...episodeUnlocks.map((u) => u.episodeId),
+      ...dailyUnlocks.map((u) => u.episodeId),
+      ...bookmarks
+        .filter((b) => b.targetType === 'story_bookmark' || b.targetType === 'story_favorite')
+        .map((b) => extractEpisodeIdFromBookmarkTarget(b.targetId))
+        .filter((id): id is string => Boolean(id)),
+    ];
+
+    const knownStoryIds = new Set<string>([
+      ...stories.map((s) => s.id),
+      ...Array.from(attemptedStoryIdsRef.current),
+    ]);
+    const knownEpisodeIds = new Set<string>([
+      ...episodes.map((e) => e.id),
+      ...Array.from(attemptedEpisodeIdsRef.current),
+    ]);
+
+    const missingStoryIds = collectMissingReferenceIds(candidateStoryIds, knownStoryIds);
+    const missingEpisodeIds = collectMissingReferenceIds(candidateEpisodeIds, knownEpisodeIds);
+    if (missingStoryIds.length === 0 && missingEpisodeIds.length === 0) return;
+
+    missingStoryIds.forEach((id) => attemptedStoryIdsRef.current.add(id));
+    missingEpisodeIds.forEach((id) => attemptedEpisodeIdsRef.current.add(id));
+
+    let cancelled = false;
+    void Promise.all([
+      missingStoryIds.length > 0 ? fetchStoriesByIds(missingStoryIds) : Promise.resolve([]),
+      missingEpisodeIds.length > 0 ? fetchEpisodesByIds(missingEpisodeIds) : Promise.resolve([]),
+    ]).then(([fetchedStories, fetchedEpisodes]) => {
+      if (cancelled) return;
+      if (fetchedStories.length > 0) upsertStories(fetchedStories);
+      if (fetchedEpisodes.length > 0) upsertEpisodes(fetchedEpisodes);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [bookmarks, dailyUnlocks, episodeUnlocks, episodes, history, stories, upsertEpisodes, upsertStories]);
+
+  useEffect(() => {
+    const missingFromLoadedEps = collectMissingReferenceIds(
+      episodes.map((e) => e.storyId),
+      new Set<string>([
+        ...stories.map((s) => s.id),
+        ...Array.from(attemptedStoryIdsRef.current),
+      ])
+    );
+    if (missingFromLoadedEps.length === 0) return;
+    missingFromLoadedEps.forEach((id) => attemptedStoryIdsRef.current.add(id));
+    let cancelled = false;
+    void fetchStoriesByIds(missingFromLoadedEps).then((fetchedStories) => {
+      if (!cancelled && fetchedStories.length > 0) upsertStories(fetchedStories);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [episodes, stories, upsertStories]);
 
   const categoriesById = useMemo(() => {
     const map: Record<string, Category> = {};

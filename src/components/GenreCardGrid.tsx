@@ -3,11 +3,13 @@ import {
   getGenreThemeVisual,
   type GenreAnimationKind,
 } from '../utils/genreShowcaseLogic';
+import { resolveGenreCountMap } from '../services/player/episodeWindow';
 import type { Category, LanguageCode, Story } from '../types';
 
 interface GenreCardGridProps {
   categories: Category[];
   stories: Story[];
+  genreCounts?: Record<string, number>;
   lang: LanguageCode;
   onSelectGenre: (category: Category) => void;
 }
@@ -331,10 +333,12 @@ const GenreAtmosphericVisual: React.FC<{ kind: GenreAnimationKind }> = ({ kind }
 export const GenreCardGrid: React.FC<GenreCardGridProps> = ({
   categories,
   stories,
+  genreCounts,
   lang,
   onSelectGenre,
 }) => {
   const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
+  const resolvedCounts = resolveGenreCountMap(categories, stories, genreCounts);
 
   return (
     <div
@@ -342,7 +346,7 @@ export const GenreCardGrid: React.FC<GenreCardGridProps> = ({
       className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2.5"
     >
       {categories.map((cat) => {
-        const count = stories.filter((s) => s.genreId === cat.id).length;
+        const count = resolvedCounts[cat.id] ?? 0;
         const label = lang === 'hi' ? cat.nameHi || cat.nameEn : cat.nameEn;
         const theme = getGenreThemeVisual(cat.slug || cat.id, cat.nameEn);
         const showPhoto = !failedImages[cat.id];

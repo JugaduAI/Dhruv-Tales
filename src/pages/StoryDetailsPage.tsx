@@ -1,14 +1,18 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import {
   ArrowLeft,
   Bookmark,
   Check,
+  ChevronLeft,
+  ChevronRight,
   Film,
   Heart,
+  Loader2,
   MessageCircle,
   Pause,
   Play,
+  RefreshCw,
   Sparkles,
   Star,
   UserCheck,
@@ -44,6 +48,17 @@ import {
 import { getEpisodeFormats } from '../services/interactive/storyGraph';
 import { prefetchMediaPlaybackUrl } from '../services/media';
 import {
+  computeEpisodePageForNumber,
+  DEFAULT_EPISODES_PAGE_SIZE,
+  mergeUniqueEpisodes,
+} from '../services/player/episodeWindow';
+import {
+  fetchEpisodeById,
+  fetchEpisodeByNumber,
+  fetchEpisodesPage,
+  fetchStoryById,
+} from '../services/supabase/catalogService';
+import {
   isEpisodeMediaUnavailable,
   MEDIA_UNAVAILABLE_SHORT,
 } from '../utils/mediaAvailability';
@@ -77,6 +92,8 @@ export const StoryDetailsPage: React.FC = () => {
     isBookmarked,
     claimDailyUnlock,
     unlockEpisodeWithCoins,
+    upsertStories,
+    upsertEpisodes,
   } = useAppData();
   const {
     currentEpisode,
@@ -92,14 +109,116 @@ export const StoryDetailsPage: React.FC = () => {
   const [unlockModalEpisode, setUnlockModalEpisode] = useState<Episode | null>(null);
   const [engagementEpisode, setEngagementEpisode] = useState<Episode | null>(null);
 
+  const [storyLookupLoading, setStoryLookupLoading] = useState(false);
+  const attemptedStoryLookupRef = useRef<Set<string>>(new Set());
+
+  const [episodePage, setEpisodePage] = useState(1);
+  const [pagedEpisodes, setPagedEpisodes] = useState<Episode[]>([]);
+  const [episodesTotalCount, setEpisodesTotalCount] = useState(0);
+  const [episodesHasMore, setEpisodesHasMore] = useState(false);
+  const [episodesLoading, setEpisodesLoading] = useState(false);
+  const [episodesError, setEpisodesError] = useState<string | null>(null);
+  const [episodesRetryTick, setEpisodesRetryTick] = useState(0);
+  const episodesForceRefreshRef = useRef(false);
+  const [resumedTargetEp, setResumedTargetEp] = useState<Episode | null>(null);
+
   const story = useMemo(() => stories.find((s) => s.id === storyId) ?? null, [stories, storyId]);
 
-  const storyEpisodes = useMemo(() => {
+  // Fetch story on demand if navigated directly to a story outside bounded homepage sections
+  useEffect(() => {
+    if (!storyId || story) {
+      setStoryLookupLoading(false);
+      return;
+    }
+    if (attemptedStoryLookupRef.current.has(storyId)) return;
+    attemptedStoryLookupRef.current.add(storyId);
+    let cancelled = false;
+    setStoryLookupLoading(true);
+    void fetchStoryById(storyId)
+      .then((fetched) => {
+        if (!cancelled && fetched) {
+          upsertStories([fetched]);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setStoryLookupLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [story, storyId, upsertStories]);
+
+  // Reset pagination window when switching stories
+  useEffect(() => {
+    setEpisodePage(1);
+    setPagedEpisodes([]);
+    setEpisodesTotalCount(0);
+    setEpisodesHasMore(false);
+    setEpisodesError(null);
+    setResumedTargetEp(null);
+    episodesForceRefreshRef.current = false;
+  }, [storyId]);
+
+  // Load 25 episodes per page from Supabase on demand
+  useEffect(() => {
+    if (!story) return;
+    let cancelled = false;
+    const forceRefresh = episodesForceRefreshRef.current;
+    episodesForceRefreshRef.current = false;
+    setEpisodesLoading(true);
+    setEpisodesError(null);
+
+    void fetchEpisodesPage({
+      storyId: story.id,
+      page: episodePage,
+      pageSize: DEFAULT_EPISODES_PAGE_SIZE,
+      forceRefresh,
+    })
+      .then((res) => {
+        if (cancelled) return;
+        setPagedEpisodes(res.episodes);
+        setEpisodesTotalCount(res.totalCount);
+        setEpisodesHasMore(res.hasMore);
+        if (res.episodes.length > 0) {
+          upsertEpisodes(res.episodes);
+        }
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setEpisodesError(
+          err instanceof Error
+            ? err.message
+            : lang === 'hi'
+              ? 'एपिसोड लोड नहीं हो सके।'
+              : 'Could not load episodes.'
+        );
+      })
+      .finally(() => {
+        if (!cancelled) setEpisodesLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [episodePage, episodesRetryTick, lang, story?.id, upsertEpisodes]);
+
+  const cachedStoryEpisodes = useMemo(() => {
     if (!story) return [];
     return episodes
       .filter((e) => e.storyId === story.id)
       .sort((a, b) => a.episodeNumber - b.episodeNumber);
   }, [episodes, story]);
+
+  const mergedStoryEpisodes = useMemo(() => {
+    if (!story) return [];
+    let merged = mergeUniqueEpisodes(cachedStoryEpisodes, pagedEpisodes);
+    if (resumedTargetEp && resumedTargetEp.storyId === story.id) {
+      merged = mergeUniqueEpisodes(merged, [resumedTargetEp]);
+    }
+    return merged;
+  }, [cachedStoryEpisodes, pagedEpisodes, resumedTargetEp, story]);
+
+  const storyEpisodes = pagedEpisodes;
 
   const category = useMemo(
     () => (story ? categories.find((c) => c.id === story.genreId) : undefined),
@@ -241,54 +360,142 @@ export const StoryDetailsPage: React.FC = () => {
     }
   };
 
+  // Direct Episode resume (e.g., Ep 85) WITHOUT downloading Episodes 1–84
+  useEffect(() => {
+    if (!story) return;
+    const savedId = latestStoryProgress?.episodeId;
+    const savedNum = latestStoryProgress?.episodeNumber;
+    const inMemory =
+      (savedId && mergedStoryEpisodes.find((e) => e.id === savedId)) ||
+      (savedNum && mergedStoryEpisodes.find((e) => e.episodeNumber === savedNum)) ||
+      (!latestStoryProgress && mergedStoryEpisodes.find((e) => e.episodeNumber === 1)) ||
+      null;
+    if (inMemory) {
+      if (latestStoryProgress && (!resumedTargetEp || resumedTargetEp.id !== inMemory.id)) {
+        setResumedTargetEp(inMemory);
+      }
+      return;
+    }
+
+    // Avoid a redundant Episode 1 query while page 1 is already responsible for loading it
+    if (!latestStoryProgress && episodePage === 1 && (episodesLoading || (!episodesError && pagedEpisodes.length === 0))) {
+      return;
+    }
+
+    let cancelled = false;
+    const loadSingleTarget = async () => {
+      let fetched: Episode | null = null;
+      if (savedId) {
+        fetched = await fetchEpisodeById(savedId);
+      }
+      if (!fetched && typeof savedNum === 'number' && savedNum > 0) {
+        fetched = await fetchEpisodeByNumber(story.id, savedNum);
+      }
+      if (!fetched && !latestStoryProgress && episodePage !== 1) {
+        fetched = await fetchEpisodeByNumber(story.id, 1);
+      }
+      if (!cancelled && fetched) {
+        setResumedTargetEp(fetched);
+        upsertEpisodes([fetched]);
+      }
+    };
+
+    void loadSingleTarget();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    episodePage,
+    episodesError,
+    episodesLoading,
+    latestStoryProgress?.episodeId,
+    latestStoryProgress?.episodeNumber,
+    mergedStoryEpisodes,
+    pagedEpisodes.length,
+    resumedTargetEp,
+    story?.id,
+    upsertEpisodes,
+  ]);
+
+  const primaryTargetEp = useMemo(() => {
+    if (!story) return null;
+    if (latestStoryProgress) {
+      return (
+        mergedStoryEpisodes.find((e) => e.id === latestStoryProgress.episodeId) ||
+        mergedStoryEpisodes.find((e) => e.episodeNumber === latestStoryProgress.episodeNumber) ||
+        resumedTargetEp ||
+        null
+      );
+    }
+    return (
+      mergedStoryEpisodes.find((e) => e.episodeNumber === 1) ||
+      pagedEpisodes[0] ||
+      resumedTargetEp ||
+      null
+    );
+  }, [latestStoryProgress, mergedStoryEpisodes, pagedEpisodes, resumedTargetEp, story]);
+
   // Prefetch signed playback URL for the primary target episode on open
   useEffect(() => {
-    if (!story || storyEpisodes.length === 0) return;
-    const target =
-      (latestStoryProgress &&
-        storyEpisodes.find((e) => e.id === latestStoryProgress.episodeId)) ||
-      storyEpisodes[0];
-    if (!target || isEpisodeMediaUnavailable(target)) return;
-    const access = canAccessEpisode(profile, target, {
+    if (!story || !primaryTargetEp) return;
+    if (isEpisodeMediaUnavailable(primaryTargetEp)) return;
+    const access = canAccessEpisode(profile, primaryTargetEp, {
       story,
       episodeUnlocks,
       dailyUnlocks,
       economySettings,
     });
     if (!access.allowed) return;
-    const formats = getEpisodeFormats(target);
-    void prefetchMediaPlaybackUrl(formats.audioRef ?? target.mediaRef, profile, target);
+    const formats = getEpisodeFormats(primaryTargetEp);
+    void prefetchMediaPlaybackUrl(formats.audioRef ?? primaryTargetEp.mediaRef, profile, primaryTargetEp);
     if (formats.videoRef) {
-      void prefetchMediaPlaybackUrl(formats.videoRef, profile, target);
+      void prefetchMediaPlaybackUrl(formats.videoRef, profile, primaryTargetEp);
     }
-  }, [story, storyEpisodes, latestStoryProgress, profile, episodeUnlocks, dailyUnlocks, economySettings]);
+  }, [story, primaryTargetEp, profile, episodeUnlocks, dailyUnlocks, economySettings]);
 
   // Auto-open the Star Unlock modal (or play if already unlocked) when routed via ?unlock=<episodeId>
   const requestedUnlockEpId = searchParams.get('unlock');
   useEffect(() => {
-    if (!requestedUnlockEpId || !story || storyEpisodes.length === 0) return;
+    if (!requestedUnlockEpId || !story) return;
     if (authUser && walletLoading) return;
-    const target = storyEpisodes.find((e) => e.id === requestedUnlockEpId);
-    const nextParams = new URLSearchParams(searchParams);
-    nextParams.delete('unlock');
-    setSearchParams(nextParams, { replace: true });
-    if (!target) return;
+    let cancelled = false;
 
-    const access = canAccessEpisode(profile, target, {
-      story,
-      episodeUnlocks,
-      dailyUnlocks,
-      economySettings,
-    });
-    if (access.allowed) {
-      void playEpisode(story, target);
-    } else {
-      setUnlockModalEpisode(target);
-    }
+    const handleDeepLinkUnlock = async () => {
+      let target = mergedStoryEpisodes.find((e) => e.id === requestedUnlockEpId) ?? null;
+      if (!target) {
+        target = await fetchEpisodeById(requestedUnlockEpId);
+        if (cancelled) return;
+        if (target) {
+          upsertEpisodes([target]);
+        }
+      }
+
+      const nextParams = new URLSearchParams(searchParams);
+      nextParams.delete('unlock');
+      setSearchParams(nextParams, { replace: true });
+      if (!target) return;
+
+      const access = canAccessEpisode(profile, target, {
+        story,
+        episodeUnlocks,
+        dailyUnlocks,
+        economySettings,
+      });
+      if (access.allowed) {
+        void playEpisode(story, target);
+      } else {
+        setUnlockModalEpisode(target);
+      }
+    };
+
+    void handleDeepLinkUnlock();
+    return () => {
+      cancelled = true;
+    };
   }, [
     requestedUnlockEpId,
     story,
-    storyEpisodes,
+    mergedStoryEpisodes,
     authUser,
     walletLoading,
     profile,
@@ -298,6 +505,7 @@ export const StoryDetailsPage: React.FC = () => {
     playEpisode,
     searchParams,
     setSearchParams,
+    upsertEpisodes,
   ]);
 
   // If the unlock modal is open and hydrated unlocks confirm the episode is already owned, play immediately
@@ -316,7 +524,7 @@ export const StoryDetailsPage: React.FC = () => {
     }
   }, [unlockModalEpisode, story, profile, episodeUnlocks, dailyUnlocks, economySettings, playEpisode]);
 
-  if (catalogLoading && !story) {
+  if ((catalogLoading || storyLookupLoading) && !story) {
     return (
       <div className="max-w-6xl mx-auto px-4 sm:px-6 py-10 space-y-8 animate-pulse">
         <div className="h-5 w-20 rounded bg-[#1C1C22]" />
@@ -400,13 +608,15 @@ export const StoryDetailsPage: React.FC = () => {
     setUnlockModalEpisode(ep);
   };
 
-  const primaryTargetEp =
-    (latestStoryProgress &&
-      storyEpisodes.find((e) => e.id === latestStoryProgress.episodeId)) ||
-    storyEpisodes[0];
   const primaryTargetUnavailable = primaryTargetEp
     ? isEpisodeMediaUnavailable(primaryTargetEp)
     : false;
+
+  const totalEpisodeCount = Math.max(story.episodeCount || 0, episodesTotalCount, pagedEpisodes.length);
+  const totalEpisodePages = Math.max(1, Math.ceil(Math.max(totalEpisodeCount, 1) / DEFAULT_EPISODES_PAGE_SIZE));
+  const resumePageNumber = latestStoryProgress
+    ? computeEpisodePageForNumber(latestStoryProgress.episodeNumber, DEFAULT_EPISODES_PAGE_SIZE)
+    : null;
 
   const handlePrimaryPlay = () => {
     if (primaryTargetEp && !primaryTargetUnavailable) {
@@ -439,10 +649,10 @@ export const StoryDetailsPage: React.FC = () => {
             <span className="text-[#A39E93]">{langLabel}</span>
             <span aria-hidden="true" className="text-[#9B968B]">·</span>
             <span className="text-[#A39E93]">
-              {story.episodeCount}{' '}
+              {totalEpisodeCount}{' '}
               {lang === 'hi'
                 ? t('common.episodes')
-                : story.episodeCount === 1
+                : totalEpisodeCount === 1
                   ? 'Episode'
                   : 'Episodes'}
             </span>
@@ -590,7 +800,7 @@ export const StoryDetailsPage: React.FC = () => {
       {story.isInteractive && (
         <StoryConstellation
           story={story}
-          episodes={storyEpisodes}
+          episodes={mergedStoryEpisodes}
           userChoices={userChoices}
           activeEpisodeId={currentEpisode?.id}
           onPlayEpisode={(ep) => void playEpisode(story, ep)}
@@ -623,17 +833,31 @@ export const StoryDetailsPage: React.FC = () => {
       {/* Free Demo & Intro Reels uploaded by creator for this story or its episodes */}
       <FreeDemoReelsSection
         stories={[story]}
-        episodes={storyEpisodes}
+        episodes={mergedStoryEpisodes}
         storyId={story.id}
       />
 
-      {/* Episode List */}
+      {/* Episode List (25 per page, server-side pagination) */}
       <section className="space-y-4">
         <div className="flex flex-wrap items-end justify-between gap-4 border-b border-white/[0.08] pb-3">
           <div className="space-y-1">
-            <h2 className="font-display text-2xl font-semibold text-[#F5F3EE]">
-              {t('story.episodesHeading')} ({storyEpisodes.length})
-            </h2>
+            <div className="flex flex-wrap items-center gap-3">
+              <h2 className="font-display text-2xl font-semibold text-[#F5F3EE]">
+                {t('story.episodesHeading')} ({totalEpisodeCount})
+              </h2>
+              {resumePageNumber !== null && resumePageNumber !== episodePage && latestStoryProgress && (
+                <button
+                  type="button"
+                  data-testid="jump-to-resume-page-btn"
+                  onClick={() => setEpisodePage(resumePageNumber)}
+                  className="min-h-[34px] px-3 rounded-lg bg-[#E5A93C]/12 border border-[#E5A93C]/35 text-[#F3C669] hover:bg-[#E5A93C]/20 text-xs font-medium transition-colors tabular-nums"
+                >
+                  {lang === 'hi'
+                    ? `एपिसोड ${latestStoryProgress.episodeNumber} पर जाएँ`
+                    : `Jump to Ep ${latestStoryProgress.episodeNumber}`}
+                </button>
+              )}
+            </div>
             {typeof story.priceOverrideCoins === 'number' && (
               <p className="text-xs text-[#E5A93C]">
                 {t('story.storyPriceOverrideBanner', {
@@ -653,8 +877,39 @@ export const StoryDetailsPage: React.FC = () => {
           )}
         </div>
 
-        <div className="divide-y divide-white/[0.06] rounded-2xl bg-[#141418] border border-white/[0.08] overflow-hidden">
-          {storyEpisodes.map((ep) => {
+        <div
+          data-testid="story-episodes-list"
+          data-episode-page={episodePage}
+          data-episode-total={totalEpisodeCount}
+          className="divide-y divide-white/[0.06] rounded-2xl bg-[#141418] border border-white/[0.08] overflow-hidden"
+        >
+          {episodesLoading && storyEpisodes.length === 0 ? (
+            <div className="p-8 flex items-center justify-center gap-2 text-xs text-[#A39E93]">
+              <Loader2 className="w-4 h-4 animate-spin text-[#E5A93C]" aria-hidden="true" />
+              <span>{lang === 'hi' ? 'एपिसोड लोड हो रहे हैं…' : 'Loading episodes…'}</span>
+            </div>
+          ) : episodesError ? (
+            <div className="p-8 text-center space-y-3">
+              <p className="text-xs text-red-300">{episodesError}</p>
+              <button
+                type="button"
+                onClick={() => {
+                  episodesForceRefreshRef.current = true;
+                  setEpisodesRetryTick((v) => v + 1);
+                }}
+                className="min-h-[40px] px-4 rounded-xl bg-[#1C1C22] border border-white/15 text-[#F3C669] hover:border-[#E5A93C] text-xs font-semibold inline-flex items-center gap-1.5"
+              >
+                <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                {t('common.refresh')}
+              </button>
+            </div>
+          ) : storyEpisodes.length === 0 ? (
+            <div className="p-8 text-center text-xs text-[#A39E93]">
+              {lang === 'hi'
+                ? 'इस पृष्ठ पर कोई एपिसोड उपलब्ध नहीं है।'
+                : 'No episodes available on this page.'}
+            </div>
+          ) : storyEpisodes.map((ep) => {
             const effectivePrice = resolveEffectiveEpisodePrice(ep, story);
             const access = canAccessEpisode(profile, ep, {
               story,
@@ -854,6 +1109,42 @@ export const StoryDetailsPage: React.FC = () => {
             );
           })}
         </div>
+
+        {totalEpisodePages > 1 && (
+          <nav
+            aria-label={lang === 'hi' ? 'एपिसोड पृष्ठ नेविगेशन' : 'Episode pages'}
+            data-testid="episodes-pagination"
+            className="flex flex-wrap items-center justify-between gap-3 pt-1"
+          >
+            <p className="text-xs text-[#A39E93] tabular-nums">
+              {lang === 'hi'
+                ? `पृष्ठ ${episodePage} / ${totalEpisodePages} · कुल ${totalEpisodeCount} एपिसोड`
+                : `Page ${episodePage} of ${totalEpisodePages} · ${totalEpisodeCount} episodes`}
+            </p>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                data-testid="episodes-page-prev"
+                disabled={episodePage <= 1 || episodesLoading}
+                onClick={() => setEpisodePage((p) => Math.max(1, p - 1))}
+                className="min-h-[40px] px-3.5 rounded-xl bg-[#141418] border border-white/10 text-xs font-medium text-[#F5F3EE] hover:border-[#E5A93C]/50 disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center gap-1.5 transition-colors"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" aria-hidden="true" />
+                {lang === 'hi' ? 'पिछला' : 'Previous'}
+              </button>
+              <button
+                type="button"
+                data-testid="episodes-page-next"
+                disabled={(!episodesHasMore && episodePage >= totalEpisodePages) || episodesLoading}
+                onClick={() => setEpisodePage((p) => Math.min(totalEpisodePages, p + 1))}
+                className="min-h-[40px] px-3.5 rounded-xl bg-[#141418] border border-white/10 text-xs font-medium text-[#F5F3EE] hover:border-[#E5A93C]/50 disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center gap-1.5 transition-colors"
+              >
+                {lang === 'hi' ? 'अगला' : 'Next'}
+                <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          </nav>
+        )}
       </section>
 
       {/* Coin Unlock Modal */}

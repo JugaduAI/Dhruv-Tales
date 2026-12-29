@@ -1,10 +1,10 @@
 -- =============================================================================
--- Dhruv Tales — Phase 2 Rollback Script
--- File: supabase/migrations/20261229_phase2_indexes_and_analytics_rpcs_rollback.sql
+-- Dhruv Tales — Phase 2 Rollback Script (moved outside supabase/migrations/)
+-- File: supabase/rollback/20261229_phase2_indexes_and_analytics_rpcs_rollback.sql
 --
 -- SAFETY:
 --   - Cleanly removes ONLY the Phase 2 indexes and RPC introduced in
---     20261229_phase2_indexes_and_analytics_rpcs.sql.
+--     supabase/migrations/20261229_phase2_indexes_and_analytics_rpcs.sql.
 --   - Does NOT affect any table schema, rows, RLS policies, or Phase 1 objects.
 --   - Run manually in Supabase SQL Editor only if rolling back Phase 2 DB objects.
 -- =============================================================================
