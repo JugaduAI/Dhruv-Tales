@@ -47,6 +47,7 @@ import { resolveAdjacentEpisodeTarget } from '../services/player/episodeWindow';
 import {
   fetchEpisodeById,
   fetchEpisodeByNumber,
+  fetchNearestEpisode,
 } from '../services/supabase/catalogService';
 import { useAppData } from './useAuthAndActivity';
 
@@ -360,8 +361,16 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
         direction,
       });
       if (target.episode) return target.episode;
-      if (!target.hasTarget || !target.fetchNumber) return null;
-      const fetched = await fetchEpisodeByNumber(story.id, target.fetchNumber);
+      if (!target.hasTarget) return null;
+
+      let fetched: Episode | null = null;
+      if (target.fetchNumber) {
+        fetched = await fetchEpisodeByNumber(story.id, target.fetchNumber);
+      }
+      // Gap fallback: resolve the nearest active episode when an intermediate episode was deleted
+      if (!fetched) {
+        fetched = await fetchNearestEpisode(story.id, episode.episodeNumber, direction);
+      }
       if (fetched) {
         upsertEpisodes([fetched]);
       }
@@ -385,13 +394,10 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
     const prefetchNext = async () => {
       const nextEp =
         nextTarget.episode ??
-        (nextTarget.hasTarget && nextTarget.fetchNumber
-          ? await fetchEpisodeByNumber(currentStory.id, nextTarget.fetchNumber)
+        (nextTarget.hasTarget
+          ? await resolveAndLoadAdjacentEpisode(currentStory, currentEpisode, 'next')
           : null);
       if (!active || !nextEp) return;
-      if (!nextTarget.episode) {
-        upsertEpisodes([nextEp]);
-      }
       const access = canAccessEpisode(profile, nextEp, {
         story: currentStory,
         episodeUnlocks,
@@ -423,7 +429,7 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
     episodeUnlocks,
     dailyUnlocks,
     economySettings,
-    upsertEpisodes,
+    resolveAndLoadAdjacentEpisode,
   ]);
 
   const persistProgress = useCallback(
@@ -1430,7 +1436,7 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
           });
           if (target.episode) {
             startCountdownIfReady(target.episode);
-          } else if (target.hasTarget && target.fetchNumber) {
+          } else if (target.hasTarget) {
             void resolveAndLoadAdjacentEpisode(storyNow, ep, 'next').then(startCountdownIfReady);
           }
         }

@@ -205,6 +205,49 @@ export async function fetchAdminDashboardCounts(): Promise<AdminDashboardCounts>
   };
 }
 
+export interface ResolvedAdminSummaryCounts {
+  users: number;
+  stories: number;
+  deletedStories: number;
+  episodes: number;
+  pendingRequests: number;
+  creators: number;
+  auditLogs: number;
+  isServerAuthoritative: boolean;
+}
+
+/**
+ * Resolves Admin Dashboard summary statistics independently of partially loaded
+ * tab bundles (e.g. when the default Analytics tab skips fetching episode rows).
+ */
+export function resolveAdminSummaryCounts(
+  serverCounts: AdminDashboardCounts | null,
+  bundle: AdminDashboardBundle | null
+): ResolvedAdminSummaryCounts {
+  if (serverCounts) {
+    return {
+      users: Math.max(0, serverCounts.users),
+      stories: Math.max(0, serverCounts.stories),
+      deletedStories: Math.max(0, serverCounts.deletedStories),
+      episodes: Math.max(0, serverCounts.episodes),
+      pendingRequests: Math.max(0, serverCounts.pendingRequests),
+      creators: Math.max(0, serverCounts.creators),
+      auditLogs: Math.max(0, serverCounts.auditLogs),
+      isServerAuthoritative: true,
+    };
+  }
+  return {
+    users: bundle?.users.length ?? 0,
+    stories: (bundle?.stories ?? []).filter((s) => !s.isDeleted).length,
+    deletedStories: (bundle?.stories ?? []).filter((s) => Boolean(s.isDeleted)).length,
+    episodes: (bundle?.episodes ?? []).filter((e) => !e.isDeleted).length,
+    pendingRequests: (bundle?.creatorRequests ?? []).filter((r) => r.status === 'pending').length,
+    creators: bundle?.creators.length ?? 0,
+    auditLogs: bundle?.auditLogs.length ?? 0,
+    isServerAuthoritative: false,
+  };
+}
+
 export async function fetchAdminUsersPage(options?: {
   page?: number;
   pageSize?: number;

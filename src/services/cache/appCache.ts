@@ -120,6 +120,13 @@ export class AppCache {
     return promise;
   }
 
+  /**
+   * Returns an active in-flight promise for the given key without starting a new load.
+   */
+  getInFlight<T>(key: string): Promise<T> | undefined {
+    return this.inFlight.get(key) as Promise<T> | undefined;
+  }
+
   invalidate(key: string): void {
     this.entries.delete(key);
     this.inFlight.delete(key);
@@ -221,6 +228,8 @@ export function invalidateCatalogCaches(storyId?: string): void {
     publicAppCache.invalidate(`catalog:story:${storyId}`);
     publicAppCache.invalidatePrefix(`catalog:episodes:${storyId}:`);
     publicAppCache.invalidatePrefix(`catalog:episode:${storyId}:num:`);
+    publicAppCache.invalidatePrefix(`catalog:episode:${storyId}:next:`);
+    publicAppCache.invalidatePrefix(`catalog:episode:${storyId}:previous:`);
   } else {
     publicAppCache.invalidatePrefix('catalog:story:');
     publicAppCache.invalidatePrefix('catalog:episodes:');

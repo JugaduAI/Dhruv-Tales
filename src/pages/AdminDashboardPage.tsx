@@ -76,8 +76,11 @@ import {
   adminUpdateStoryModeration,
   adminUpdateStoryPriceOverride,
   fetchAdminDashboardBundle,
+  fetchAdminDashboardCounts,
   fetchAdminSessionsSnapshot,
+  resolveAdminSummaryCounts,
   type AdminDashboardBundle,
+  type AdminDashboardCounts,
 } from '../services/supabase/adminService';
 import { formatInr } from '../services/payments/PaymentProvider';
 import {
@@ -173,6 +176,7 @@ export const AdminDashboardPage: React.FC = () => {
   });
   const [editingUser, setEditingUser] = useState<UserProfile | null>(null);
   const [bundle, setBundle] = useState<AdminDashboardBundle | null>(null);
+  const [serverCounts, setServerCounts] = useState<AdminDashboardCounts | null>(null);
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(
@@ -263,8 +267,14 @@ export const AdminDashboardPage: React.FC = () => {
       setLoading(true);
     }
     try {
-      const data = await fetchAdminDashboardBundle({ activeTab });
+      const [data, countsRes] = await Promise.all([
+        fetchAdminDashboardBundle({ activeTab }),
+        fetchAdminDashboardCounts().catch(() => null),
+      ]);
       setBundle(data);
+      if (countsRes) {
+        setServerCounts(countsRes);
+      }
       if (!silent) {
         setDailyFreeEnabled(data.economySettings.dailyFreeEnabled);
         setDailyFreeLimit(data.economySettings.dailyFreeLimit);
@@ -488,10 +498,12 @@ export const AdminDashboardPage: React.FC = () => {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [categoryModalOpen, pkgModalOpen, sessionModal]);
 
-  const pendingRequestsCount = useMemo(
-    () => (bundle?.creatorRequests ?? []).filter((r) => r.status === 'pending').length,
-    [bundle]
+  const summaryCounts = useMemo(
+    () => resolveAdminSummaryCounts(serverCounts, bundle),
+    [serverCounts, bundle]
   );
+
+  const pendingRequestsCount = summaryCounts.pendingRequests;
 
   const filteredUsers = useMemo(() => {
     const q = userSearch.trim().toLowerCase();
@@ -508,20 +520,11 @@ export const AdminDashboardPage: React.FC = () => {
     );
   }, [bundle, userSearch]);
 
-  const activeStoriesCount = useMemo(
-    () => (bundle?.stories ?? []).filter((s) => !s.isDeleted).length,
-    [bundle]
-  );
+  const activeStoriesCount = summaryCounts.stories;
 
-  const trashedStoriesCount = useMemo(
-    () => (bundle?.stories ?? []).filter((s) => Boolean(s.isDeleted)).length,
-    [bundle]
-  );
+  const trashedStoriesCount = summaryCounts.deletedStories;
 
-  const activeEpisodesCount = useMemo(
-    () => (bundle?.episodes ?? []).filter((e) => !e.isDeleted).length,
-    [bundle]
-  );
+  const activeEpisodesCount = summaryCounts.episodes;
 
   const standaloneTrashedEpisodes = useMemo(() => {
     const deletedStoryIds = new Set(
@@ -1139,7 +1142,7 @@ export const AdminDashboardPage: React.FC = () => {
           </div>
           <div className="flex items-baseline justify-between gap-2">
             <p className="font-display text-2xl sm:text-3xl font-semibold text-[#F5F3EE]">
-              {bundle?.users.length ?? '—'}
+              {bundle || serverCounts ? summaryCounts.users : '—'}
             </p>
             {bundle && (
               <span className="text-[11px] font-medium text-emerald-400">
@@ -1155,7 +1158,7 @@ export const AdminDashboardPage: React.FC = () => {
             <BookOpen className="w-4 h-4 text-[#E5A93C]" aria-hidden="true" />
           </div>
           <p className="font-display text-2xl sm:text-3xl font-semibold text-[#F5F3EE]">
-            {bundle ? activeStoriesCount : '—'}
+            {bundle || serverCounts ? activeStoriesCount : '—'}
           </p>
         </div>
 
@@ -1165,7 +1168,7 @@ export const AdminDashboardPage: React.FC = () => {
             <Layers className="w-4 h-4 text-[#E5A93C]" aria-hidden="true" />
           </div>
           <p className="font-display text-2xl sm:text-3xl font-semibold text-[#F5F3EE]">
-            {bundle ? activeEpisodesCount : '—'}
+            {bundle || serverCounts ? activeEpisodesCount : '—'}
           </p>
         </div>
 
@@ -2926,13 +2929,13 @@ export const AdminDashboardPage: React.FC = () => {
             <AdminLaunchCleanupPanel
               firebaseUser={firebaseUser}
               actor={profile}
-              auditLogCount={(bundle?.auditLogs ?? []).length}
+              auditLogCount={summaryCounts.auditLogs}
               counts={{
-                stories: (bundle?.stories ?? []).length,
-                episodes: (bundle?.episodes ?? []).length,
-                creators: (bundle?.creators ?? []).length,
+                stories: summaryCounts.stories + summaryCounts.deletedStories,
+                episodes: summaryCounts.episodes,
+                creators: summaryCounts.creators,
                 wallets: (bundle?.wallets ?? []).length,
-                users: (bundle?.users ?? []).length,
+                users: summaryCounts.users,
               }}
               onCompleted={async (message, didResetSiteSettings) => {
                 if (didResetSiteSettings) {

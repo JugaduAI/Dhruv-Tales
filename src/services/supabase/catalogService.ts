@@ -433,6 +433,11 @@ export async function fetchEpisodesPage(params: {
       }
 
       const episodes = ((data ?? []) as DbRow[]).map(mapEpisodeRow);
+      if (!params.includeDeleted) {
+        for (const ep of episodes) {
+          cacheEpisodeRecord(ep);
+        }
+      }
       const totalCount = typeof count === 'number' ? count : episodes.length;
       return {
         episodes,
@@ -450,6 +455,55 @@ export async function fetchEpisodesPage(params: {
 }
 
 /**
+ * Cross-populates both episode ID and (storyId, episodeNumber) cache entries
+ * for active (non-deleted) episodes so Story Details, Continue Listening, and
+ * player initialization reuse one fetched record without duplicate queries.
+ */
+export function cacheEpisodeRecord(ep: Episode, cache = publicAppCache): void {
+  if (!ep || ep.isDeleted) return;
+  cache.set(`catalog:episode:${ep.id}`, ep, CACHE_TTLS.EPISODE_META_MS);
+  cache.set(
+    `catalog:episode:${ep.storyId}:num:${ep.episodeNumber}`,
+    ep,
+    CACHE_TTLS.EPISODE_META_MS
+  );
+}
+
+/**
+ * Fetches a single episode directly by ID using shared cache + in-flight
+ * promise deduplication. Exported helper allows deterministic unit testing.
+ */
+export async function loadEpisodeByIdWithCache(
+  episodeId: string,
+  loader: () => Promise<Episode | null>,
+  options?: { forceRefresh?: boolean; cache?: typeof publicAppCache }
+): Promise<Episode | null> {
+  const cleanId = episodeId.trim();
+  if (!cleanId) return null;
+  const cache = options?.cache ?? publicAppCache;
+
+  return cache.getOrLoad(
+    `catalog:episode:${cleanId}`,
+    CACHE_TTLS.EPISODE_META_MS,
+    async () => {
+      const ep = await loader();
+      if (ep && !ep.isDeleted) {
+        cache.set(
+          `catalog:episode:${ep.storyId}:num:${ep.episodeNumber}`,
+          ep,
+          CACHE_TTLS.EPISODE_META_MS
+        );
+      }
+      return ep;
+    },
+    {
+      forceRefresh: options?.forceRefresh,
+      shouldCache: (val) => val !== null && !val.isDeleted,
+    }
+  );
+}
+
+/**
  * Fetches a single episode directly by ID (e.g. resuming Episode 85 from Continue Listening
  * or opening a deep link) WITHOUT downloading Episodes 1–84.
  */
@@ -460,9 +514,8 @@ export async function fetchEpisodeById(
   const cleanId = episodeId.trim();
   if (!cleanId || !isSupabaseConfigured) return null;
 
-  return publicAppCache.getOrLoad(
-    `catalog:episode:${cleanId}`,
-    CACHE_TTLS.EPISODE_META_MS,
+  return loadEpisodeByIdWithCache(
+    cleanId,
     async () => {
       const { data, error } = await supabase
         .from('episodes')
@@ -473,10 +526,7 @@ export async function fetchEpisodeById(
       if (error || !data) return null;
       return mapEpisodeRow(data as DbRow);
     },
-    {
-      forceRefresh: options?.forceRefresh,
-      shouldCache: (val) => val !== null,
-    }
+    options
   );
 }
 
@@ -492,7 +542,8 @@ export async function fetchEpisodeByNumber(
     return null;
   }
 
-  const key = `catalog:episode:${cleanStoryId}:num:${Math.floor(episodeNumber)}`;
+  const normalizedNum = Math.floor(episodeNumber);
+  const key = `catalog:episode:${cleanStoryId}:num:${normalizedNum}`;
   return publicAppCache.getOrLoad(
     key,
     CACHE_TTLS.EPISODE_META_MS,
@@ -501,13 +552,64 @@ export async function fetchEpisodeByNumber(
         .from('episodes')
         .select(EPISODE_COLUMNS)
         .eq('story_id', cleanStoryId)
-        .eq('episode_number', Math.floor(episodeNumber))
+        .eq('episode_number', normalizedNum)
         .eq('is_deleted', false)
         .maybeSingle();
       if (error || !data) return null;
-      return mapEpisodeRow(data as DbRow);
+      const ep = mapEpisodeRow(data as DbRow);
+      if (!ep.isDeleted) {
+        publicAppCache.set(`catalog:episode:${ep.id}`, ep, CACHE_TTLS.EPISODE_META_MS);
+      }
+      return ep;
     },
-    { shouldCache: (val) => val !== null }
+    { shouldCache: (val) => val !== null && !val.isDeleted }
+  );
+}
+
+/**
+ * Resolves the nearest active (non-deleted) episode strictly after (`next`) or
+ * strictly before (`previous`) a given episode number using a single indexed
+ * query (`idx_episodes_story_active_num`), handling numbering gaps after deletion.
+ */
+export async function fetchNearestEpisode(
+  storyId: string,
+  fromEpisodeNumber: number,
+  direction: 'next' | 'previous',
+  options?: { forceRefresh?: boolean }
+): Promise<Episode | null> {
+  const cleanStoryId = storyId.trim();
+  if (!cleanStoryId || !Number.isFinite(fromEpisodeNumber) || !isSupabaseConfigured) {
+    return null;
+  }
+  const normalizedFrom = Math.floor(fromEpisodeNumber);
+  if (direction === 'previous' && normalizedFrom <= 1) return null;
+
+  const cacheKey = `catalog:episode:${cleanStoryId}:${direction}:${normalizedFrom}`;
+  return publicAppCache.getOrLoad(
+    cacheKey,
+    CACHE_TTLS.EPISODE_META_MS,
+    async () => {
+      const base = supabase
+        .from('episodes')
+        .select(EPISODE_COLUMNS)
+        .eq('story_id', cleanStoryId)
+        .eq('is_deleted', false);
+
+      const query =
+        direction === 'next'
+          ? base.gt('episode_number', normalizedFrom).order('episode_number', { ascending: true })
+          : base.lt('episode_number', normalizedFrom).order('episode_number', { ascending: false });
+
+      const { data, error } = await query.order('id', { ascending: true }).limit(1).maybeSingle();
+      if (error || !data) return null;
+      const ep = mapEpisodeRow(data as DbRow);
+      cacheEpisodeRecord(ep);
+      return ep;
+    },
+    {
+      forceRefresh: options?.forceRefresh,
+      shouldCache: (val) => val !== null && !val.isDeleted,
+    }
   );
 }
 
@@ -626,54 +728,104 @@ export async function fetchStoriesByIds(
 }
 
 /**
- * Fetches specific episodes by ID in bounded batches (populates per-episode cache).
+ * Fetches specific episodes by ID in bounded batches while reusing both cached
+ * entries and any concurrent in-flight `fetchEpisodeById` promises.
  */
-export async function fetchEpisodesByIds(
+export async function fetchEpisodesByIdsWithCache(
   ids: string[],
-  options?: { forceRefresh?: boolean; maxIds?: number }
+  batchLoader: (chunk: string[]) => Promise<Episode[]>,
+  options?: { forceRefresh?: boolean; maxIds?: number; cache?: typeof publicAppCache }
 ): Promise<Episode[]> {
-  if (!isSupabaseConfigured) return [];
+  const cache = options?.cache ?? publicAppCache;
   const cap = Math.max(1, Math.min(100, options?.maxIds ?? 50));
   const uniqueIds = Array.from(
     new Set(ids.map((id) => (typeof id === 'string' ? id.trim() : '')).filter(Boolean))
   ).slice(0, cap);
   if (uniqueIds.length === 0) return [];
 
-  const results: Episode[] = [];
+  const resultsById = new Map<string, Episode>();
+  const inFlightPromises: Array<Promise<Episode | null>> = [];
   const missing: string[] = [];
 
   for (const id of uniqueIds) {
     if (!options?.forceRefresh) {
-      const cached = publicAppCache.get<Episode>(`catalog:episode:${id}`);
+      const cached = cache.get<Episode>(`catalog:episode:${id}`);
       if (cached) {
-        results.push(cached);
+        resultsById.set(cached.id, cached);
+        continue;
+      }
+      const pending = cache.getInFlight<Episode | null>(`catalog:episode:${id}`);
+      if (pending) {
+        inFlightPromises.push(pending);
         continue;
       }
     }
     missing.push(id);
   }
 
+  const batchPromises: Array<Promise<Episode[]>> = [];
   for (let i = 0; i < missing.length; i += 25) {
     const chunk = missing.slice(i, i + 25);
-    const { data, error } = await supabase
-      .from('episodes')
-      .select(EPISODE_COLUMNS)
-      .in('id', chunk)
-      .eq('is_deleted', false);
-    if (error || !data) continue;
-    for (const row of data as DbRow[]) {
-      const ep = mapEpisodeRow(row);
-      publicAppCache.set(`catalog:episode:${ep.id}`, ep, CACHE_TTLS.EPISODE_META_MS);
-      publicAppCache.set(
-        `catalog:episode:${ep.storyId}:num:${ep.episodeNumber}`,
-        ep,
-        CACHE_TTLS.EPISODE_META_MS
-      );
-      results.push(ep);
+    const batchKey = `catalog:episodes:batch:${[...chunk].sort().join(',')}`;
+    batchPromises.push(
+      cache.getOrLoad(
+        batchKey,
+        0,
+        async () => {
+          const loaded = await batchLoader(chunk);
+          for (const ep of loaded) {
+            cacheEpisodeRecord(ep, cache);
+          }
+          return loaded;
+        },
+        { forceRefresh: options?.forceRefresh, shouldCache: () => false }
+      )
+    );
+  }
+
+  const [inFlightResolved, batchResolved] = await Promise.all([
+    inFlightPromises.length > 0 ? Promise.all(inFlightPromises) : Promise.resolve([]),
+    batchPromises.length > 0 ? Promise.all(batchPromises) : Promise.resolve([]),
+  ]);
+
+  for (const ep of inFlightResolved) {
+    if (ep && !ep.isDeleted) {
+      resultsById.set(ep.id, ep);
+    }
+  }
+  for (const batch of batchResolved) {
+    for (const ep of batch) {
+      if (ep && !ep.isDeleted) {
+        resultsById.set(ep.id, ep);
+      }
     }
   }
 
-  return results;
+  return Array.from(resultsById.values());
+}
+
+/**
+ * Fetches specific episodes by ID in bounded batches (populates per-episode cache
+ * and deduplicates against concurrent single-episode in-flight requests).
+ */
+export async function fetchEpisodesByIds(
+  ids: string[],
+  options?: { forceRefresh?: boolean; maxIds?: number }
+): Promise<Episode[]> {
+  if (!isSupabaseConfigured) return [];
+  return fetchEpisodesByIdsWithCache(
+    ids,
+    async (chunk) => {
+      const { data, error } = await supabase
+        .from('episodes')
+        .select(EPISODE_COLUMNS)
+        .in('id', chunk)
+        .eq('is_deleted', false);
+      if (error || !data) return [];
+      return (data as DbRow[]).map(mapEpisodeRow);
+    },
+    options
+  );
 }
 
 /**

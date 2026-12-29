@@ -24,4 +24,6 @@ dev-dist/
 bun.lock
 bun.lockb
 
-
+# Local AI Studio artifacts & temporary Playwright verification outputs
+.aistudio/artifacts/
+.playwright-cli/

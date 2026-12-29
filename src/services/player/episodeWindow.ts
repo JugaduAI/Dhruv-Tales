@@ -68,8 +68,38 @@ export interface AdjacentEpisodeTarget {
 }
 
 /**
+ * Returns the authoritative episode count for a story.
+ * Prefers the exact server count returned by Supabase once loaded so stale
+ * `stories.episode_count` values (e.g. 2 when DB has 1) never overwrite truth.
+ */
+export function resolveAuthoritativeEpisodeCount(params: {
+  storyEpisodeCount?: number | null;
+  serverTotalCount: number;
+  serverCountLoaded: boolean;
+  loadedPageLength?: number;
+}): number {
+  if (
+    params.serverCountLoaded &&
+    Number.isFinite(params.serverTotalCount) &&
+    params.serverTotalCount >= 0
+  ) {
+    return Math.floor(params.serverTotalCount);
+  }
+  const fallbackStoryCount =
+    typeof params.storyEpisodeCount === 'number' && Number.isFinite(params.storyEpisodeCount)
+      ? Math.max(0, Math.floor(params.storyEpisodeCount))
+      : 0;
+  const fallbackLoadedCount =
+    typeof params.loadedPageLength === 'number' && Number.isFinite(params.loadedPageLength)
+      ? Math.max(0, Math.floor(params.loadedPageLength))
+      : 0;
+  return Math.max(fallbackStoryCount, fallbackLoadedCount);
+}
+
+/**
  * Resolves the next or previous episode across arbitrary pagination windows
- * (including direct Episode 85 resume and catalogs exceeding 5,000 episodes).
+ * (including direct Episode 85 resume, catalogs exceeding 5,000 episodes, and
+ * numbering gaps left behind after episode deletion).
  */
 export function resolveAdjacentEpisodeTarget(
   input: AdjacentEpisodeInput
@@ -83,11 +113,18 @@ export function resolveAdjacentEpisodeTarget(
     .filter((e) => e.storyId === currentEpisode.storyId && !e.isDeleted)
     .sort((a, b) => a.episodeNumber - b.episodeNumber || a.id.localeCompare(b.id));
 
+  const safeTotalCount =
+    Number.isFinite(totalEpisodesCount) && totalEpisodesCount >= 0
+      ? Math.floor(totalEpisodesCount)
+      : 0;
+
   const maxKnownCount = Math.max(
-    Number.isFinite(totalEpisodesCount) ? Math.floor(totalEpisodesCount) : 0,
+    safeTotalCount,
     currentEpisode.episodeNumber,
     sameStory.length > 0 ? sameStory[sameStory.length - 1].episodeNumber : 0
   );
+  const currentIdx = sameStory.findIndex((e) => e.id === currentEpisode.id);
+  const allActiveEpisodesLoaded = safeTotalCount > 0 && sameStory.length >= safeTotalCount;
 
   if (direction === 'previous') {
     if (currentEpisode.episodeNumber <= 1) {
@@ -98,7 +135,15 @@ export function resolveAdjacentEpisodeTarget(
     if (exactMatch) {
       return { episode: exactMatch, fetchNumber: null, hasTarget: true };
     }
-    // Check immediately preceding loaded episode only if contiguous; otherwise fetch exact targetNum
+    if (allActiveEpisodesLoaded) {
+      if (currentIdx > 0) {
+        return { episode: sameStory[currentIdx - 1], fetchNumber: null, hasTarget: true };
+      }
+      if (currentIdx === 0) {
+        return { episode: null, fetchNumber: null, hasTarget: false };
+      }
+    }
+    // Check server for exact previous number; callers fall back to nearest active < currentEpisode.episodeNumber on null
     return { episode: null, fetchNumber: targetNum, hasTarget: true };
   }
 
@@ -113,14 +158,24 @@ export function resolveAdjacentEpisodeTarget(
     return { episode: exactMatch, fetchNumber: null, hasTarget: true };
   }
 
-  // Non-contiguous branch/custom numbering fallback if another episode immediately follows in memory
-  const currentIdx = sameStory.findIndex((e) => e.id === currentEpisode.id);
-  if (maxKnownCount >= targetNum) {
-    return { episode: null, fetchNumber: targetNum, hasTarget: true };
+  // If all active episodes are loaded in memory, immediately jump over any deletion gap
+  if (allActiveEpisodesLoaded) {
+    if (currentIdx >= 0 && currentIdx < sameStory.length - 1) {
+      return { episode: sameStory[currentIdx + 1], fetchNumber: null, hasTarget: true };
+    }
+    if (currentIdx === sameStory.length - 1) {
+      return { episode: null, fetchNumber: null, hasTarget: false };
+    }
   }
 
-  if (currentIdx >= 0 && currentIdx < sameStory.length - 1) {
+  // Non-contiguous numbering fallback when no higher exact number can exist
+  if (maxKnownCount < targetNum && currentIdx >= 0 && currentIdx < sameStory.length - 1) {
     return { episode: sameStory[currentIdx + 1], fetchNumber: null, hasTarget: true };
+  }
+
+  // If more episodes may exist beyond the loaded window (including gapped numbering like [1, 3, 5] with count=3)
+  if (maxKnownCount >= targetNum || (safeTotalCount > 0 && sameStory.length < safeTotalCount)) {
+    return { episode: null, fetchNumber: targetNum, hasTarget: true };
   }
 
   return { episode: null, fetchNumber: null, hasTarget: false };

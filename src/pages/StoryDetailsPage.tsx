@@ -51,6 +51,7 @@ import {
   computeEpisodePageForNumber,
   DEFAULT_EPISODES_PAGE_SIZE,
   mergeUniqueEpisodes,
+  resolveAuthoritativeEpisodeCount,
 } from '../services/player/episodeWindow';
 import {
   fetchEpisodeById,
@@ -115,6 +116,7 @@ export const StoryDetailsPage: React.FC = () => {
   const [episodePage, setEpisodePage] = useState(1);
   const [pagedEpisodes, setPagedEpisodes] = useState<Episode[]>([]);
   const [episodesTotalCount, setEpisodesTotalCount] = useState(0);
+  const [episodesCountLoaded, setEpisodesCountLoaded] = useState(false);
   const [episodesHasMore, setEpisodesHasMore] = useState(false);
   const [episodesLoading, setEpisodesLoading] = useState(false);
   const [episodesError, setEpisodesError] = useState<string | null>(null);
@@ -153,6 +155,7 @@ export const StoryDetailsPage: React.FC = () => {
     setEpisodePage(1);
     setPagedEpisodes([]);
     setEpisodesTotalCount(0);
+    setEpisodesCountLoaded(false);
     setEpisodesHasMore(false);
     setEpisodesError(null);
     setResumedTargetEp(null);
@@ -176,8 +179,13 @@ export const StoryDetailsPage: React.FC = () => {
     })
       .then((res) => {
         if (cancelled) return;
+        if (res.error) {
+          setEpisodesError(res.error);
+          return;
+        }
         setPagedEpisodes(res.episodes);
         setEpisodesTotalCount(res.totalCount);
+        setEpisodesCountLoaded(true);
         setEpisodesHasMore(res.hasMore);
         if (res.episodes.length > 0) {
           upsertEpisodes(res.episodes);
@@ -612,7 +620,12 @@ export const StoryDetailsPage: React.FC = () => {
     ? isEpisodeMediaUnavailable(primaryTargetEp)
     : false;
 
-  const totalEpisodeCount = Math.max(story.episodeCount || 0, episodesTotalCount, pagedEpisodes.length);
+  const totalEpisodeCount = resolveAuthoritativeEpisodeCount({
+    storyEpisodeCount: story.episodeCount,
+    serverTotalCount: episodesTotalCount,
+    serverCountLoaded: episodesCountLoaded,
+    loadedPageLength: pagedEpisodes.length,
+  });
   const totalEpisodePages = Math.max(1, Math.ceil(Math.max(totalEpisodeCount, 1) / DEFAULT_EPISODES_PAGE_SIZE));
   const resumePageNumber = latestStoryProgress
     ? computeEpisodePageForNumber(latestStoryProgress.episodeNumber, DEFAULT_EPISODES_PAGE_SIZE)
