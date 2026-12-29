@@ -1,7 +1,6 @@
 import { isSupabaseConfigured, supabase } from '../../lib/supabase';
 import type { Category, Creator, Episode, Story } from '../../types';
 import { DEFAULT_CATEGORIES } from './defaultCategories';
-import { DEMO_CATALOG } from './demoCatalog';
 import {
   mapCategoryRow,
   mapCreatorRow,
@@ -20,20 +19,65 @@ export interface CatalogBundle {
   error?: string;
 }
 
-function buildDemoCatalogBundle(): CatalogBundle {
+export interface RawCatalogQueryResult {
+  categories: { data: DbRow[] | null; error: { message?: string } | null };
+  creators: { data: DbRow[] | null; error: { message?: string } | null };
+  stories: { data: DbRow[] | null; error: { message?: string } | null };
+  episodes: { data: DbRow[] | null; error: { message?: string } | null };
+}
+
+function sanitizeCatalogErrorMessage(rawMessage?: string | null): string {
+  const lower = (rawMessage ?? '').toLowerCase();
+  if (
+    lower.includes('network') ||
+    lower.includes('fetch') ||
+    lower.includes('timeout')
+  ) {
+    return 'Unable to reach the story catalog. Check your connection and try again.';
+  }
+  return 'Unable to load the live story catalog right now. Please try again.';
+}
+
+/**
+ * Pure mapper/normalizer for live catalog query responses.
+ * Never injects demo/fake stories when the database is empty or errors.
+ */
+export function normalizeCatalogQueryResult(res: RawCatalogQueryResult): CatalogBundle {
+  const categories = (res.categories.data ?? []).map(mapCategoryRow);
+  const creators = (res.creators.data ?? []).map(mapCreatorRow);
+  const stories = (res.stories.data ?? []).map(mapStoryRow);
+  const episodes = (res.episodes.data ?? []).map(mapEpisodeRow);
+  const firstError =
+    res.categories.error || res.creators.error || res.stories.error || res.episodes.error;
+
   return {
-    categories: DEMO_CATALOG.categories,
-    creators: DEMO_CATALOG.creators,
-    stories: DEMO_CATALOG.stories,
-    episodes: DEMO_CATALOG.episodes,
+    categories: categories.length > 0 ? categories : DEFAULT_CATEGORIES,
+    creators,
+    stories,
+    episodes,
     source: 'supabase',
-    isDemoFallback: true,
+    isDemoFallback: false,
+    ...(firstError ? { error: sanitizeCatalogErrorMessage(firstError.message) } : {}),
+  };
+}
+
+export function buildEmptyCatalogBundle(errorMessage?: string): CatalogBundle {
+  return {
+    categories: DEFAULT_CATEGORIES,
+    creators: [],
+    stories: [],
+    episodes: [],
+    source: 'supabase',
+    isDemoFallback: false,
+    ...(errorMessage ? { error: errorMessage } : {}),
   };
 }
 
 export async function fetchCatalog(): Promise<CatalogBundle> {
   if (!isSupabaseConfigured) {
-    return buildDemoCatalogBundle();
+    return buildEmptyCatalogBundle(
+      'Story catalog service is not configured for this environment.'
+    );
   }
 
   try {
@@ -56,36 +100,15 @@ export async function fetchCatalog(): Promise<CatalogBundle> {
         .order('episode_number', { ascending: true }),
     ]);
 
-    const categories = (catRes.data ?? []).map((row) => mapCategoryRow(row as DbRow));
-    const creators = (creatorRes.data ?? []).map((row) => mapCreatorRow(row as DbRow));
-    const stories = (storyRes.data ?? []).map((row) => mapStoryRow(row as DbRow));
-    const episodes = (epRes.data ?? []).map((row) => mapEpisodeRow(row as DbRow));
-
-    // When live Supabase catalog has no stories yet (or before schema grants are applied),
-    // automatically show the built-in demo catalog so the full website can be tested end-to-end.
-    if (stories.length === 0) {
-      return {
-        categories: categories.length > 0 ? categories : DEMO_CATALOG.categories,
-        creators: creators.length > 0 ? creators : DEMO_CATALOG.creators,
-        stories: DEMO_CATALOG.stories,
-        episodes: DEMO_CATALOG.episodes,
-        source: 'supabase',
-        isDemoFallback: true,
-      };
-    }
-
-    const firstError = catRes.error || creatorRes.error || storyRes.error || epRes.error;
-
-    return {
-      categories: categories.length > 0 ? categories : DEFAULT_CATEGORIES,
-      creators,
-      stories,
-      episodes,
-      source: 'supabase',
-      isDemoFallback: false,
-      ...(firstError ? { error: firstError.message } : {}),
-    };
-  } catch {
-    return buildDemoCatalogBundle();
+    return normalizeCatalogQueryResult({
+      categories: { data: (catRes.data as DbRow[] | null) ?? null, error: catRes.error },
+      creators: { data: (creatorRes.data as DbRow[] | null) ?? null, error: creatorRes.error },
+      stories: { data: (storyRes.data as DbRow[] | null) ?? null, error: storyRes.error },
+      episodes: { data: (epRes.data as DbRow[] | null) ?? null, error: epRes.error },
+    });
+  } catch (err) {
+    return buildEmptyCatalogBundle(
+      sanitizeCatalogErrorMessage(err instanceof Error ? err.message : undefined)
+    );
   }
 }

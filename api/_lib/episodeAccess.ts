@@ -22,7 +22,7 @@ export function getTodayDateKey(date: Date = new Date()): string {
 }
 
 /**
- * Pure price resolver shared between frontend UI and Vercel server APIs.
+ * Pure price resolver shared between frontend UI and server APIs (Cloudflare Workers & Node).
  * If an Admin set `story.priceOverrideCoins` (a non-null integer >= 0), it overrides
  * per-episode pricing at the story level; otherwise falls back to `episode.priceCoins`.
  */
@@ -54,7 +54,7 @@ export interface EpisodeAccessContext {
 }
 
 /**
- * Shared pure access control evaluator used identically by React UI and Vercel `/api/media/authorize`.
+ * Shared pure access control evaluator used identically by React UI and `/api/media/authorize`.
  */
 export function canAccessEpisode(
   user: UserProfile | null,

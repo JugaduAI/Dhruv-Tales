@@ -267,13 +267,15 @@ function parseMediaRef(raw: unknown): MediaRef | undefined {
   const id = typeof r.id === 'string' ? r.id.trim() : '';
   const type = r.type === 'video' ? 'video' : 'audio';
   if (!id) return undefined;
-  if (isUnavailableMediaProvider(r.provider) || isLegacyDriveUrl(id)) {
+  if (
+    isUnavailableMediaProvider(r.provider) ||
+    r.provider === 'youtube' ||
+    r.provider === 'gcs' ||
+    isLegacyDriveUrl(id)
+  ) {
     return { provider: 'unavailable', id, type };
   }
-  const provider =
-    r.provider === 'youtube' || r.provider === 'gcs' || r.provider === 's3'
-      ? r.provider
-      : 'demo';
+  const provider = r.provider === 's3' ? 's3' : 'demo';
   return { provider, id, type };
 }
 

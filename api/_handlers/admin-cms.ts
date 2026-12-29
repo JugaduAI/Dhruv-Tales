@@ -1,12 +1,15 @@
-import crypto from 'node:crypto';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
-import type {
-  AuditActionType,
-  ContentLanguage,
-  CoverTheme,
-  StoryFormat,
-  StoryVisibility,
-} from '../../src/types/index.js';
+import type { AuditActionType } from '../../src/types/index.js';
+import {
+  canActorRunCmsAction,
+  CMS_UUID_REGEX,
+  isValidCmsRecordId,
+  RESET_TABLE_MAP,
+  sanitizeCreatorPayload,
+  sanitizeEpisodePayload,
+  sanitizeStoryPayload,
+  sanitizeUserProfileAdminUpdatePayload,
+} from '../_lib/adminCmsCore.js';
 import {
   requireAdmin,
   sendAuthErrorResponse,
@@ -18,11 +21,10 @@ import {
   resolveResetCollections,
   validateResetConfirmation,
   type FreshLaunchResetOptions,
-  type ResettableCollection,
 } from '../_lib/freshLaunchPure.js';
+import { resolveServerRoleTier } from '../_lib/sessionPresenceCore.js';
 import {
   DEFAULT_SITE_SETTINGS,
-  sanitizeSafeUrl,
   sanitizeSiteSettings,
 } from '../_lib/siteSettingsPure.js';
 
@@ -38,38 +40,21 @@ function parseBody(req: VercelRequest): Record<string, unknown> {
   return req.body as Record<string, unknown>;
 }
 
-function slugifyId(input: string): string {
-  return (
-    input
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-+|-+$/g, '')
-      .slice(0, 48) || 'item'
-  );
+async function syncStoryEpisodeCount(
+  supabase: Awaited<ReturnType<typeof requireAdmin>>['supabase'],
+  storyId: string,
+  nowIso: string
+): Promise<void> {
+  const { count } = await supabase
+    .from('episodes')
+    .select('id', { count: 'exact', head: true })
+    .eq('story_id', storyId)
+    .eq('is_deleted', false);
+  await supabase
+    .from('stories')
+    .update({ episode_count: count ?? 0, updated_at: nowIso })
+    .eq('id', storyId);
 }
-
-function isValidRecordId(id: string): boolean {
-  return typeof id === 'string' && id.length >= 1 && id.length <= 160 && !id.includes('/');
-}
-
-const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-const RESET_TABLE_MAP: Partial<Record<ResettableCollection, string>> = {
-  auditLogs: 'audit_logs',
-  stories: 'stories',
-  episodes: 'episodes',
-  creators: 'creators',
-  interactiveChoices: 'story_choices',
-  wallets: 'wallets',
-  coinTransactions: 'transactions',
-  episodeUnlocks: 'unlocks',
-  listeningHistory: 'listening_history',
-  bookmarks: 'bookmarks',
-  dailyUnlocks: 'daily_unlocks',
-  userChoices: 'story_choices',
-  creatorRequests: 'creator_requests',
-  sessions: 'sessions',
-};
 
 export default async function handler(req: VercelRequest, res: VercelResponse): Promise<void> {
   if (applyCorsHeaders(req, res)) return;
@@ -92,6 +77,32 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
         ? (body.payload as Record<string, unknown>)
         : {};
     const nowIso = new Date().toISOString();
+
+    const { data: tierSettingsRow } = await supabase
+      .from('site_settings')
+      .select('branding')
+      .eq('id', 'main')
+      .maybeSingle();
+    const roleDirectory =
+      tierSettingsRow?.branding &&
+      typeof tierSettingsRow.branding === 'object' &&
+      (tierSettingsRow.branding as Record<string, unknown>).roleDirectory &&
+      typeof (tierSettingsRow.branding as Record<string, unknown>).roleDirectory === 'object'
+        ? ((tierSettingsRow.branding as Record<string, unknown>)
+            .roleDirectory as Record<string, unknown>)
+        : null;
+    const actorTier = resolveServerRoleTier({
+      uid: actorUid,
+      dbRole: auth.role,
+      roleDirectory,
+    });
+    if (!canActorRunCmsAction(action, actorTier)) {
+      res.status(403).json({
+        code: 'forbidden_tier',
+        error: 'Only Chief (Owner) can run permanent deletes or platform reset actions.',
+      });
+      return;
+    }
 
     // 1. Save Site Settings
     if (action === 'site_settings_save') {
@@ -137,108 +148,20 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     // 2. Story Create / Update
     if (action === 'story_create' || action === 'story_update') {
       const isEdit = action === 'story_update';
-      const title = String(payload.title ?? '').trim().slice(0, 140);
-      const titleHi = (String(payload.titleHi ?? '').trim() || title).slice(0, 140);
-      const synopsis = String(payload.synopsis ?? '').trim().slice(0, 1200);
-      const synopsisHi = (String(payload.synopsisHi ?? '').trim() || synopsis).slice(0, 1200);
-      if (!title || !synopsis) {
-        res.status(400).json({ code: 'invalid_story', error: 'Title and synopsis are required.' });
+      const parsed = sanitizeStoryPayload(payload, { isEdit, actorUid, nowIso });
+      if (!parsed.ok) {
+        res.status(400).json({ code: parsed.code, error: parsed.error });
         return;
       }
-
-      const id = isEdit
-        ? String(payload.id ?? '').trim()
-        : `story-${slugifyId(title)}-${crypto.randomBytes(2).toString('hex')}`;
-      if (!isValidRecordId(id)) {
-        res.status(400).json({ code: 'invalid_id', error: 'Invalid story ID.' });
-        return;
-      }
-
-      const genreId = String(payload.genreId ?? 'mythology').trim().slice(0, 64);
-      const creatorId = String(payload.creatorId ?? 'creator-admin').trim().slice(0, 64);
-      const creatorName = String(payload.creatorName ?? 'Dhruv Tales Studio').trim().slice(0, 100);
-      const rawOwner = String(payload.creatorOwnerUid ?? actorUid).trim();
-      const creatorOwnerUid = UUID_REGEX.test(rawOwner) ? rawOwner : actorUid;
-      const language = (['en', 'hi', 'bilingual'].includes(String(payload.language))
-        ? payload.language
-        : 'bilingual') as ContentLanguage;
-      const visibility = (['published', 'draft', 'archived'].includes(String(payload.visibility))
-        ? payload.visibility
-        : 'published') as StoryVisibility;
-      const format = (['audio', 'video', 'hybrid'].includes(String(payload.format))
-        ? payload.format
-        : 'audio') as StoryFormat;
-      const coverTheme = String(payload.coverTheme ?? 'mythology-gold').slice(0, 40) as CoverTheme;
-      const coverUrl = sanitizeSafeUrl(payload.coverUrl) ?? null;
-      const backdropUrl = sanitizeSafeUrl(payload.backdropUrl) ?? null;
-      const priceOverrideCoins =
-        payload.priceOverrideCoins === null ||
-        payload.priceOverrideCoins === '' ||
-        payload.priceOverrideCoins === undefined
-          ? null
-          : Math.max(0, Math.min(100_000, Math.floor(Number(payload.priceOverrideCoins) || 0)));
 
       if (isEdit) {
         const { error: updErr } = await supabase
           .from('stories')
-          .update({
-            title,
-            title_hi: titleHi,
-            synopsis,
-            synopsis_hi: synopsisHi,
-            genre_id: genreId,
-            language,
-            creator_id: creatorId,
-            creator_name: creatorName,
-            cover_theme: coverTheme,
-            cover_url: coverUrl,
-            backdrop_url: backdropUrl,
-            visibility,
-            format,
-            is_interactive: Boolean(payload.isInteractive),
-            is_trending: Boolean(payload.isTrending),
-            is_editors_pick: Boolean(payload.isEditorsPick),
-            is_popular: Boolean(payload.isPopular),
-            is_featured: Boolean(payload.isFeatured),
-            price_override_coins: priceOverrideCoins,
-            updated_at: nowIso,
-          })
-          .eq('id', id);
+          .update(parsed.row)
+          .eq('id', parsed.id);
         if (updErr) throw new Error(updErr.message);
       } else {
-        const { error: insErr } = await supabase.from('stories').insert({
-          id,
-          slug: slugifyId(title),
-          title,
-          title_hi: titleHi,
-          synopsis,
-          synopsis_hi: synopsisHi,
-          genre_id: genreId,
-          language,
-          creator_id: creatorId,
-          creator_owner_uid: creatorOwnerUid,
-          creator_name: creatorName,
-          cover_url: coverUrl,
-          backdrop_url: backdropUrl,
-          cover_theme: coverTheme,
-          rating: 4.8,
-          total_plays: 0,
-          episode_count: 0,
-          is_trending: Boolean(payload.isTrending),
-          is_editors_pick: Boolean(payload.isEditorsPick),
-          is_popular: Boolean(payload.isPopular),
-          is_featured: Boolean(payload.isFeatured),
-          visibility,
-          format,
-          is_interactive: Boolean(payload.isInteractive),
-          price_override_coins: priceOverrideCoins,
-          is_deleted: false,
-          deleted_at: null,
-          deleted_by_uid: null,
-          published_at: nowIso,
-          created_at: nowIso,
-          updated_at: nowIso,
-        });
+        const { error: insErr } = await supabase.from('stories').insert(parsed.row);
         if (insErr) throw new Error(insErr.message);
       }
 
@@ -247,11 +170,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
         adminEmail: actorEmail,
         action: (isEdit ? 'story_update' : 'story_create') as AuditActionType,
         target: 'stories',
-        targetId: id,
-        summary: `${isEdit ? 'Updated' : 'Created'} story "${title}" (${visibility})`,
+        targetId: parsed.id,
+        summary: `${isEdit ? 'Updated' : 'Created'} story "${parsed.title}" (${parsed.visibility})`,
       });
 
-      res.status(200).json({ ok: true, id });
+      res.status(200).json({ ok: true, id: parsed.id });
       return;
     }
 
@@ -263,7 +186,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     ) {
       const id = String(payload.id ?? '').trim();
       const title = String(payload.title ?? id).trim().slice(0, 140);
-      if (!isValidRecordId(id)) {
+      if (!isValidCmsRecordId(id)) {
         res.status(400).json({ code: 'invalid_id', error: 'Invalid story ID.' });
         return;
       }
@@ -360,99 +283,38 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
       if (action === 'episode_create' || action === 'episode_update') {
         const isEdit = action === 'episode_update';
         const storyId = String(payload.storyId ?? '').trim();
-        const title = String(payload.title ?? '').trim().slice(0, 160);
-        const titleHi = (String(payload.titleHi ?? '').trim() || title).slice(0, 160);
-        if (!isValidRecordId(storyId) || !title) {
-          res.status(400).json({ code: 'invalid_episode', error: 'storyId and title are required.' });
-          return;
-        }
-        const id = isEdit
-          ? String(payload.id ?? '').trim()
-          : `ep-${storyId.slice(0, 24)}-${crypto.randomBytes(3).toString('hex')}`;
-        if (!isValidRecordId(id)) {
-          res.status(400).json({ code: 'invalid_id', error: 'Invalid episode ID.' });
-          return;
+        let storyOwnerUid: string | null = null;
+        if (!isEdit && isValidCmsRecordId(storyId)) {
+          const { data: storyRow } = await supabase
+            .from('stories')
+            .select('creator_owner_uid')
+            .eq('id', storyId)
+            .maybeSingle();
+          storyOwnerUid =
+            typeof storyRow?.creator_owner_uid === 'string' ? storyRow.creator_owner_uid : null;
         }
 
-        const episodeNumber = Math.max(1, Math.min(500, Math.floor(Number(payload.episodeNumber) || 1)));
-        const durationSec = Math.max(10, Math.min(86400, Math.floor(Number(payload.durationSec) || 180)));
-        const priceStars = Math.max(0, Math.min(100_000, Math.floor(Number(payload.priceCoins) || 0)));
-        const description = String(payload.description ?? '').trim().slice(0, 600);
-        const descriptionHi = (String(payload.descriptionHi ?? '').trim() || description).slice(0, 600);
-        const provider = payload.provider === 's3' ? 's3' : 'demo';
-        const mediaId = String(payload.mediaId ?? id).trim().slice(0, 320) || id;
-        const mediaType = payload.mediaType === 'video' ? 'video' : 'audio';
-        const videoObjectPath =
-          typeof payload.videoObjectPath === 'string'
-            ? payload.videoObjectPath.trim().slice(0, 320)
-            : '';
-
-        const mediaRef = { provider, id: mediaId, type: mediaType };
-        const videoMediaRef = videoObjectPath
-          ? { provider: 's3', id: videoObjectPath, type: 'video' }
-          : mediaType === 'video'
-            ? mediaRef
-            : null;
+        const parsed = sanitizeEpisodePayload(payload, {
+          isEdit,
+          actorUid,
+          storyOwnerUid,
+          nowIso,
+        });
+        if (!parsed.ok) {
+          res.status(400).json({ code: parsed.code, error: parsed.error });
+          return;
+        }
 
         if (isEdit) {
           const { error: updErr } = await supabase
             .from('episodes')
-            .update({
-              episode_number: episodeNumber,
-              title,
-              title_hi: titleHi,
-              description,
-              description_hi: descriptionHi,
-              duration_sec: durationSec,
-              price_stars: priceStars,
-              media_ref: mediaRef,
-              ...(mediaType === 'audio' ? { audio_ref: mediaRef } : {}),
-              ...(videoMediaRef ? { video_media_ref: videoMediaRef } : {}),
-            })
-            .eq('id', id);
+            .update(parsed.row)
+            .eq('id', parsed.id);
           if (updErr) throw new Error(updErr.message);
         } else {
-          const { data: storyRow } = await supabase
-            .from('stories')
-            .select('creator_owner_uid, episode_count')
-            .eq('id', storyId)
-            .maybeSingle();
-
-          const ownerCandidate =
-            typeof storyRow?.creator_owner_uid === 'string' ? storyRow.creator_owner_uid : actorUid;
-          const creatorOwnerUid = UUID_REGEX.test(ownerCandidate) ? ownerCandidate : actorUid;
-
-          const { error: insErr } = await supabase.from('episodes').insert({
-            id,
-            story_id: storyId,
-            creator_owner_uid: creatorOwnerUid,
-            episode_number: episodeNumber,
-            title,
-            title_hi: titleHi,
-            description,
-            description_hi: descriptionHi,
-            duration_sec: durationSec,
-            price_stars: priceStars,
-            media_ref: mediaRef,
-            audio_ref: mediaType === 'audio' ? mediaRef : null,
-            video_media_ref: videoMediaRef,
-            is_deleted: false,
-            deleted_at: null,
-            deleted_by_uid: null,
-            published_at: nowIso,
-            created_at: nowIso,
-          });
+          const { error: insErr } = await supabase.from('episodes').insert(parsed.row);
           if (insErr) throw new Error(insErr.message);
-
-          if (storyRow) {
-            await supabase
-              .from('stories')
-              .update({
-                episode_count: Number(storyRow.episode_count ?? 0) + 1,
-                updated_at: nowIso,
-              })
-              .eq('id', storyId);
-          }
+          await syncStoryEpisodeCount(supabase, parsed.storyId, nowIso);
         }
 
         await writeAuditLog(supabase, {
@@ -460,16 +322,16 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
           adminEmail: actorEmail,
           action: (isEdit ? 'episode_update' : 'episode_create') as AuditActionType,
           target: 'episodes',
-          targetId: id,
-          summary: `${isEdit ? 'Updated' : 'Created'} Episode ${episodeNumber} "${title}" (${priceStars} stars)`,
+          targetId: parsed.id,
+          summary: `${isEdit ? 'Updated' : 'Created'} Episode ${parsed.episodeNumber} "${parsed.title}" (${parsed.priceStars} stars)`,
         });
-        res.status(200).json({ ok: true, id });
+        res.status(200).json({ ok: true, id: parsed.id });
         return;
       }
 
       const id = String(payload.id ?? '').trim();
       const title = String(payload.title ?? id).trim().slice(0, 160);
-      if (!isValidRecordId(id)) {
+      if (!isValidCmsRecordId(id)) {
         res.status(400).json({ code: 'invalid_id', error: 'Invalid episode ID.' });
         return;
       }
@@ -536,7 +398,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
       if (action === 'creator_delete') {
         const id = String(payload.id ?? '').trim();
         const name = String(payload.name ?? id).trim().slice(0, 100);
-        if (!isValidRecordId(id)) {
+        if (!isValidCmsRecordId(id)) {
           res.status(400).json({ code: 'invalid_id', error: 'Invalid creator ID.' });
           return;
         }
@@ -554,7 +416,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
         if (delErr) throw new Error(delErr.message);
 
         let demotedOwner = false;
-        if (ownerUid && UUID_REGEX.test(ownerUid)) {
+        if (ownerUid && CMS_UUID_REGEX.test(ownerUid)) {
           const { count: remainingCount } = await supabase
             .from('creators')
             .select('id', { count: 'exact', head: true })
@@ -616,57 +478,20 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
       }
 
       const isEdit = action === 'creator_update';
-      const name = String(payload.name ?? '').trim().slice(0, 100);
-      const rawHandle = String(payload.handle ?? '').trim();
-      const handle = (rawHandle.startsWith('@') ? rawHandle : `@${rawHandle || slugifyId(name)}`).slice(0, 60);
-      if (!name) {
-        res.status(400).json({ code: 'invalid_creator', error: 'Creator name is required.' });
+      const parsed = sanitizeCreatorPayload(payload, { isEdit, actorUid });
+      if (!parsed.ok) {
+        res.status(400).json({ code: parsed.code, error: parsed.error });
         return;
       }
-      const id = isEdit
-        ? String(payload.id ?? '').trim()
-        : `creator-${slugifyId(name)}-${crypto.randomBytes(2).toString('hex')}`;
-      if (!isValidRecordId(id)) {
-        res.status(400).json({ code: 'invalid_id', error: 'Invalid creator ID.' });
-        return;
-      }
-      const language = (['en', 'hi', 'bilingual'].includes(String(payload.language))
-        ? payload.language
-        : 'bilingual') as ContentLanguage;
-      const bioEn = String(payload.bioEn ?? '').trim().slice(0, 400);
-      const bioHi = (String(payload.bioHi ?? '').trim() || bioEn).slice(0, 400);
-      const rawOwner = String(payload.ownerUid ?? actorUid).trim();
-      const ownerUid = UUID_REGEX.test(rawOwner) ? rawOwner : actorUid;
-      const accentPalette = String(payload.accentPalette ?? '#E5A93C').trim().slice(0, 40);
 
       if (isEdit) {
         const { error: updErr } = await supabase
           .from('creators')
-          .update({
-            name,
-            handle,
-            bio_en: bioEn,
-            bio_hi: bioHi,
-            language,
-            verified: Boolean(payload.verified),
-            accent_palette: accentPalette,
-          })
-          .eq('id', id);
+          .update(parsed.row)
+          .eq('id', parsed.id);
         if (updErr) throw new Error(updErr.message);
       } else {
-        const { error: insErr } = await supabase.from('creators').insert({
-          id,
-          owner_uid: ownerUid,
-          name,
-          handle,
-          bio_en: bioEn,
-          bio_hi: bioHi,
-          language,
-          followers_count: 0,
-          stories_count: 0,
-          verified: Boolean(payload.verified),
-          accent_palette: accentPalette,
-        });
+        const { error: insErr } = await supabase.from('creators').insert(parsed.row);
         if (insErr) throw new Error(insErr.message);
       }
 
@@ -675,31 +500,25 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
         adminEmail: actorEmail,
         action: (isEdit ? 'creator_update' : 'creator_create') as AuditActionType,
         target: 'creators',
-        targetId: id,
-        summary: `${isEdit ? 'Updated' : 'Created'} creator "${name}" (${handle})`,
+        targetId: parsed.id,
+        summary: `${isEdit ? 'Updated' : 'Created'} creator "${parsed.name}" (${parsed.handle})`,
       });
-      res.status(200).json({ ok: true, id });
+      res.status(200).json({ ok: true, id: parsed.id });
       return;
     }
 
     // 6. Admin User Profile Edit (displayName / bio)
     if (action === 'user_update') {
-      const targetUid = String(payload.uid ?? '').trim();
-      const displayName = String(payload.displayName ?? '').trim().slice(0, 80);
-      const bio = String(payload.bio ?? '').trim().slice(0, 300);
-      if (!UUID_REGEX.test(targetUid) || !displayName) {
-        res.status(400).json({ code: 'invalid_user', error: 'Valid uid and displayName are required.' });
+      const parsed = sanitizeUserProfileAdminUpdatePayload(payload, { nowIso });
+      if (!parsed.ok) {
+        res.status(400).json({ code: parsed.code, error: parsed.error });
         return;
       }
 
       const { error: updErr } = await supabase
         .from('profiles')
-        .update({
-          display_name: displayName,
-          bio,
-          updated_at: nowIso,
-        })
-        .eq('id', targetUid);
+        .update(parsed.row)
+        .eq('id', parsed.targetUid);
       if (updErr) throw new Error(updErr.message);
 
       await writeAuditLog(supabase, {
@@ -707,10 +526,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
         adminEmail: actorEmail,
         action: 'user_profile_admin_update',
         target: 'profiles',
-        targetId: targetUid,
-        summary: `Updated user profile (${targetUid}) displayName to "${displayName}"`,
+        targetId: parsed.targetUid,
+        summary: `Updated user profile (${parsed.targetUid}) displayName to "${parsed.displayName}"`,
       });
-      res.status(200).json({ ok: true, uid: targetUid });
+      res.status(200).json({ ok: true, uid: parsed.targetUid });
       return;
     }
 

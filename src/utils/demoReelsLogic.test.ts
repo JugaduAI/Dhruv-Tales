@@ -42,7 +42,7 @@ function makeEpisode(overrides: Partial<Episode> = {}): Episode {
     titleHi: overrides.titleHi ?? 'एपिसोड 1',
     durationSec: 180,
     priceCoins: 0,
-    mediaRef: { provider: 'gcs', id: 'https://cdn.example.com/ep1.mp3', type: 'audio' },
+    mediaRef: { provider: 's3', id: 'https://cdn.example.com/ep1.mp3', type: 'audio' },
     publishedAt: '2026-01-01T00:00:00.000Z',
     ...overrides,
   };
@@ -65,8 +65,8 @@ describe('buildUploadedDemoReels', () => {
       s1: {
         storyId: 's1',
         title: 'Official Intro',
-        audioRef: { provider: 'gcs', id: 'https://cdn.example.com/a.mp3', type: 'audio' },
-        videoRef: { provider: 'gcs', id: 'https://cdn.example.com/v.mp4', type: 'video' },
+        audioRef: { provider: 's3', id: 'https://cdn.example.com/a.mp3', type: 'audio' },
+        videoRef: { provider: 's3', id: 'https://cdn.example.com/v.mp4', type: 'video' },
         updatedAt: '2026-02-01T00:00:00.000Z',
       },
     };
@@ -86,7 +86,7 @@ describe('buildUploadedDemoReels', () => {
   it('includes story.trailerMediaRef from database when no local override exists', () => {
     const story = makeStory({
       id: 's-db',
-      trailerMediaRef: { provider: 'gcs', id: 'https://cdn.example.com/db-intro.mp3', type: 'audio' },
+      trailerMediaRef: { provider: 's3', id: 'https://cdn.example.com/db-intro.mp3', type: 'audio' },
     });
     const res = buildUploadedDemoReels({
       stories: [story],
@@ -109,7 +109,7 @@ describe('buildUploadedDemoReels', () => {
     const storyTrailers: Record<string, StoryTrailerRecord> = {
       s1: {
         storyId: 's1',
-        audioRef: { provider: 'gcs', id: 'https://cdn.example.com/s1-intro.mp3', type: 'audio' },
+        audioRef: { provider: 's3', id: 'https://cdn.example.com/s1-intro.mp3', type: 'audio' },
         updatedAt: '2026-02-01T00:00:00.000Z',
       },
     };
@@ -117,19 +117,19 @@ describe('buildUploadedDemoReels', () => {
       's1::ep-2': {
         storyId: 's1',
         episodeId: 'ep-2',
-        videoRef: { provider: 'gcs', id: 'https://cdn.example.com/ep2-demo.mp4', type: 'video' },
+        videoRef: { provider: 's3', id: 'https://cdn.example.com/ep2-demo.mp4', type: 'video' },
         updatedAt: '2026-02-05T00:00:00.000Z',
       },
       's1::ep-1': {
         storyId: 's1',
         episodeId: 'ep-1',
-        audioRef: { provider: 'gcs', id: 'https://cdn.example.com/ep1-demo.mp3', type: 'audio' },
+        audioRef: { provider: 's3', id: 'https://cdn.example.com/ep1-demo.mp3', type: 'audio' },
         updatedAt: '2026-02-04T00:00:00.000Z',
       },
       's2::ep-other': {
         storyId: 's2',
         episodeId: 'ep-other',
-        audioRef: { provider: 'gcs', id: 'https://cdn.example.com/other.mp3', type: 'audio' },
+        audioRef: { provider: 's3', id: 'https://cdn.example.com/other.mp3', type: 'audio' },
         updatedAt: '2026-02-06T00:00:00.000Z',
       },
     };
@@ -165,13 +165,13 @@ describe('buildUploadedDemoReels', () => {
       's1::missing-ep': {
         storyId: 's1',
         episodeId: 'missing-ep',
-        audioRef: { provider: 'gcs', id: 'https://cdn.example.com/a.mp3', type: 'audio' },
+        audioRef: { provider: 's3', id: 'https://cdn.example.com/a.mp3', type: 'audio' },
         updatedAt: '2026-02-01T00:00:00.000Z',
       },
       's1::ep-1': {
         storyId: 's1',
         episodeId: 'ep-1',
-        audioRef: { provider: 'gcs', id: '   ', type: 'audio' },
+        audioRef: { provider: 's3', id: '   ', type: 'audio' },
         videoRef: null,
         updatedAt: '2026-02-01T00:00:00.000Z',
       },

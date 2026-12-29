@@ -757,7 +757,7 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
           : playbackRateRef.current;
       const preservedPlaying = outgoingHasMedia && outgoing ? !outgoing.paused : isPlayingRef.current;
 
-      // Persist user's preferred format to their profile (Firestore or guest storage)
+      // Persist user's preferred format to their profile (Supabase or guest storage)
       void setPreferredFormat(nextFormat);
 
       if (nextFormat === 'video') {
@@ -1203,7 +1203,7 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
         const d = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : durationRef.current;
         setCurrentTime(t);
 
-        // Save resume progress to Firestore listeningHistory every ~10 seconds
+        // Save resume progress to Supabase listening_history every ~10 seconds
         if (Math.abs(t - lastSavedSecRef.current) >= 10) {
           lastSavedSecRef.current = t;
           persistProgress(t, d, false);

@@ -9,7 +9,7 @@ import type {
 
 /**
  * Direct MediaProvider adapter (registered under legacy key `'demo'` for
- * backwards compatibility with existing Firestore documents).
+ * backwards compatibility with existing Supabase episode records).
  *
  * Supports all web audio formats (MP3, M4A, AAC, WAV, OGG, OPUS, FLAC, WebM, etc.)
  * and all web video formats (MP4, WebM, MOV, MKV, M4V, OGV, 3GP, AVI) via our

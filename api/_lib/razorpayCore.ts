@@ -190,7 +190,7 @@ export async function createRazorpayOrder(
     throw new RazorpayApiError(
       'razorpay_not_configured',
       503,
-      'Razorpay is not configured on this server. Add RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in Vercel Project Settings -> Environment Variables (Production) and redeploy.'
+      'Razorpay is not configured on this server. Set RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in your server environment variables and redeploy.'
     );
   }
 
@@ -291,7 +291,7 @@ export async function verifyRazorpayPaymentSignature(
     throw new RazorpayApiError(
       'razorpay_not_configured',
       503,
-      'Razorpay is not configured on this server. Add RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in Vercel Project Settings -> Environment Variables (Production) and redeploy.'
+      'Razorpay is not configured on this server. Set RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in your server environment variables and redeploy.'
     );
   }
 

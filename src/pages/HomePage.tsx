@@ -211,11 +211,12 @@ export const HomePage: React.FC = () => {
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 sm:py-8 space-y-12 sm:space-y-14">
-      {/* Cloud catalog fallback notice with Retry action */}
+      {/* Live catalog error notice with Retry action */}
       {catalogError && (
         <div
-          role="status"
-          className="rounded-xl bg-[#141418] border border-[#E5A93C]/35 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-[#D6D2C9]"
+          role="alert"
+          data-testid="home-catalog-error"
+          className="rounded-xl bg-[#141418] border border-red-400/40 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-[#F5F3EE]"
         >
           <span>{catalogError}</span>
           <button
@@ -332,25 +333,53 @@ export const HomePage: React.FC = () => {
         </section>
       )}
 
-      {/* Clean Publish-Ready Empty State when Live Firestore Catalog has 0 Published Stories */}
+      {/* Clean Empty or Error State when Live Catalog has 0 Published Stories */}
       {!catalogLoading && stories.length === 0 && (
         <section
           data-testid="home-empty-catalog"
           className="rounded-2xl bg-[var(--bg-surface,#141418)] border border-white/[0.08] p-6 sm:p-10 text-center space-y-4"
         >
-          <p className="text-xs uppercase tracking-[0.18em] text-[var(--accent-gold,#E5A93C)] font-medium">
-            {lang === 'hi' ? 'लाइव कैटलॉग तैयार है' : 'Live Catalog Ready'}
-          </p>
-          <h2 className="font-display text-2xl sm:text-3xl font-semibold text-[#F5F3EE]">
-            {lang === 'hi'
-              ? 'नई मूल कहानियाँ जल्द प्रकाशित हो रही हैं'
-              : 'Original Stories Launching Soon'}
-          </h2>
-          <p className="text-sm text-[#A39E93] max-w-xl mx-auto leading-relaxed">
-            {lang === 'hi'
-              ? 'कैटलॉग अभी तैयार है। जैसे ही क्रिएटर्स अपनी कहानियाँ प्रकाशित करेंगे, वे यहाँ तुरंत दिखाई देंगी।'
-              : 'Stories published by creators will appear here immediately.'}
-          </p>
+          {catalogError ? (
+            <>
+              <p className="text-xs uppercase tracking-[0.18em] text-red-300 font-medium">
+                {lang === 'hi' ? 'कैटलॉग लोड नहीं हो सका' : 'Catalog Unavailable'}
+              </p>
+              <h2 className="font-display text-2xl sm:text-3xl font-semibold text-[#F5F3EE]">
+                {lang === 'hi'
+                  ? 'अभी कहानियाँ लोड करने में समस्या आ रही है'
+                  : 'Could Not Load Stories Right Now'}
+              </h2>
+              <p className="text-sm text-[#A39E93] max-w-xl mx-auto leading-relaxed">
+                {catalogError}
+              </p>
+              <div className="pt-2">
+                <button
+                  type="button"
+                  onClick={() => void refreshCatalog()}
+                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-[var(--accent-gold,#E5A93C)] text-[#0B0B0E] text-sm font-semibold hover:bg-[var(--accent-gold-hover,#F3C669)] transition-colors inline-flex items-center gap-2"
+                >
+                  <RefreshCw className="w-4 h-4" aria-hidden="true" />
+                  {t('common.refresh')}
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <p className="text-xs uppercase tracking-[0.18em] text-[var(--accent-gold,#E5A93C)] font-medium">
+                {lang === 'hi' ? 'लाइव कैटलॉग तैयार है' : 'Live Catalog Ready'}
+              </p>
+              <h2 className="font-display text-2xl sm:text-3xl font-semibold text-[#F5F3EE]">
+                {lang === 'hi'
+                  ? 'नई मूल कहानियाँ जल्द प्रकाशित हो रही हैं'
+                  : 'Original Stories Launching Soon'}
+              </h2>
+              <p className="text-sm text-[#A39E93] max-w-xl mx-auto leading-relaxed">
+                {lang === 'hi'
+                  ? 'कैटलॉग अभी तैयार है। जैसे ही क्रिएटर्स अपनी कहानियाँ प्रकाशित करेंगे, वे यहाँ तुरंत दिखाई देंगी।'
+                  : 'Stories published by creators will appear here immediately.'}
+              </p>
+            </>
+          )}
           {(role === 'admin' || role === 'creator') && (
             <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
               {role === 'admin' && (

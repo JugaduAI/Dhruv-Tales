@@ -1,3 +1,8 @@
+/**
+ * Development-only mock catalog fixture.
+ * Do NOT import this module into live runtime services (catalogService, pages, or API handlers).
+ * Empty live databases must render real empty states; failures must render error states with Retry.
+ */
 import type { Category, Creator, Episode, Story } from '../../types';
 import { DEFAULT_CATEGORIES } from './defaultCategories';
 

@@ -55,7 +55,7 @@ export function hasRouteAccess(
 }
 
 /**
- * Enforces ownership on client side (mirrored strictly in firestore.rules).
+ * Enforces ownership on client side (mirrored strictly in Supabase RLS policies).
  */
 export function canManageStory(profile: UserProfile | null, story: Story): boolean {
   if (!profile || profile.isDisabled || profile.banned) return false;

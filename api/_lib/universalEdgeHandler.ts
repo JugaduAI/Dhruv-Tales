@@ -1,12 +1,29 @@
+import type {
+  AnalyticsDateRangePreset,
+  AnalyticsTimeGranularity,
+  Category,
+  CoinTransaction,
+  CoinWallet,
+  Creator,
+  Episode,
+  ListeningHistoryEntry,
+  SessionLogEntry,
+  Story,
+  UserProfile,
+} from '../../src/types/index.js';
 import {
   getDefaultMimeTypeForFormat,
   isValidId,
   isValidUuid,
+  mapCategoryRow,
   mapCoinPackageRow,
+  mapCreatorRow,
   mapDailyUnlockRow,
   mapEconomySettingsRow,
   mapEpisodeRow,
+  mapListeningHistoryRow,
   mapProfileRow,
+  mapSessionLogRow,
   mapStoryRow,
   mapTransactionRow,
   mapUnlockRow,
@@ -14,6 +31,21 @@ import {
   sanitizeDeviceInfo,
   type DbRow,
 } from './dbMappers.js';
+import {
+  canActorRunCmsAction,
+  CMS_UUID_REGEX,
+  isValidCmsRecordId,
+  sanitizeCreatorPayload,
+  sanitizeEpisodePayload,
+  sanitizePublicErrorMessage,
+  sanitizeStoryPayload,
+  sanitizeUserProfileAdminUpdatePayload,
+} from './adminCmsCore.js';
+import {
+  computeAdminAnalyticsReport,
+  computePerUserAnalytics,
+  resolveDateRangeBounds,
+} from './analyticsEngine.js';
 import {
   validatePriceChangePermission,
 } from './coinEngine.js';
@@ -880,9 +912,7 @@ async function handleVerifyPayment(
           (rpcPayload && typeof rpcPayload.message === 'string' && rpcPayload.message) ||
           (rpcPayload && typeof rpcPayload.error === 'string' && rpcPayload.error) ||
           `HTTP ${rpcResp.status}`;
-        const missingFn =
-          rawErr.toLowerCase().includes('could not find the function') ||
-          rawErr.toLowerCase().includes('does not exist');
+        console.error('[verify-payment] Star credit RPC failed:', verification.payment_id, rawErr);
         return jsonResponse(
           {
             verified: true,
@@ -890,9 +920,7 @@ async function handleVerifyPayment(
             order_id: verification.order_id,
             payment_id: verification.payment_id,
             code: 'credit_failed',
-            error: missingFn
-              ? `Payment ${verification.payment_id} was verified, but Supabase function public.credit_stars is missing. Run supabase/schema.sql in Supabase SQL Editor and contact support with payment ID ${verification.payment_id}.`
-              : `Payment ${verification.payment_id} was verified, but crediting Stars failed (${rawErr}). Contact support with payment ID ${verification.payment_id}.`,
+            error: `Payment ${verification.payment_id} was verified, but crediting Stars could not be completed automatically. Please contact support with payment ID ${verification.payment_id}.`,
           },
           500,
           cors
@@ -2186,8 +2214,9 @@ async function handleCoinsAdminAdjustEdge(
 
     if (!rpcRes.ok) {
       const errText = await rpcRes.text();
+      console.error('[coins/admin-adjust] RPC failed:', rpcRes.status, errText);
       return jsonResponse(
-        { code: 'rpc_error', error: errText || 'Unable to adjust user Star wallet.' },
+        { code: 'rpc_error', error: 'Unable to adjust user Star wallet.' },
         500,
         cors
       );
@@ -2709,6 +2738,519 @@ async function handleAdminCmsEdge(
   const nowIso = new Date().toISOString();
 
   try {
+    const roleDirRes = await fetch(
+      `${admin.supabaseUrl}/rest/v1/site_settings?id=eq.main&select=branding&limit=1`,
+      { headers: supabaseServiceHeaders(admin.serviceRoleKey) }
+    );
+    let actorRoleDirectory: Record<string, unknown> | null = null;
+    if (roleDirRes.ok) {
+      const rows = (await roleDirRes.json()) as Array<{ branding?: Record<string, unknown> }>;
+      const branding = rows[0]?.branding;
+      if (branding?.roleDirectory && typeof branding.roleDirectory === 'object') {
+        actorRoleDirectory = branding.roleDirectory as Record<string, unknown>;
+      }
+    }
+    const actorTier = resolveServerRoleTier({
+      uid: admin.uid,
+      dbRole: admin.profile.role,
+      roleDirectory: actorRoleDirectory,
+    });
+    if (!canActorRunCmsAction(action, actorTier)) {
+      return jsonResponse(
+        {
+          code: 'forbidden_tier',
+          error: 'Only Chief (Owner) can run permanent deletes or platform reset actions.',
+        },
+        403,
+        cors
+      );
+    }
+
+    const syncStoryEpisodeCountEdge = async (storyId: string): Promise<void> => {
+      const countRes = await fetch(
+        `${admin.supabaseUrl}/rest/v1/episodes?story_id=eq.${encodeURIComponent(storyId)}&is_deleted=eq.false&select=id`,
+        { headers: supabaseServiceHeaders(admin.serviceRoleKey) }
+      );
+      if (!countRes.ok) return;
+      const rows = (await countRes.json()) as unknown[];
+      const epCount = Array.isArray(rows) ? rows.length : 0;
+      await fetch(`${admin.supabaseUrl}/rest/v1/stories?id=eq.${encodeURIComponent(storyId)}`, {
+        method: 'PATCH',
+        headers: supabaseServiceHeaders(admin.serviceRoleKey, {
+          'Content-Type': 'application/json',
+          Prefer: 'return=minimal',
+        }),
+        body: JSON.stringify({ episode_count: epCount, updated_at: nowIso }),
+      });
+    };
+
+    if (action === 'story_create' || action === 'story_update') {
+      const isEdit = action === 'story_update';
+      const parsed = sanitizeStoryPayload(payload, { isEdit, actorUid: admin.uid, nowIso });
+      if (!parsed.ok) {
+        return jsonResponse({ code: parsed.code, error: parsed.error }, 400, cors);
+      }
+      const res = await fetch(
+        isEdit
+          ? `${admin.supabaseUrl}/rest/v1/stories?id=eq.${encodeURIComponent(parsed.id)}`
+          : `${admin.supabaseUrl}/rest/v1/stories`,
+        {
+          method: isEdit ? 'PATCH' : 'POST',
+          headers: supabaseServiceHeaders(admin.serviceRoleKey, {
+            'Content-Type': 'application/json',
+            Prefer: 'return=minimal',
+          }),
+          body: JSON.stringify(parsed.row),
+        }
+      );
+      if (!res.ok) {
+        console.error('[admin/cms] Story save failed:', res.status, await res.text());
+        return jsonResponse({ code: 'db_error', error: 'Unable to save story right now.' }, 500, cors);
+      }
+      await writeEdgeAuditLog(admin.supabaseUrl, admin.serviceRoleKey, {
+        adminId: admin.uid,
+        adminEmail: admin.email,
+        action: isEdit ? 'story_update' : 'story_create',
+        target: 'stories',
+        targetId: parsed.id,
+        summary: `${isEdit ? 'Updated' : 'Created'} story "${parsed.title}" (${parsed.visibility})`,
+      });
+      return jsonResponse({ ok: true, id: parsed.id }, 200, cors);
+    }
+
+    if (
+      action === 'story_soft_delete' ||
+      action === 'story_restore' ||
+      action === 'story_hard_delete'
+    ) {
+      const id = String(payload.id ?? '').trim();
+      const title = String(payload.title ?? id).trim().slice(0, 140);
+      if (!isValidCmsRecordId(id)) {
+        return jsonResponse({ code: 'invalid_id', error: 'Invalid story ID.' }, 400, cors);
+      }
+      const encId = encodeURIComponent(id);
+
+      if (action === 'story_soft_delete') {
+        await fetch(`${admin.supabaseUrl}/rest/v1/stories?id=eq.${encId}`, {
+          method: 'PATCH',
+          headers: supabaseServiceHeaders(admin.serviceRoleKey, {
+            'Content-Type': 'application/json',
+            Prefer: 'return=minimal',
+          }),
+          body: JSON.stringify({
+            is_deleted: true,
+            visibility: 'archived',
+            deleted_at: nowIso,
+            deleted_by_uid: admin.uid,
+            updated_at: nowIso,
+          }),
+        });
+        await fetch(`${admin.supabaseUrl}/rest/v1/episodes?story_id=eq.${encId}`, {
+          method: 'PATCH',
+          headers: supabaseServiceHeaders(admin.serviceRoleKey, {
+            'Content-Type': 'application/json',
+            Prefer: 'return=minimal',
+          }),
+          body: JSON.stringify({
+            is_deleted: true,
+            deleted_at: nowIso,
+            deleted_by_uid: admin.uid,
+          }),
+        });
+        await writeEdgeAuditLog(admin.supabaseUrl, admin.serviceRoleKey, {
+          adminId: admin.uid,
+          adminEmail: admin.email,
+          action: 'story_soft_delete',
+          target: 'stories',
+          targetId: id,
+          summary: `Moved story "${title}" to Trash (restorable)`,
+        });
+        return jsonResponse({ ok: true, id }, 200, cors);
+      }
+
+      if (action === 'story_restore') {
+        await fetch(`${admin.supabaseUrl}/rest/v1/stories?id=eq.${encId}`, {
+          method: 'PATCH',
+          headers: supabaseServiceHeaders(admin.serviceRoleKey, {
+            'Content-Type': 'application/json',
+            Prefer: 'return=minimal',
+          }),
+          body: JSON.stringify({
+            is_deleted: false,
+            visibility: 'draft',
+            deleted_at: null,
+            deleted_by_uid: null,
+            updated_at: nowIso,
+          }),
+        });
+        await fetch(`${admin.supabaseUrl}/rest/v1/episodes?story_id=eq.${encId}`, {
+          method: 'PATCH',
+          headers: supabaseServiceHeaders(admin.serviceRoleKey, {
+            'Content-Type': 'application/json',
+            Prefer: 'return=minimal',
+          }),
+          body: JSON.stringify({
+            is_deleted: false,
+            deleted_at: null,
+            deleted_by_uid: null,
+          }),
+        });
+        await writeEdgeAuditLog(admin.supabaseUrl, admin.serviceRoleKey, {
+          adminId: admin.uid,
+          adminEmail: admin.email,
+          action: 'story_restore',
+          target: 'stories',
+          targetId: id,
+          summary: `Restored story "${title}" from Trash as draft`,
+        });
+        return jsonResponse({ ok: true, id }, 200, cors);
+      }
+
+      await fetch(`${admin.supabaseUrl}/rest/v1/episodes?story_id=eq.${encId}`, {
+        method: 'DELETE',
+        headers: supabaseServiceHeaders(admin.serviceRoleKey),
+      });
+      await fetch(`${admin.supabaseUrl}/rest/v1/stories?id=eq.${encId}`, {
+        method: 'DELETE',
+        headers: supabaseServiceHeaders(admin.serviceRoleKey),
+      });
+      await writeEdgeAuditLog(admin.supabaseUrl, admin.serviceRoleKey, {
+        adminId: admin.uid,
+        adminEmail: admin.email,
+        action: 'story_delete',
+        target: 'stories',
+        targetId: id,
+        summary: `Permanently deleted story "${title}"`,
+      });
+      return jsonResponse({ ok: true, id }, 200, cors);
+    }
+
+    if (
+      action === 'episode_create' ||
+      action === 'episode_update' ||
+      action === 'episode_soft_delete' ||
+      action === 'episode_restore' ||
+      action === 'episode_hard_delete'
+    ) {
+      if (action === 'episode_create' || action === 'episode_update') {
+        const isEdit = action === 'episode_update';
+        const storyIdRaw = String(payload.storyId ?? '').trim();
+        let storyOwnerUid: string | null = null;
+        if (!isEdit && isValidCmsRecordId(storyIdRaw)) {
+          const stRes = await fetch(
+            `${admin.supabaseUrl}/rest/v1/stories?id=eq.${encodeURIComponent(storyIdRaw)}&select=creator_owner_uid&limit=1`,
+            { headers: supabaseServiceHeaders(admin.serviceRoleKey) }
+          );
+          if (stRes.ok) {
+            const stRows = (await stRes.json()) as Array<{ creator_owner_uid?: string }>;
+            storyOwnerUid =
+              typeof stRows[0]?.creator_owner_uid === 'string' ? stRows[0].creator_owner_uid : null;
+          }
+        }
+        const parsed = sanitizeEpisodePayload(payload, {
+          isEdit,
+          actorUid: admin.uid,
+          storyOwnerUid,
+          nowIso,
+        });
+        if (!parsed.ok) {
+          return jsonResponse({ code: parsed.code, error: parsed.error }, 400, cors);
+        }
+        const res = await fetch(
+          isEdit
+            ? `${admin.supabaseUrl}/rest/v1/episodes?id=eq.${encodeURIComponent(parsed.id)}`
+            : `${admin.supabaseUrl}/rest/v1/episodes`,
+          {
+            method: isEdit ? 'PATCH' : 'POST',
+            headers: supabaseServiceHeaders(admin.serviceRoleKey, {
+              'Content-Type': 'application/json',
+              Prefer: 'return=minimal',
+            }),
+            body: JSON.stringify(parsed.row),
+          }
+        );
+        if (!res.ok) {
+          console.error('[admin/cms] Episode save failed:', res.status, await res.text());
+          return jsonResponse(
+            { code: 'db_error', error: 'Unable to save episode right now.' },
+            500,
+            cors
+          );
+        }
+        if (!isEdit) {
+          await syncStoryEpisodeCountEdge(parsed.storyId);
+        }
+        await writeEdgeAuditLog(admin.supabaseUrl, admin.serviceRoleKey, {
+          adminId: admin.uid,
+          adminEmail: admin.email,
+          action: isEdit ? 'episode_update' : 'episode_create',
+          target: 'episodes',
+          targetId: parsed.id,
+          summary: `${isEdit ? 'Updated' : 'Created'} Episode ${parsed.episodeNumber} "${parsed.title}" (${parsed.priceStars} stars)`,
+        });
+        return jsonResponse({ ok: true, id: parsed.id }, 200, cors);
+      }
+
+      const id = String(payload.id ?? '').trim();
+      const title = String(payload.title ?? id).trim().slice(0, 160);
+      if (!isValidCmsRecordId(id)) {
+        return jsonResponse({ code: 'invalid_id', error: 'Invalid episode ID.' }, 400, cors);
+      }
+      const encId = encodeURIComponent(id);
+
+      const epLookupRes = await fetch(
+        `${admin.supabaseUrl}/rest/v1/episodes?id=eq.${encId}&select=story_id&limit=1`,
+        { headers: supabaseServiceHeaders(admin.serviceRoleKey) }
+      );
+      let linkedStoryId = '';
+      if (epLookupRes.ok) {
+        const epRows = (await epLookupRes.json()) as Array<{ story_id?: string }>;
+        linkedStoryId = typeof epRows[0]?.story_id === 'string' ? epRows[0].story_id : '';
+      }
+
+      if (action === 'episode_soft_delete') {
+        await fetch(`${admin.supabaseUrl}/rest/v1/episodes?id=eq.${encId}`, {
+          method: 'PATCH',
+          headers: supabaseServiceHeaders(admin.serviceRoleKey, {
+            'Content-Type': 'application/json',
+            Prefer: 'return=minimal',
+          }),
+          body: JSON.stringify({
+            is_deleted: true,
+            deleted_at: nowIso,
+            deleted_by_uid: admin.uid,
+          }),
+        });
+        if (linkedStoryId) await syncStoryEpisodeCountEdge(linkedStoryId);
+        await writeEdgeAuditLog(admin.supabaseUrl, admin.serviceRoleKey, {
+          adminId: admin.uid,
+          adminEmail: admin.email,
+          action: 'episode_soft_delete',
+          target: 'episodes',
+          targetId: id,
+          summary: `Moved episode "${title}" to Trash (restorable)`,
+        });
+        return jsonResponse({ ok: true, id }, 200, cors);
+      }
+
+      if (action === 'episode_restore') {
+        await fetch(`${admin.supabaseUrl}/rest/v1/episodes?id=eq.${encId}`, {
+          method: 'PATCH',
+          headers: supabaseServiceHeaders(admin.serviceRoleKey, {
+            'Content-Type': 'application/json',
+            Prefer: 'return=minimal',
+          }),
+          body: JSON.stringify({
+            is_deleted: false,
+            deleted_at: null,
+            deleted_by_uid: null,
+          }),
+        });
+        if (linkedStoryId) await syncStoryEpisodeCountEdge(linkedStoryId);
+        await writeEdgeAuditLog(admin.supabaseUrl, admin.serviceRoleKey, {
+          adminId: admin.uid,
+          adminEmail: admin.email,
+          action: 'episode_restore',
+          target: 'episodes',
+          targetId: id,
+          summary: `Restored episode "${title}" from Trash`,
+        });
+        return jsonResponse({ ok: true, id }, 200, cors);
+      }
+
+      await fetch(`${admin.supabaseUrl}/rest/v1/episodes?id=eq.${encId}`, {
+        method: 'DELETE',
+        headers: supabaseServiceHeaders(admin.serviceRoleKey),
+      });
+      if (linkedStoryId) await syncStoryEpisodeCountEdge(linkedStoryId);
+      await writeEdgeAuditLog(admin.supabaseUrl, admin.serviceRoleKey, {
+        adminId: admin.uid,
+        adminEmail: admin.email,
+        action: 'episode_delete',
+        target: 'episodes',
+        targetId: id,
+        summary: `Permanently deleted episode "${title}"`,
+      });
+      return jsonResponse({ ok: true, id }, 200, cors);
+    }
+
+    if (action === 'creator_create' || action === 'creator_update' || action === 'creator_delete') {
+      if (action === 'creator_delete') {
+        const id = String(payload.id ?? '').trim();
+        const name = String(payload.name ?? id).trim().slice(0, 100);
+        if (!isValidCmsRecordId(id)) {
+          return jsonResponse({ code: 'invalid_id', error: 'Invalid creator ID.' }, 400, cors);
+        }
+        const encId = encodeURIComponent(id);
+        const existingRes = await fetch(
+          `${admin.supabaseUrl}/rest/v1/creators?id=eq.${encId}&select=owner_uid&limit=1`,
+          { headers: supabaseServiceHeaders(admin.serviceRoleKey) }
+        );
+        let ownerUid = '';
+        if (existingRes.ok) {
+          const rows = (await existingRes.json()) as Array<{ owner_uid?: string }>;
+          ownerUid = typeof rows[0]?.owner_uid === 'string' ? rows[0].owner_uid.trim() : '';
+        }
+
+        const delRes = await fetch(`${admin.supabaseUrl}/rest/v1/creators?id=eq.${encId}`, {
+          method: 'DELETE',
+          headers: supabaseServiceHeaders(admin.serviceRoleKey),
+        });
+        if (!delRes.ok) {
+          console.error('[admin/cms] Creator delete failed:', delRes.status, await delRes.text());
+          return jsonResponse(
+            { code: 'db_error', error: 'Unable to delete creator profile right now.' },
+            500,
+            cors
+          );
+        }
+
+        let demotedOwner = false;
+        if (ownerUid && CMS_UUID_REGEX.test(ownerUid)) {
+          const encOwner = encodeURIComponent(ownerUid);
+          const remRes = await fetch(
+            `${admin.supabaseUrl}/rest/v1/creators?owner_uid=eq.${encOwner}&select=id`,
+            { headers: supabaseServiceHeaders(admin.serviceRoleKey) }
+          );
+          const remRows = remRes.ok ? ((await remRes.json()) as unknown[]) : [{}];
+          if (Array.isArray(remRows) && remRows.length === 0) {
+            const profRes = await fetch(
+              `${admin.supabaseUrl}/rest/v1/profiles?id=eq.${encOwner}&select=role&limit=1`,
+              { headers: supabaseServiceHeaders(admin.serviceRoleKey) }
+            );
+            const profRows = profRes.ok
+              ? ((await profRes.json()) as Array<{ role?: string }>)
+              : [];
+            if (profRows[0]?.role === 'creator') {
+              await fetch(
+                `${admin.supabaseUrl}/rest/v1/profiles?id=eq.${encOwner}&role=eq.creator`,
+                {
+                  method: 'PATCH',
+                  headers: supabaseServiceHeaders(admin.serviceRoleKey, {
+                    'Content-Type': 'application/json',
+                    Prefer: 'return=minimal',
+                  }),
+                  body: JSON.stringify({ role: 'listener', updated_at: nowIso }),
+                }
+              );
+
+              if (actorRoleDirectory && ownerUid in actorRoleDirectory) {
+                const stRes = await fetch(
+                  `${admin.supabaseUrl}/rest/v1/site_settings?id=eq.main&select=branding&limit=1`,
+                  { headers: supabaseServiceHeaders(admin.serviceRoleKey) }
+                );
+                if (stRes.ok) {
+                  const stRows = (await stRes.json()) as Array<{
+                    branding?: Record<string, unknown>;
+                  }>;
+                  const branding = stRows[0]?.branding;
+                  if (branding && typeof branding === 'object') {
+                    const nextDir = { ...actorRoleDirectory };
+                    delete nextDir[ownerUid];
+                    await fetch(`${admin.supabaseUrl}/rest/v1/site_settings?id=eq.main`, {
+                      method: 'PATCH',
+                      headers: supabaseServiceHeaders(admin.serviceRoleKey, {
+                        'Content-Type': 'application/json',
+                        Prefer: 'return=minimal',
+                      }),
+                      body: JSON.stringify({
+                        branding: { ...branding, roleDirectory: nextDir },
+                        updated_at: nowIso,
+                      }),
+                    });
+                  }
+                }
+              }
+              demotedOwner = true;
+            }
+          }
+        }
+
+        await writeEdgeAuditLog(admin.supabaseUrl, admin.serviceRoleKey, {
+          adminId: admin.uid,
+          adminEmail: admin.email,
+          action: 'creator_delete',
+          target: 'creators',
+          targetId: id,
+          summary: demotedOwner
+            ? `Deleted creator profile "${name}" (${id}) and revoked Studio access (demoted owner to Chaska)`
+            : `Deleted creator profile "${name}" (${id})`,
+        });
+        return jsonResponse({ ok: true, id, demotedOwner }, 200, cors);
+      }
+
+      const isEdit = action === 'creator_update';
+      const parsed = sanitizeCreatorPayload(payload, { isEdit, actorUid: admin.uid });
+      if (!parsed.ok) {
+        return jsonResponse({ code: parsed.code, error: parsed.error }, 400, cors);
+      }
+      const res = await fetch(
+        isEdit
+          ? `${admin.supabaseUrl}/rest/v1/creators?id=eq.${encodeURIComponent(parsed.id)}`
+          : `${admin.supabaseUrl}/rest/v1/creators`,
+        {
+          method: isEdit ? 'PATCH' : 'POST',
+          headers: supabaseServiceHeaders(admin.serviceRoleKey, {
+            'Content-Type': 'application/json',
+            Prefer: 'return=minimal',
+          }),
+          body: JSON.stringify(parsed.row),
+        }
+      );
+      if (!res.ok) {
+        console.error('[admin/cms] Creator save failed:', res.status, await res.text());
+        return jsonResponse(
+          { code: 'db_error', error: 'Unable to save creator profile right now.' },
+          500,
+          cors
+        );
+      }
+      await writeEdgeAuditLog(admin.supabaseUrl, admin.serviceRoleKey, {
+        adminId: admin.uid,
+        adminEmail: admin.email,
+        action: isEdit ? 'creator_update' : 'creator_create',
+        target: 'creators',
+        targetId: parsed.id,
+        summary: `${isEdit ? 'Updated' : 'Created'} creator "${parsed.name}" (${parsed.handle})`,
+      });
+      return jsonResponse({ ok: true, id: parsed.id }, 200, cors);
+    }
+
+    if (action === 'user_update') {
+      const parsed = sanitizeUserProfileAdminUpdatePayload(payload, { nowIso });
+      if (!parsed.ok) {
+        return jsonResponse({ code: parsed.code, error: parsed.error }, 400, cors);
+      }
+      const res = await fetch(
+        `${admin.supabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(parsed.targetUid)}`,
+        {
+          method: 'PATCH',
+          headers: supabaseServiceHeaders(admin.serviceRoleKey, {
+            'Content-Type': 'application/json',
+            Prefer: 'return=minimal',
+          }),
+          body: JSON.stringify(parsed.row),
+        }
+      );
+      if (!res.ok) {
+        console.error('[admin/cms] User profile update failed:', res.status, await res.text());
+        return jsonResponse(
+          { code: 'db_error', error: 'Unable to update user profile right now.' },
+          500,
+          cors
+        );
+      }
+      await writeEdgeAuditLog(admin.supabaseUrl, admin.serviceRoleKey, {
+        adminId: admin.uid,
+        adminEmail: admin.email,
+        action: 'user_profile_admin_update',
+        target: 'profiles',
+        targetId: parsed.targetUid,
+        summary: `Updated user profile (${parsed.targetUid}) displayName to "${parsed.displayName}"`,
+      });
+      return jsonResponse({ ok: true, uid: parsed.targetUid }, 200, cors);
+    }
+
     if (action === 'audit_logs_clear') {
       const phrase = typeof payload.confirmPhrase === 'string' ? payload.confirmPhrase : '';
       if (!validateResetConfirmation('audit_logs_clear', phrase)) {
@@ -2886,20 +3428,250 @@ async function handleAdminCmsEdge(
       );
     }
 
-    // All other CMS actions (stories, episodes, creators, user_update) gracefully signal
-    // route_not_supported so the client's authenticated Supabase RLS path executes directly.
     return jsonResponse(
-      { code: 'route_not_supported', error: `CMS action "${action}" uses direct Supabase RLS.` },
-      501,
+      { code: 'unknown_action', error: `Unsupported CMS action "${action}".` },
+      400,
       cors
     );
-  } catch {
+  } catch (err) {
+    console.error('[admin/cms] Unexpected error:', err);
     return jsonResponse(
       { code: 'internal_error', error: 'Unable to complete admin CMS operation right now.' },
       500,
       cors
     );
   }
+}
+
+const ANALYTICS_MAX_SCAN_ROWS = 10000;
+
+async function fetchRestRowsEdge(
+  supabaseUrl: string,
+  serviceRoleKey: string,
+  pathWithQuery: string
+): Promise<DbRow[]> {
+  const res = await fetch(`${supabaseUrl}/rest/v1/${pathWithQuery}`, {
+    headers: supabaseServiceHeaders(serviceRoleKey),
+  });
+  if (!res.ok) {
+    throw new Error(`Supabase query failed (${res.status})`);
+  }
+  const data = (await res.json()) as unknown;
+  return Array.isArray(data) ? (data as DbRow[]) : [];
+}
+
+async function handleAdminAnalyticsEdge(
+  request: Request,
+  url: URL,
+  env: UniversalEdgeEnv,
+  cors: Record<string, string>
+): Promise<Response> {
+  if (request.method !== 'GET') {
+    return jsonResponse(
+      { code: 'method_not_allowed', error: 'Use GET /api/admin/analytics.' },
+      405,
+      { ...cors, Allow: 'GET' }
+    );
+  }
+
+  const admin = await requireEdgeAdmin(request, env, cors);
+  if (!admin.ok) return admin.response;
+
+  const rawRange = (url.searchParams.get('range') ?? '').trim();
+  const preset: AnalyticsDateRangePreset =
+    rawRange === '7d' ||
+    rawRange === '30d' ||
+    rawRange === '90d' ||
+    rawRange === 'all' ||
+    rawRange === 'custom'
+      ? rawRange
+      : '30d';
+
+  const rawGranularity = (url.searchParams.get('granularity') ?? '').trim();
+  const granularity: AnalyticsTimeGranularity =
+    rawGranularity === 'daily' || rawGranularity === 'weekly' || rawGranularity === 'monthly'
+      ? rawGranularity
+      : preset === '90d' || preset === 'all'
+        ? 'weekly'
+        : 'daily';
+
+  const fromParam = (url.searchParams.get('from') ?? '').trim();
+  const toParam = (url.searchParams.get('to') ?? '').trim();
+  const customStartMs = fromParam ? Date.parse(fromParam) : null;
+  const customEndMs = toParam ? Date.parse(`${toParam}T23:59:59.999Z`) : null;
+  const nowMs = Date.now();
+  const { startMs, endMs } = resolveDateRangeBounds(preset, nowMs, customStartMs, customEndMs);
+
+  const userIdParam = (url.searchParams.get('userId') ?? '').trim();
+
+  try {
+    if (userIdParam) {
+      if (!isValidUuid(userIdParam)) {
+        return jsonResponse({ code: 'invalid_user', error: 'Provide a valid userId.' }, 400, cors);
+      }
+      const encUid = encodeURIComponent(userIdParam);
+      const [
+        profileRows,
+        sessionRows,
+        walletRows,
+        storyRows,
+        episodeRows,
+        txRows,
+        histRows,
+        sessLogRows,
+      ] = await Promise.all([
+        fetchRestRowsEdge(
+          admin.supabaseUrl,
+          admin.serviceRoleKey,
+          `profiles?id=eq.${encUid}&select=*&limit=1`
+        ),
+        fetchRestRowsEdge(
+          admin.supabaseUrl,
+          admin.serviceRoleKey,
+          `sessions?user_id=eq.${encUid}&select=*&limit=1`
+        ),
+        fetchRestRowsEdge(
+          admin.supabaseUrl,
+          admin.serviceRoleKey,
+          `wallets?user_id=eq.${encUid}&select=*&limit=1`
+        ),
+        fetchRestRowsEdge(admin.supabaseUrl, admin.serviceRoleKey, 'stories?select=*'),
+        fetchRestRowsEdge(admin.supabaseUrl, admin.serviceRoleKey, 'episodes?select=*'),
+        fetchRestRowsEdge(
+          admin.supabaseUrl,
+          admin.serviceRoleKey,
+          `transactions?user_id=eq.${encUid}&select=*&order=created_at.desc&limit=3000`
+        ),
+        fetchRestRowsEdge(
+          admin.supabaseUrl,
+          admin.serviceRoleKey,
+          `listening_history?user_id=eq.${encUid}&select=*&order=updated_at.desc&limit=3000`
+        ),
+        fetchRestRowsEdge(
+          admin.supabaseUrl,
+          admin.serviceRoleKey,
+          `session_logs?user_id=eq.${encUid}&select=*&order=created_at.desc&limit=500`
+        ),
+      ]);
+
+      if (profileRows.length === 0) {
+        return jsonResponse({ code: 'user_not_found', error: 'User profile not found.' }, 404, cors);
+      }
+
+      const user = mapProfileRow(profileRows[0], sessionRows[0] ?? null);
+      const wallet = mapWalletRow(userIdParam, walletRows[0] ?? null);
+      const detail = computePerUserAnalytics({
+        user,
+        wallet,
+        transactions: txRows.map(mapTransactionRow),
+        history: histRows.map(mapListeningHistoryRow),
+        sessions: sessLogRows.map(mapSessionLogRow) as SessionLogEntry[],
+        stories: storyRows.map(mapStoryRow),
+        episodes: episodeRows.map(mapEpisodeRow),
+        startMs,
+        endMs,
+      });
+
+      return jsonResponse({ ok: true, userDetail: detail }, 200, cors);
+    }
+
+    const txFilters = ['select=*', 'order=created_at.desc', `limit=${ANALYTICS_MAX_SCAN_ROWS}`];
+    const histFilters = ['select=*', 'order=updated_at.desc', `limit=${ANALYTICS_MAX_SCAN_ROWS}`];
+    if (startMs !== null) {
+      const startIso = encodeURIComponent(new Date(startMs).toISOString());
+      txFilters.push(`created_at=gte.${startIso}`);
+      histFilters.push(`updated_at=gte.${startIso}`);
+    }
+    if (endMs !== null) {
+      const endIso = encodeURIComponent(new Date(endMs).toISOString());
+      txFilters.push(`created_at=lte.${endIso}`);
+      histFilters.push(`updated_at=lte.${endIso}`);
+    }
+
+    const [
+      txRows,
+      histRows,
+      walletRows,
+      profileRows,
+      sessionRows,
+      storyRows,
+      episodeRows,
+      creatorRows,
+      categoryRows,
+    ] = await Promise.all([
+      fetchRestRowsEdge(admin.supabaseUrl, admin.serviceRoleKey, `transactions?${txFilters.join('&')}`),
+      fetchRestRowsEdge(admin.supabaseUrl, admin.serviceRoleKey, `listening_history?${histFilters.join('&')}`),
+      fetchRestRowsEdge(admin.supabaseUrl, admin.serviceRoleKey, 'wallets?select=*'),
+      fetchRestRowsEdge(admin.supabaseUrl, admin.serviceRoleKey, 'profiles?select=*'),
+      fetchRestRowsEdge(admin.supabaseUrl, admin.serviceRoleKey, 'sessions?select=*'),
+      fetchRestRowsEdge(admin.supabaseUrl, admin.serviceRoleKey, 'stories?select=*'),
+      fetchRestRowsEdge(admin.supabaseUrl, admin.serviceRoleKey, 'episodes?select=*'),
+      fetchRestRowsEdge(admin.supabaseUrl, admin.serviceRoleKey, 'creators?select=*'),
+      fetchRestRowsEdge(admin.supabaseUrl, admin.serviceRoleKey, 'categories?select=*'),
+    ]);
+
+    const sessionsByUser = new Map<string, DbRow>();
+    for (const s of sessionRows) {
+      if (typeof s.user_id === 'string') sessionsByUser.set(s.user_id, s);
+    }
+
+    const transactions: CoinTransaction[] = txRows.map(mapTransactionRow);
+    const history: ListeningHistoryEntry[] = histRows.map(mapListeningHistoryRow);
+    const wallets: CoinWallet[] = walletRows.map((row) =>
+      mapWalletRow(String(row.user_id ?? ''), row)
+    );
+    const users: UserProfile[] = profileRows.map((row) =>
+      mapProfileRow(row, sessionsByUser.get(String(row.id ?? '')) ?? null)
+    );
+    const stories: Story[] = storyRows.map(mapStoryRow);
+    const episodes: Episode[] = episodeRows.map(mapEpisodeRow);
+    const creators: Creator[] = creatorRows.map(mapCreatorRow);
+    const categories: Category[] = categoryRows.map(mapCategoryRow);
+
+    const report = computeAdminAnalyticsReport({
+      source: 'server',
+      transactions,
+      history,
+      wallets,
+      users,
+      stories,
+      episodes,
+      creators,
+      categories,
+      preset,
+      granularity,
+      customStartMs: startMs,
+      customEndMs: endMs,
+      nowMs,
+      pagination: {
+        transactionsScanned: transactions.length,
+        historyScanned: history.length,
+        truncated:
+          transactions.length >= ANALYTICS_MAX_SCAN_ROWS ||
+          history.length >= ANALYTICS_MAX_SCAN_ROWS,
+      },
+    });
+
+    return jsonResponse({ ok: true, report }, 200, cors);
+  } catch (err) {
+    console.error('[admin/analytics] Unexpected error:', err);
+    return jsonResponse(
+      { code: 'internal_error', error: 'Unable to compute analytics right now.' },
+      500,
+      cors
+    );
+  }
+}
+
+function handleCoinsPurchaseDisabledEdge(cors: Record<string, string>): Response {
+  return jsonResponse(
+    {
+      code: 'demo_payments_disabled',
+      error: 'Demo purchases are disabled. Please complete payment via Razorpay Checkout.',
+    },
+    410,
+    cors
+  );
 }
 
 async function handleTranslateEdge(
@@ -2952,10 +3724,11 @@ async function handleTranslateEdge(
       cors
     );
   } catch (err) {
+    console.error('[translate] Translation error:', err);
     return jsonResponse(
       {
         code: 'translation_failed',
-        error: err instanceof Error ? err.message : 'Unable to translate text right now.',
+        error: sanitizePublicErrorMessage(err, 'Unable to translate text right now.'),
       },
       502,
       cors
@@ -3037,10 +3810,11 @@ async function handleMediaUploadCoverEdge(
       cors
     );
   } catch (err) {
+    console.error('[media/upload-cover] Upload error:', err);
     return jsonResponse(
       {
         code: 'upload_failed',
-        error: err instanceof Error ? err.message : 'Could not upload cover image.',
+        error: sanitizePublicErrorMessage(err, 'Could not upload cover image.'),
       },
       502,
       cors
@@ -3098,6 +3872,9 @@ export async function handleUniversalEdgeApiRequest(
   if (path === '/api/coins/pricing') {
     return handleCoinsPricingEdge(request, env, cors);
   }
+  if (path === '/api/coins/purchase') {
+    return handleCoinsPurchaseDisabledEdge(cors);
+  }
   if (path === '/api/session/register') {
     return handleSessionRegisterEdge(request, env, cors);
   }
@@ -3112,6 +3889,9 @@ export async function handleUniversalEdgeApiRequest(
   }
   if (path === '/api/session/admin') {
     return handleSessionAdminEdge(request, env, cors);
+  }
+  if (path === '/api/admin/analytics') {
+    return handleAdminAnalyticsEdge(request, url, env, cors);
   }
   if (path === '/api/admin/cms') {
     return handleAdminCmsEdge(request, env, cors);

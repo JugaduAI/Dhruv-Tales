@@ -95,16 +95,23 @@ export async function fetchAdminAnalyticsReport(
   if (params.from) qs.set('from', params.from);
   if (params.to) qs.set('to', params.to);
 
-  const apiRes = await fetchApiJson<AdminAnalyticsReport & { ok?: boolean }>(
-    `/api/admin/analytics?${qs.toString()}`,
-    { method: 'GET' }
-  );
+  const apiRes = await fetchApiJson<{
+    ok?: boolean;
+    report?: AdminAnalyticsReport;
+    kpis?: AdminAnalyticsReport['kpis'];
+    error?: string;
+  }>(`/api/admin/analytics?${qs.toString()}`, { method: 'GET' });
 
-  if (apiRes.ok && apiRes.data && apiRes.data.kpis) {
-    return apiRes.data;
+  if (apiRes.ok && apiRes.data) {
+    if (apiRes.data.report?.kpis) return apiRes.data.report;
+    if (apiRes.data.kpis) return apiRes.data as unknown as AdminAnalyticsReport;
   }
 
-  // Client-side RLS fallback when backend server is not reachable
+  if (!apiRes.ok && !apiRes.unreachable) {
+    throw new Error(apiRes.error || 'Unable to load admin analytics report.');
+  }
+
+  // Client-side RLS fallback only when backend server is unreachable
   const nowMs = Date.now();
   const customStartMs = params.from ? Date.parse(params.from) : null;
   const customEndMs = params.to ? Date.parse(`${params.to}T23:59:59.999Z`) : null;
@@ -172,14 +179,22 @@ export async function fetchPerUserAnalyticsDetail(
   if (params.from) qs.set('from', params.from);
   if (params.to) qs.set('to', params.to);
 
-  const apiRes = await fetchApiJson<PerUserAnalyticsDetail & { detail?: PerUserAnalyticsDetail }>(
-    `/api/admin/analytics?${qs.toString()}`,
-    { method: 'GET' }
-  );
+  const apiRes = await fetchApiJson<{
+    ok?: boolean;
+    userDetail?: PerUserAnalyticsDetail;
+    detail?: PerUserAnalyticsDetail;
+    uid?: string;
+    error?: string;
+  }>(`/api/admin/analytics?${qs.toString()}`, { method: 'GET' });
 
   if (apiRes.ok && apiRes.data) {
+    if (apiRes.data.userDetail) return apiRes.data.userDetail;
     if (apiRes.data.detail) return apiRes.data.detail;
-    if (apiRes.data.uid) return apiRes.data;
+    if (apiRes.data.uid) return apiRes.data as unknown as PerUserAnalyticsDetail;
+  }
+
+  if (!apiRes.ok && !apiRes.unreachable) {
+    throw new Error(apiRes.error || 'Unable to load user analytics detail.');
   }
 
   const targetUser = fallbackCtx.users.find((u) => u.uid === uid);
@@ -424,7 +439,7 @@ export async function adminSaveStoryCms(
         cover_url: payload.coverUrl?.trim() || null,
         backdrop_url: payload.backdropUrl?.trim() || null,
         cover_theme: payload.coverTheme,
-        rating: 4.8,
+        rating: 0,
         total_plays: 0,
         episode_count: 0,
         visibility: payload.visibility,

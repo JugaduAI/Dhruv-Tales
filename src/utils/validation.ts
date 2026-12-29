@@ -1,7 +1,7 @@
 /**
  * Input validation, safe URL scheme sanitization, and user-facing error redaction.
  * Ensures untrusted URLs (coverUrl, sampleLink, external media) cannot inject
- * javascript:, vbscript:, or data: schemes, and prevents internal Firestore JSON
+ * javascript:, vbscript:, or data: schemes, and prevents internal database/API JSON
  * diagnostic payloads (UIDs, emails, paths) from leaking into end-user alerts.
  */
 

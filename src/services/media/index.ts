@@ -1,15 +1,11 @@
 import type { Episode, MediaProviderType, MediaRef, UserProfile } from '../../types';
 import { DemoMediaProvider } from './DemoMediaProvider';
-import { GcsProvider } from './GcsProvider';
 import type { MediaProvider } from './MediaProvider';
 import { invalidatePlaybackUrlCache, S3MediaProvider } from './S3MediaProvider';
 import { UnavailableMediaProvider } from './UnavailableMediaProvider';
-import { YouTubeProvider } from './YouTubeProvider';
 
 const providerRegistry: Record<MediaProviderType, MediaProvider> = {
   demo: new DemoMediaProvider(),
-  youtube: new YouTubeProvider(),
-  gcs: new GcsProvider(),
   s3: new S3MediaProvider(),
   unavailable: new UnavailableMediaProvider(),
 };

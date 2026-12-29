@@ -115,7 +115,7 @@ function parseCookies(cookieHeader: string | undefined): Record<string, string> 
 
 class PayloadTooLargeError extends Error {
   constructor() {
-    super('Request body exceeds the 1 MB limit.');
+    super('Request body exceeds the 4 MB limit.');
     this.name = 'PayloadTooLargeError';
   }
 }

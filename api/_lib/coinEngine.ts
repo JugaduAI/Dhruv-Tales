@@ -304,7 +304,7 @@ export interface PriceChangeCheckResult {
 }
 
 /**
- * Shared RBAC pricing rule enforced by both API routes and mirrored in `firestore.rules`:
+ * Shared RBAC pricing rule enforced by both API routes and mirrored in Supabase RLS policies:
  * - Creators set `priceCoins` ONCE at episode creation; after creation they CANNOT change it.
  * - Admins can change any episode's `priceCoins` or any story's `priceOverrideCoins` anytime.
  */

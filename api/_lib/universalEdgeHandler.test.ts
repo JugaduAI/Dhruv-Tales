@@ -779,3 +779,312 @@ test('edge /api/coins/ad-reward enforces auth, completion, daily cap, disabled s
     globalThis.fetch = origFetch;
   }
 });
+
+test('edge /api/coins/purchase stays disabled with 410 demo_payments_disabled', async () => {
+  const res = await handleUniversalEdgeApiRequest(
+    new Request('https://tales.example.com/api/coins/purchase', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ packageId: 'pack-100' }),
+    }),
+    {}
+  );
+  assert.ok(res);
+  assert.equal(res.status, 410);
+  const body = (await res.json()) as Record<string, unknown>;
+  assert.equal(body.code, 'demo_payments_disabled');
+});
+
+test('edge /api/admin/analytics enforces admin auth and returns platform report and per-user detail', async () => {
+  const origFetch = globalThis.fetch;
+  const adminUid = '55555555-5555-4555-8555-555555555555';
+  const listenerUid = '66666666-6666-4666-8666-666666666666';
+  const env: UniversalEdgeEnv = {
+    SUPABASE_URL: 'https://demo.supabase.co',
+    SUPABASE_SERVICE_ROLE_KEY: 'service-role-secret',
+  };
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const authHeader = new Headers(init?.headers).get('authorization') ?? '';
+    if (url.endsWith('/auth/v1/user')) {
+      if (authHeader.includes('admin-jwt')) {
+        return new Response(JSON.stringify({ id: adminUid, email: 'chief@example.com' }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ id: listenerUid, email: 'listener@example.com' }), { status: 200 });
+    }
+    if (url.includes(`/rest/v1/profiles?id=eq.${adminUid}`)) {
+      return new Response(
+        JSON.stringify([{ id: adminUid, email: 'chief@example.com', role: 'admin', banned: false, is_disabled: false }]),
+        { status: 200 }
+      );
+    }
+    if (url.includes(`/rest/v1/profiles?id=eq.${listenerUid}`)) {
+      return new Response(
+        JSON.stringify([{ id: listenerUid, email: 'listener@example.com', role: 'listener', banned: false, is_disabled: false }]),
+        { status: 200 }
+      );
+    }
+    if (url.includes('/rest/v1/profiles?select=*')) {
+      return new Response(
+        JSON.stringify([{ id: listenerUid, email: 'listener@example.com', display_name: 'Aria', role: 'listener' }]),
+        { status: 200 }
+      );
+    }
+    if (url.includes('/rest/v1/wallets')) {
+      return new Response(
+        JSON.stringify([{ user_id: listenerUid, stars: 25, lifetime_purchased: 50, lifetime_spent: 25 }]),
+        { status: 200 }
+      );
+    }
+    if (url.includes('/rest/v1/transactions')) return new Response('[]', { status: 200 });
+    if (url.includes('/rest/v1/listening_history')) return new Response('[]', { status: 200 });
+    if (url.includes('/rest/v1/sessions')) return new Response('[]', { status: 200 });
+    if (url.includes('/rest/v1/session_logs')) return new Response('[]', { status: 200 });
+    if (url.includes('/rest/v1/stories')) return new Response('[]', { status: 200 });
+    if (url.includes('/rest/v1/episodes')) return new Response('[]', { status: 200 });
+    if (url.includes('/rest/v1/creators')) return new Response('[]', { status: 200 });
+    if (url.includes('/rest/v1/categories')) return new Response('[]', { status: 200 });
+    return new Response('Not Found', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const denied = await handleUniversalEdgeApiRequest(
+      new Request('https://tales.example.com/api/admin/analytics?range=30d', {
+        headers: { Authorization: 'Bearer listener-jwt' },
+      }),
+      env
+    );
+    assert.equal(denied?.status, 403);
+
+    const reportRes = await handleUniversalEdgeApiRequest(
+      new Request('https://tales.example.com/api/admin/analytics?range=30d&granularity=daily', {
+        headers: { Authorization: 'Bearer admin-jwt' },
+      }),
+      env
+    );
+    assert.equal(reportRes?.status, 200);
+    const reportBody = (await reportRes?.json()) as { ok?: boolean; report?: { kpis?: unknown } };
+    assert.equal(reportBody.ok, true);
+    assert.ok(reportBody.report?.kpis);
+
+    const userRes = await handleUniversalEdgeApiRequest(
+      new Request(`https://tales.example.com/api/admin/analytics?userId=${listenerUid}`, {
+        headers: { Authorization: 'Bearer admin-jwt' },
+      }),
+      env
+    );
+    assert.equal(userRes?.status, 200);
+    const userBody = (await userRes?.json()) as { ok?: boolean; userDetail?: { uid?: string } };
+    assert.equal(userBody.ok, true);
+    assert.equal(userBody.userDetail?.uid, listenerUid);
+
+    const badUserRes = await handleUniversalEdgeApiRequest(
+      new Request('https://tales.example.com/api/admin/analytics?userId=not-a-uuid', {
+        headers: { Authorization: 'Bearer admin-jwt' },
+      }),
+      env
+    );
+    assert.equal(badUserRes?.status, 400);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('edge /api/admin/cms supports stories, episodes, creator_delete owner demotion, user_update, and chief-only destructive guard', async () => {
+  const origFetch = globalThis.fetch;
+  const chiefUid = '77777777-7777-4777-8777-777777777777';
+  const coChiefUid = '88888888-8888-4888-8888-888888888888';
+  const creatorOwnerUid = '99999999-9999-4999-8999-999999999999';
+  const env: UniversalEdgeEnv = {
+    SUPABASE_URL: 'https://demo.supabase.co',
+    SUPABASE_SERVICE_ROLE_KEY: 'service-role-secret',
+  };
+
+  let createdStoryBody: Record<string, unknown> | null = null;
+  let demotedProfilePatched = false;
+  let cleanedRoleDirectory = false;
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const method = (init?.method ?? 'GET').toUpperCase();
+    const authHeader = new Headers(init?.headers).get('authorization') ?? '';
+
+    if (url.endsWith('/auth/v1/user')) {
+      if (authHeader.includes('cochief-jwt')) {
+        return new Response(JSON.stringify({ id: coChiefUid, email: 'co@example.com' }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ id: chiefUid, email: 'chief@example.com' }), { status: 200 });
+    }
+    if (url.includes(`/rest/v1/profiles?id=eq.${chiefUid}`)) {
+      return new Response(
+        JSON.stringify([{ id: chiefUid, email: 'chief@example.com', role: 'admin', banned: false, is_disabled: false }]),
+        { status: 200 }
+      );
+    }
+    if (url.includes(`/rest/v1/profiles?id=eq.${coChiefUid}`)) {
+      return new Response(
+        JSON.stringify([{ id: coChiefUid, email: 'co@example.com', role: 'admin', banned: false, is_disabled: false }]),
+        { status: 200 }
+      );
+    }
+    if (url.includes(`/rest/v1/profiles?id=eq.${creatorOwnerUid}`) && method === 'GET') {
+      return new Response(JSON.stringify([{ role: 'creator' }]), { status: 200 });
+    }
+    if (url.includes(`/rest/v1/profiles?id=eq.${creatorOwnerUid}`) && method === 'PATCH') {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      if (body.role === 'listener') demotedProfilePatched = true;
+      return new Response(null, { status: 204 });
+    }
+    if (url.includes('/rest/v1/site_settings') && method === 'GET') {
+      return new Response(
+        JSON.stringify([
+          {
+            branding: {
+              roleDirectory: {
+                [coChiefUid]: 'co_chief',
+                [creatorOwnerUid]: 'kalakaar',
+              },
+            },
+          },
+        ]),
+        { status: 200 }
+      );
+    }
+    if (url.includes('/rest/v1/site_settings') && method === 'PATCH') {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { branding?: { roleDirectory?: Record<string, unknown> } };
+      if (body.branding?.roleDirectory && !(creatorOwnerUid in body.branding.roleDirectory)) {
+        cleanedRoleDirectory = true;
+      }
+      return new Response(null, { status: 204 });
+    }
+    if (url.endsWith('/rest/v1/stories') && method === 'POST') {
+      createdStoryBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      return new Response('', { status: 201 });
+    }
+    if (url.includes('/rest/v1/stories?id=eq.') && (method === 'PATCH' || method === 'DELETE')) {
+      return new Response(null, { status: 204 });
+    }
+    if (url.includes('/rest/v1/stories?id=eq.') && method === 'GET') {
+      return new Response(JSON.stringify([{ creator_owner_uid: creatorOwnerUid }]), { status: 200 });
+    }
+    if (url.endsWith('/rest/v1/episodes') && method === 'POST') {
+      return new Response('', { status: 201 });
+    }
+    if (url.includes('/rest/v1/episodes?story_id=eq.') && method === 'GET') {
+      return new Response(JSON.stringify([{ id: 'ep-1' }]), { status: 200 });
+    }
+    if (url.includes('/rest/v1/episodes?story_id=eq.') && (method === 'PATCH' || method === 'DELETE')) {
+      return new Response(null, { status: 204 });
+    }
+    if (url.includes('/rest/v1/creators?id=eq.creator-1') && method === 'GET') {
+      return new Response(JSON.stringify([{ owner_uid: creatorOwnerUid }]), { status: 200 });
+    }
+    if (url.includes('/rest/v1/creators?id=eq.creator-1') && method === 'DELETE') {
+      return new Response(null, { status: 204 });
+    }
+    if (url.includes(`/rest/v1/creators?owner_uid=eq.${creatorOwnerUid}`)) {
+      return new Response('[]', { status: 200 });
+    }
+    if (url.includes('/rest/v1/audit_logs')) {
+      return new Response('', { status: 201 });
+    }
+    return new Response('Not Found', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    // 1. Story create sets rating: 0 (no fake 4.8 default)
+    const createRes = await handleUniversalEdgeApiRequest(
+      new Request('https://tales.example.com/api/admin/cms', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer chief-jwt', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'story_create',
+          payload: { title: 'Test Tale', synopsis: 'Synopsis here', visibility: 'draft' },
+        }),
+      }),
+      env
+    );
+    assert.equal(createRes?.status, 200);
+    const createdRow = createdStoryBody as Record<string, unknown> | null;
+    assert.equal(createdRow?.rating, 0);
+
+    // 2. Co-Chief blocked from permanent hard delete & audit_logs_clear
+    const coDelete = await handleUniversalEdgeApiRequest(
+      new Request('https://tales.example.com/api/admin/cms', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer cochief-jwt', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'story_hard_delete', payload: { id: 'story-1' } }),
+      }),
+      env
+    );
+    assert.equal(coDelete?.status, 403);
+
+    const coClearLogs = await handleUniversalEdgeApiRequest(
+      new Request('https://tales.example.com/api/admin/cms', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer cochief-jwt', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'audit_logs_clear', payload: { confirmPhrase: 'CLEAR' } }),
+      }),
+      env
+    );
+    assert.equal(coClearLogs?.status, 403);
+
+    // 3. Chief allowed for story_hard_delete
+    const chiefDelete = await handleUniversalEdgeApiRequest(
+      new Request('https://tales.example.com/api/admin/cms', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer chief-jwt', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'story_hard_delete', payload: { id: 'story-1' } }),
+      }),
+      env
+    );
+    assert.equal(chiefDelete?.status, 200);
+
+    // 4. Episode create succeeds and syncs episode_count
+    const epRes = await handleUniversalEdgeApiRequest(
+      new Request('https://tales.example.com/api/admin/cms', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer chief-jwt', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'episode_create',
+          payload: { storyId: 'story-1', title: 'Ep 1', episodeNumber: 1, priceCoins: 5 },
+        }),
+      }),
+      env
+    );
+    assert.equal(epRes?.status, 200);
+
+    // 5. Creator delete demotes last-creator owner to listener and cleans roleDirectory
+    const delCreatorRes = await handleUniversalEdgeApiRequest(
+      new Request('https://tales.example.com/api/admin/cms', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer chief-jwt', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'creator_delete', payload: { id: 'creator-1', name: 'Old Creator' } }),
+      }),
+      env
+    );
+    assert.equal(delCreatorRes?.status, 200);
+    const delCreatorBody = (await delCreatorRes?.json()) as { demotedOwner?: boolean };
+    assert.equal(delCreatorBody.demotedOwner, true);
+    assert.equal(demotedProfilePatched, true);
+    assert.equal(cleanedRoleDirectory, true);
+
+    // 6. User profile update succeeds
+    const userUpdRes = await handleUniversalEdgeApiRequest(
+      new Request('https://tales.example.com/api/admin/cms', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer chief-jwt', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'user_update',
+          payload: { uid: creatorOwnerUid, displayName: 'Renamed User', bio: 'Updated bio' },
+        }),
+      }),
+      env
+    );
+    assert.equal(userUpdRes?.status, 200);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+

@@ -31,9 +31,9 @@ export interface MediaUploadMetadata {
  * - `checkAccess(mediaRef, user, episode)` is the dedicated authorization interface.
  * - In `DemoMediaProvider`, checks run client-side only for demo UX and are NOT
  *   production-grade media protection (no DRM, no expiring signed URLs).
- * - Before public launch, implement a production adapter (e.g., GcsProvider /
- *   Cloudflare Stream) whose `getPlaybackUrl()` exchanges a Firebase ID token on a
- *   trusted backend for a short-lived signed playback URL after verifying entitlement.
+ * - Production media uses `S3MediaProvider` (Backblaze B2 + Gcore signed CDN / authorized proxy)
+ *   whose `getPlaybackUrl()` exchanges a Supabase access token on a trusted backend
+ *   for a short-lived signed playback URL after verifying entitlement.
  */
 export interface MediaProvider {
   readonly providerType: MediaProviderType;
