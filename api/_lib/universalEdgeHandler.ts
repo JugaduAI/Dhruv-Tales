@@ -35,6 +35,7 @@ import {
   canActorRunCmsAction,
   CMS_UUID_REGEX,
   isValidCmsRecordId,
+  parseStrictNonNegativeRevision,
   sanitizeCreatorPayload,
   sanitizeEpisodePayload,
   sanitizePublicErrorMessage,
@@ -2970,19 +2971,252 @@ async function handleAdminCmsEdge(
         if (!parsed.ok) {
           return jsonResponse({ code: parsed.code, error: parsed.error }, 400, cors);
         }
-        const res = await fetch(
-          isEdit
-            ? `${admin.supabaseUrl}/rest/v1/episodes?id=eq.${encodeURIComponent(parsed.id)}`
-            : `${admin.supabaseUrl}/rest/v1/episodes`,
+        const fieldUpdates = parsed.fieldUpdates;
+        const expectedAudioRevRes = parseStrictNonNegativeRevision(
+          payload.expectedAudioRevision,
+          'Expected audio revision'
+        );
+        if (!expectedAudioRevRes.valid) {
+          return jsonResponse({ code: expectedAudioRevRes.code, error: expectedAudioRevRes.error }, 400, cors);
+        }
+        const expectedVideoRevRes = parseStrictNonNegativeRevision(
+          payload.expectedVideoRevision,
+          'Expected video revision'
+        );
+        if (!expectedVideoRevRes.valid) {
+          return jsonResponse({ code: expectedVideoRevRes.code, error: expectedVideoRevRes.error }, 400, cors);
+        }
+        if (isEdit && fieldUpdates.updateAudioSlot && !expectedAudioRevRes.present) {
+          return jsonResponse(
+            {
+              code: 'missing_expected_revision',
+              error: 'Expected audio revision is required when modifying episode audio.',
+            },
+            400,
+            cors
+          );
+        }
+        if (isEdit && fieldUpdates.updateVideoSlot && !expectedVideoRevRes.present) {
+          return jsonResponse(
+            {
+              code: 'missing_expected_revision',
+              error: 'Expected video revision is required when modifying episode video.',
+            },
+            400,
+            cors
+          );
+        }
+
+        const audioRefObj = fieldUpdates.updateAudioSlot
+          ? ((parsed.row.audio_ref as { provider?: string; id?: string; type?: string } | null | undefined) ?? null)
+          : null;
+        const videoRefObj = fieldUpdates.updateVideoSlot
+          ? ((parsed.row.video_media_ref as { provider?: string; id?: string; type?: string } | null | undefined) ?? null)
+          : null;
+        const hasManagedAudio =
+          audioRefObj?.provider === 's3' && typeof audioRefObj.id === 'string' && audioRefObj.id.startsWith('Dhruv-Tales/');
+        const hasManagedVideo =
+          videoRefObj?.provider === 's3' && typeof videoRefObj.id === 'string' && videoRefObj.id.startsWith('Dhruv-Tales/');
+        const hasExpectedOcc =
+          expectedAudioRevRes.present ||
+          expectedVideoRevRes.present ||
+          typeof payload.expectedAudioPath === 'string' ||
+          typeof payload.expectedVideoPath === 'string';
+
+        const atomicRes = await fetch(
+          `${admin.supabaseUrl}/rest/v1/rpc/save_episode_with_media_atomic`,
           {
+            method: 'POST',
+            headers: supabaseServiceHeaders(admin.serviceRoleKey, {
+              'Content-Type': 'application/json',
+            }),
+            body: JSON.stringify({
+              p_mode: isEdit ? 'update' : 'create',
+              p_story_id: parsed.storyId,
+              p_episode_id: parsed.id,
+              p_actor_uid: admin.uid,
+              p_actor_email: admin.email,
+              p_actor_is_admin: true,
+              p_episode_number: parsed.episodeNumber,
+              p_title: parsed.title,
+              p_title_hi: String(parsed.row.title_hi ?? parsed.title),
+              p_description: String(parsed.row.description ?? ''),
+              p_description_hi: String(parsed.row.description_hi ?? parsed.row.description ?? ''),
+              p_duration_sec:
+                typeof parsed.row.duration_sec === 'number' ? parsed.row.duration_sec : 180,
+              p_price_stars: parsed.priceStars,
+              p_is_ending: fieldUpdates.isEnding,
+              p_choice_point: fieldUpdates.choicePoint,
+              p_audio_ref: audioRefObj,
+              p_video_ref: videoRefObj,
+              p_audio_duration_sec:
+                fieldUpdates.updateAudioSlot && typeof parsed.row.audio_duration_sec === 'number'
+                  ? parsed.row.audio_duration_sec
+                  : null,
+              p_video_duration_sec:
+                fieldUpdates.updateVideoSlot && typeof parsed.row.video_duration_sec === 'number'
+                  ? parsed.row.video_duration_sec
+                  : null,
+              p_expected_audio_revision: expectedAudioRevRes.value,
+              p_expected_video_revision: expectedVideoRevRes.value,
+              p_expected_audio_path:
+                typeof payload.expectedAudioPath === 'string' ? payload.expectedAudioPath.trim() : null,
+              p_expected_video_path:
+                typeof payload.expectedVideoPath === 'string' ? payload.expectedVideoPath.trim() : null,
+              p_update_audio_slot: fieldUpdates.updateAudioSlot,
+              p_update_video_slot: fieldUpdates.updateVideoSlot,
+              p_update_choice_point: fieldUpdates.updateChoicePoint,
+              p_update_is_ending: fieldUpdates.updateIsEnding,
+              p_update_title_hi: fieldUpdates.updateTitleHi,
+              p_update_description: fieldUpdates.updateDescription,
+              p_update_description_hi: fieldUpdates.updateDescriptionHi,
+              p_update_duration_sec: fieldUpdates.updateDurationSec,
+              p_update_price_stars: fieldUpdates.updatePriceStars,
+              p_update_episode_number: fieldUpdates.updateEpisodeNumber,
+            }),
+          }
+        );
+
+        if (atomicRes.ok) {
+          const d = (await atomicRes.json().catch(() => ({}))) as Record<string, unknown>;
+          return jsonResponse(
+            {
+              ok: true,
+              id: typeof d.episodeId === 'string' ? d.episodeId : parsed.id,
+              mediaCommitted: true,
+              audioMediaRevision: d.audioMediaRevision,
+              videoMediaRevision: d.videoMediaRevision,
+              audioDurationSec: d.audioDurationSec ?? null,
+              videoDurationSec: d.videoDurationSec ?? null,
+              durationSec: d.durationSec,
+              episodeCount: d.episodeCount,
+            },
+            200,
+            cors
+          );
+        }
+
+        const atomicErrText = await atomicRes.text();
+        let atomicPgCode = '';
+        let atomicRawMsg = '';
+        try {
+          const parsedErr = JSON.parse(atomicErrText) as { code?: unknown; message?: unknown; error?: unknown };
+          if (typeof parsedErr.code === 'string') atomicPgCode = parsedErr.code;
+          if (typeof parsedErr.message === 'string') atomicRawMsg = parsedErr.message;
+          else if (typeof parsedErr.error === 'string') atomicRawMsg = parsedErr.error;
+        } catch {
+          atomicRawMsg = atomicErrText;
+        }
+
+        const atomicLower = `${atomicPgCode} ${atomicRawMsg}`.toLowerCase();
+        const isMissingAtomicRpc =
+          atomicRes.status === 404 ||
+          atomicLower.includes('pgrst202') ||
+          atomicLower.includes('42883') ||
+          atomicLower.includes('could not find the function') ||
+          (atomicLower.includes('save_episode_with_media_atomic') && atomicLower.includes('does not exist'));
+
+        if (!isMissingAtomicRpc) {
+          if (atomicRawMsg.startsWith('DT_CONFLICT:')) {
+            const parts = atomicRawMsg.split(':');
+            return jsonResponse(
+              {
+                code: parts[1] || 'conflict',
+                error: parts.slice(2).join(':').trim() || 'Conflict saving episode media.',
+              },
+              409,
+              cors
+            );
+          }
+          if (atomicRawMsg.startsWith('DT_FORBIDDEN:')) {
+            const parts = atomicRawMsg.split(':');
+            return jsonResponse(
+              {
+                code: parts[1] || 'forbidden',
+                error: parts.slice(2).join(':').trim() || 'Not authorized to save this episode.',
+              },
+              403,
+              cors
+            );
+          }
+          if (atomicRawMsg.startsWith('DT_NOT_FOUND:')) {
+            const parts = atomicRawMsg.split(':');
+            return jsonResponse(
+              {
+                code: parts[1] || 'not_found',
+                error: parts.slice(2).join(':').trim() || 'Target story, episode, or media not found.',
+              },
+              404,
+              cors
+            );
+          }
+          if (atomicRawMsg.startsWith('DT_INVALID:')) {
+            const parts = atomicRawMsg.split(':');
+            return jsonResponse(
+              {
+                code: parts[1] || 'invalid_request',
+                error: parts.slice(2).join(':').trim() || 'Invalid episode save payload.',
+              },
+              400,
+              cors
+            );
+          }
+          console.error('[admin/cms] save_episode_with_media_atomic failed:', atomicRes.status, atomicErrText);
+          return jsonResponse(
+            {
+              code: 'atomic_save_failed',
+              error: 'Unable to save episode and media safely. No changes were applied.',
+            },
+            503,
+            cors
+          );
+        }
+
+        if (hasExpectedOcc && (hasManagedAudio || hasManagedVideo)) {
+          return jsonResponse(
+            {
+              code: 'migration_missing',
+              error: 'Database migration for atomic episode saving is not installed yet. Existing media was preserved.',
+            },
+            503,
+            cors
+          );
+        }
+
+        // Pre-migration fallback ONLY when save_episode_with_media_atomic is not installed yet
+        const epEndpoint = isEdit
+          ? `${admin.supabaseUrl}/rest/v1/episodes?id=eq.${encodeURIComponent(parsed.id)}`
+          : `${admin.supabaseUrl}/rest/v1/episodes`;
+        const saveEpisodeFetch = (bodyObj: Record<string, unknown>) =>
+          fetch(epEndpoint, {
             method: isEdit ? 'PATCH' : 'POST',
             headers: supabaseServiceHeaders(admin.serviceRoleKey, {
               'Content-Type': 'application/json',
               Prefer: 'return=minimal',
             }),
-            body: JSON.stringify(parsed.row),
+            body: JSON.stringify(bodyObj),
+          });
+        let res = await saveEpisodeFetch(parsed.row);
+        if (!res.ok && res.status === 400) {
+          const errText = await res.text();
+          const lower = errText.toLowerCase();
+          if (
+            (lower.includes('audio_duration_sec') || lower.includes('video_duration_sec')) &&
+            (lower.includes('does not exist') || lower.includes('schema cache') || lower.includes('pgrst204') || lower.includes('42703'))
+          ) {
+            const copy = { ...parsed.row };
+            delete copy.audio_duration_sec;
+            delete copy.video_duration_sec;
+            res = await saveEpisodeFetch(copy);
+          } else {
+            console.error('[admin/cms] Episode save failed:', res.status, errText);
+            return jsonResponse(
+              { code: 'db_error', error: 'Unable to save episode right now.' },
+              500,
+              cors
+            );
           }
-        );
+        }
         if (!res.ok) {
           console.error('[admin/cms] Episode save failed:', res.status, await res.text());
           return jsonResponse(
@@ -2994,6 +3228,7 @@ async function handleAdminCmsEdge(
         if (!isEdit) {
           await syncStoryEpisodeCountEdge(parsed.storyId);
         }
+
         await writeEdgeAuditLog(admin.supabaseUrl, admin.serviceRoleKey, {
           adminId: admin.uid,
           adminEmail: admin.email,
@@ -3002,7 +3237,7 @@ async function handleAdminCmsEdge(
           targetId: parsed.id,
           summary: `${isEdit ? 'Updated' : 'Created'} Episode ${parsed.episodeNumber} "${parsed.title}" (${parsed.priceStars} stars)`,
         });
-        return jsonResponse({ ok: true, id: parsed.id }, 200, cors);
+        return jsonResponse({ ok: true, id: parsed.id, mediaCommitted: false }, 200, cors);
       }
 
       const id = String(payload.id ?? '').trim();

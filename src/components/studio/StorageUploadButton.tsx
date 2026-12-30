@@ -17,6 +17,7 @@ interface StorageUploadButtonProps {
   episodeNumber?: number;
   category: StorageUploadCategory;
   purpose?: StorageUploadPurpose;
+  stageOnly?: boolean;
   label?: string;
   compact?: boolean;
   disabled?: boolean;
@@ -48,6 +49,7 @@ export const StorageUploadButton: React.FC<StorageUploadButtonProps> = ({
   episodeNumber,
   category,
   purpose = 'episode',
+  stageOnly = false,
   label,
   compact = false,
   disabled = false,
@@ -93,14 +95,21 @@ export const StorageUploadButton: React.FC<StorageUploadButtonProps> = ({
         episodeNumber,
         category,
         purpose,
+        stageOnly,
         maxRetries: 3,
         onProgress: (ev) => setProgress(ev),
       });
-      if (episodeId && (category === 'audio' || category === 'video')) {
+      if (!result.staged && episodeId && (category === 'audio' || category === 'video')) {
         invalidatePlaybackUrlCache(episodeId, category);
       }
-      invalidateCatalogCaches(storyId);
-      setSuccessMsg(`Saved ${result.objectPath} (${formatMb(result.sizeBytes)})`);
+      if (!result.staged) {
+        invalidateCatalogCaches(storyId);
+      }
+      setSuccessMsg(
+        result.staged
+          ? `Staged ${result.objectPath} (${formatMb(result.sizeBytes)}) — click Save Episode to activate.`
+          : `Saved ${result.objectPath} (${formatMb(result.sizeBytes)})`
+      );
       onUploaded(result);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Upload failed. Please try again.';

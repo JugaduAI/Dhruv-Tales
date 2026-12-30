@@ -12,6 +12,7 @@ import {
   type StorageEnv,
 } from './storageConfig.js';
 import type { MeasuredUsageTotals } from './usageTracker.js';
+import { sanitizeMediaAuditDetails } from './mediaManagerPure.js';
 import { parseStructuredStoragePath } from '../../../src/utils/identityRules.js';
 
 export interface SupabaseRestTarget {
@@ -277,7 +278,10 @@ export async function loadMeasuredStorageUsage(
 
   try {
     const [objectsRes, dailyRes] = await Promise.all([
-      restFetch(target, 'storage_objects?status=in.(active,superseded)&select=size_bytes'),
+      restFetch(
+        target,
+        'storage_objects?status=in.(active,superseded,pending_delete,delete_failed)&select=object_path,size_bytes,status'
+      ),
       restFetch(
         target,
         `storage_usage_daily?usage_date=gte.${monthStart}&select=usage_date,origin_bytes,class_b_ops,class_c_ops,cdn_bytes,cdn_requests,cache_hits,cache_misses`
@@ -288,12 +292,24 @@ export async function loadMeasuredStorageUsage(
       return empty;
     }
 
-    const objects = (await objectsRes.json()) as Array<{ size_bytes?: number }>;
+    const objects = (await objectsRes.json()) as Array<{
+      object_path?: string;
+      size_bytes?: number;
+      status?: string;
+    }>;
     const dailyRows = (await dailyRes.json()) as Array<Record<string, unknown>>;
 
+    // Deduplicate by object_path so shared paths are never double-counted
+    const seenPaths = new Set<string>();
     let storageUsedBytes = 0;
     for (const o of objects) {
-      storageUsedBytes += Number(o.size_bytes ?? 0) || 0;
+      const p = typeof o.object_path === 'string' ? o.object_path : '';
+      if (p) {
+        if (seenPaths.has(p)) continue;
+        seenPaths.add(p);
+      }
+      const s = Number(o.size_bytes ?? 0);
+      if (Number.isFinite(s) && s > 0) storageUsedBytes += s;
     }
 
     let dailyOriginBandwidthBytes = 0;
@@ -668,17 +684,21 @@ export interface AtomicConfirmInput {
   slotPrefix: string;
   issuedAtIso: string;
   syncMediaRef?: boolean;
+  durationSec?: number | null;
+  originalFileName?: string | null;
+  stageOnly?: boolean;
+  uploadedByUid?: string | null;
 }
 
 export type AtomicConfirmResult =
   | {
       ok: true;
-      outcome: 'confirmed' | 'already_active' | 'stale_superseded';
+      outcome: 'confirmed' | 'already_active' | 'stale_superseded' | 'staged';
       idempotent: boolean;
       objectPath: string;
       activeObjectPath: string | null;
       version: number;
-      status: 'active' | 'superseded';
+      status: 'active' | 'superseded' | 'staged';
       supersededCount: number;
       mediaRefSynced: boolean;
     }
@@ -736,6 +756,16 @@ export async function confirmStorageObjectAtomic(
         p_slot_prefix: input.slotPrefix,
         p_issued_at: input.issuedAtIso,
         p_sync_media_ref: Boolean(input.syncMediaRef),
+        ...(typeof input.durationSec === 'number' && Number.isFinite(input.durationSec) && input.durationSec > 0
+          ? { p_duration_sec: Math.max(1, Math.min(86400, Math.round(input.durationSec))) }
+          : {}),
+        ...(typeof input.originalFileName === 'string' && input.originalFileName.trim()
+          ? { p_original_file_name: input.originalFileName.trim().slice(0, 200) }
+          : {}),
+        ...(input.stageOnly === true ? { p_stage_only: true } : {}),
+        ...(typeof input.uploadedByUid === 'string' && input.uploadedByUid.trim()
+          ? { p_uploaded_by_uid: input.uploadedByUid.trim() }
+          : {}),
       }),
     });
 
@@ -826,7 +856,10 @@ export async function confirmStorageObjectAtomic(
     const outcome = r.outcome;
     if (
       r.ok !== true ||
-      (outcome !== 'confirmed' && outcome !== 'already_active' && outcome !== 'stale_superseded') ||
+      (outcome !== 'confirmed' &&
+        outcome !== 'already_active' &&
+        outcome !== 'stale_superseded' &&
+        outcome !== 'staged') ||
       typeof r.objectPath !== 'string' ||
       r.objectPath !== input.objectPath
     ) {
@@ -860,7 +893,12 @@ export async function confirmStorageObjectAtomic(
         typeof r.version === 'number' && Number.isFinite(r.version) && r.version >= 1
           ? Math.floor(r.version)
           : input.version,
-      status: outcome === 'stale_superseded' ? 'superseded' : 'active',
+      status:
+        outcome === 'stale_superseded'
+          ? 'superseded'
+          : outcome === 'staged'
+            ? 'staged'
+            : 'active',
       supersededCount:
         typeof r.supersededCount === 'number' && Number.isFinite(r.supersededCount) && r.supersededCount >= 0
           ? Math.floor(r.supersededCount)
@@ -955,4 +993,1184 @@ export async function listSupersededStorageObjects(
     return [];
   }
 }
+
+// =============================================================================
+// Phase 3.3 — Media Manager, Version History, Restore, Safe Versioned Deletion
+// =============================================================================
+
+export interface ManagedStorageObjectRow {
+  id: string;
+  objectPath: string;
+  storyId: string;
+  episodeId: string | null;
+  ownerUid: string | null;
+  provider: string;
+  category: string;
+  mimeType: string;
+  sizeBytes: number | null;
+  etag: string | null;
+  version: number;
+  status: string;
+  durationSec: number | null;
+  originalFileName: string | null;
+  activatedAt: string | null;
+  lastRestoredAt: string | null;
+  deletedAt: string | null;
+  deletionError: string | null;
+  deletionAttempts: number;
+  uploadedByUid?: string | null;
+  needsReconciliation?: boolean;
+  reconciliationNote?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MediaDeletionOperationRow {
+  id: string;
+  storageObjectId: string | null;
+  objectPath: string;
+  storyId: string;
+  episodeId: string | null;
+  ownerUid: string | null;
+  requestedByUid: string | null;
+  category: string;
+  version: number;
+  sizeBytes: number;
+  status: string;
+  versionsFound: number;
+  versionsDeleted: number;
+  deleteMarkersRemoved: number;
+  b2VerifiedRemoved: boolean;
+  cdnPurgeStatus: string;
+  errorMessage: string | null;
+  attempts: number;
+  createdAt: string;
+  updatedAt: string;
+  completedAt: string | null;
+}
+
+export interface MediaAuditLogRow {
+  id: string;
+  adminId: string | null;
+  adminEmail: string;
+  action: string;
+  target: string;
+  targetId: string;
+  details: Record<string, unknown>;
+  summary: string;
+  createdAt: string;
+}
+
+function mapManagedStorageRow(r: Record<string, unknown>): ManagedStorageObjectRow {
+  const rawSize = r.size_bytes;
+  const sizeBytes =
+    typeof rawSize === 'number' && Number.isFinite(rawSize) && rawSize >= 0
+      ? rawSize
+      : rawSize === null || rawSize === undefined
+        ? null
+        : Number(rawSize);
+  return {
+    id: String(r.id ?? ''),
+    objectPath: String(r.object_path ?? ''),
+    storyId: String(r.story_id ?? ''),
+    episodeId: typeof r.episode_id === 'string' && r.episode_id ? r.episode_id : null,
+    ownerUid: typeof r.owner_uid === 'string' && r.owner_uid ? r.owner_uid : null,
+    provider: String(r.provider ?? 'backblaze'),
+    category: String(r.category ?? 'audio'),
+    mimeType: String(r.mime_type ?? 'application/octet-stream'),
+    sizeBytes: sizeBytes !== null && Number.isFinite(sizeBytes) && sizeBytes >= 0 ? sizeBytes : null,
+    etag: typeof r.etag === 'string' ? r.etag : null,
+    version: Math.max(1, Number(r.version ?? 1) || 1),
+    status: String(r.status ?? 'active'),
+    durationSec:
+      typeof r.duration_sec === 'number' && Number.isFinite(r.duration_sec) && r.duration_sec > 0
+        ? Math.round(r.duration_sec)
+        : null,
+    originalFileName: typeof r.original_file_name === 'string' ? r.original_file_name : null,
+    activatedAt: typeof r.activated_at === 'string' ? r.activated_at : null,
+    lastRestoredAt: typeof r.last_restored_at === 'string' ? r.last_restored_at : null,
+    deletedAt: typeof r.deleted_at === 'string' ? r.deleted_at : null,
+    deletionError: typeof r.deletion_error === 'string' ? r.deletion_error : null,
+    deletionAttempts: Math.max(0, Number(r.deletion_attempts ?? 0) || 0),
+    uploadedByUid: typeof r.uploaded_by_uid === 'string' && r.uploaded_by_uid ? r.uploaded_by_uid : null,
+    needsReconciliation: r.needs_reconciliation === true,
+    reconciliationNote: typeof r.reconciliation_note === 'string' ? r.reconciliation_note : null,
+    createdAt: String(r.created_at ?? ''),
+    updatedAt: String(r.updated_at ?? ''),
+  };
+}
+
+const PHASE33_STORAGE_SELECT =
+  'id,object_path,story_id,episode_id,owner_uid,uploaded_by_uid,provider,category,mime_type,size_bytes,etag,version,status,duration_sec,original_file_name,activated_at,last_restored_at,deleted_at,deletion_error,deletion_attempts,needs_reconciliation,reconciliation_note,created_at,updated_at';
+
+const PHASE33_LEGACY_SELECT =
+  'id,object_path,story_id,episode_id,owner_uid,provider,category,mime_type,size_bytes,etag,version,status,duration_sec,original_file_name,activated_at,last_restored_at,deleted_at,deletion_error,deletion_attempts,created_at,updated_at';
+
+const LEGACY_STORAGE_SELECT =
+  'id,object_path,story_id,episode_id,owner_uid,provider,category,mime_type,size_bytes,etag,version,status,created_at,updated_at';
+
+export async function listManagedStorageObjects(
+  target: SupabaseRestTarget | null,
+  options?: {
+    ownerUid?: string;
+    storyId?: string;
+    episodeId?: string;
+    includeDeleted?: boolean;
+    limit?: number;
+  }
+): Promise<{ ok: true; rows: ManagedStorageObjectRow[]; phase33ColumnsAvailable: boolean } | { ok: false; status?: number; error: string }> {
+  if (!target?.url || !target?.serviceRoleKey) {
+    return { ok: false, error: 'Storage database service is not configured.' };
+  }
+
+  const filters: string[] = [];
+  if (options?.ownerUid) {
+    filters.push(`owner_uid=eq.${encodeURIComponent(options.ownerUid)}`);
+  }
+  if (options?.storyId) {
+    filters.push(`story_id=eq.${encodeURIComponent(options.storyId)}`);
+  }
+  if (options?.episodeId) {
+    filters.push(`episode_id=eq.${encodeURIComponent(options.episodeId)}`);
+  }
+  if (!options?.includeDeleted) {
+    filters.push('status=neq.deleted');
+  }
+  const limit = Math.min(2000, Math.max(1, options?.limit ?? 1000));
+  filters.push('order=updated_at.desc');
+  filters.push(`limit=${limit}`);
+
+  try {
+    let res = await restFetch(
+      target,
+      `storage_objects?${filters.join('&')}&select=${PHASE33_STORAGE_SELECT}`
+    );
+    let phase33ColumnsAvailable = true;
+
+    if (!res.ok && res.status === 400) {
+      res = await restFetch(
+        target,
+        `storage_objects?${filters.join('&')}&select=${PHASE33_LEGACY_SELECT}`
+      );
+    }
+    if (!res.ok && res.status === 400) {
+      // Fallback gracefully if Phase 3.3 SQL migration hasn't been executed yet
+      phase33ColumnsAvailable = false;
+      res = await restFetch(
+        target,
+        `storage_objects?${filters.join('&')}&select=${LEGACY_STORAGE_SELECT}`
+      );
+    }
+
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        error: `Unable to load storage objects (HTTP ${res.status}).`,
+      };
+    }
+
+    const raw = (await res.json()) as Array<Record<string, unknown>>;
+    return {
+      ok: true,
+      rows: Array.isArray(raw) ? raw.map(mapManagedStorageRow) : [],
+      phase33ColumnsAvailable,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Network error loading storage objects.',
+    };
+  }
+}
+
+export async function getStorageObjectById(
+  target: SupabaseRestTarget | null,
+  storageObjectId: string
+): Promise<{ ok: true; row: ManagedStorageObjectRow | null } | { ok: false; status?: number; error: string }> {
+  if (!target?.url || !target?.serviceRoleKey || !storageObjectId) {
+    return { ok: false, error: 'Invalid storage object lookup.' };
+  }
+  try {
+    let res = await restFetch(
+      target,
+      `storage_objects?id=eq.${encodeURIComponent(storageObjectId)}&select=${PHASE33_STORAGE_SELECT}&limit=1`
+    );
+    if (!res.ok && res.status === 400) {
+      res = await restFetch(
+        target,
+        `storage_objects?id=eq.${encodeURIComponent(storageObjectId)}&select=${PHASE33_LEGACY_SELECT}&limit=1`
+      );
+    }
+    if (!res.ok && res.status === 400) {
+      res = await restFetch(
+        target,
+        `storage_objects?id=eq.${encodeURIComponent(storageObjectId)}&select=${LEGACY_STORAGE_SELECT}&limit=1`
+      );
+    }
+    if (!res.ok) {
+      return { ok: false, status: res.status, error: `Failed to look up media record (HTTP ${res.status}).` };
+    }
+    const rows = (await res.json()) as Array<Record<string, unknown>>;
+    return { ok: true, row: rows?.[0] ? mapManagedStorageRow(rows[0]) : null };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Network error looking up media record.' };
+  }
+}
+
+/**
+ * Checks the current status of a storage path before issuing a new playback URL
+ * so permanently deleted or pending_delete objects can never be newly authorized.
+ */
+export async function getStorageObjectStatusByPath(
+  target: SupabaseRestTarget | null,
+  objectPath: string
+): Promise<string | null> {
+  if (!target?.url || !target?.serviceRoleKey || !objectPath) return null;
+  try {
+    const res = await restFetch(
+      target,
+      `storage_objects?object_path=eq.${encodeURIComponent(objectPath)}&select=status&limit=1`
+    );
+    if (!res.ok) return null;
+    const rows = (await res.json()) as Array<{ status?: string }>;
+    return typeof rows?.[0]?.status === 'string' ? rows[0].status : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function listMediaDeletionOperations(
+  target: SupabaseRestTarget | null,
+  options?: { ownerUid?: string; status?: string; limit?: number }
+): Promise<{ ok: true; operations: MediaDeletionOperationRow[] } | { ok: false; missingTable?: boolean; error: string }> {
+  if (!target?.url || !target?.serviceRoleKey) {
+    return { ok: false, error: 'Database not configured.' };
+  }
+  const filters: string[] = [];
+  if (options?.ownerUid) {
+    filters.push(`owner_uid=eq.${encodeURIComponent(options.ownerUid)}`);
+  }
+  if (options?.status) {
+    filters.push(`status=eq.${encodeURIComponent(options.status)}`);
+  }
+  filters.push('order=updated_at.desc');
+  filters.push(`limit=${Math.min(200, Math.max(1, options?.limit ?? 100))}`);
+  try {
+    const res = await restFetch(
+      target,
+      `media_deletion_operations?${filters.join('&')}&select=id,storage_object_id,object_path,story_id,episode_id,owner_uid,requested_by_uid,category,version,size_bytes,status,versions_found,versions_deleted,delete_markers_removed,b2_verified_removed,cdn_purge_status,error_message,attempts,created_at,updated_at,completed_at`
+    );
+    if (!res.ok) {
+      if (res.status === 404) {
+        return { ok: false, missingTable: true, error: 'Phase 3.3 deletion operations table not installed yet.' };
+      }
+      return { ok: false, error: `Unable to load deletion operations (HTTP ${res.status}).` };
+    }
+    const raw = (await res.json()) as Array<Record<string, unknown>>;
+    return {
+      ok: true,
+      operations: (Array.isArray(raw) ? raw : []).map((r) => ({
+        id: String(r.id ?? ''),
+        storageObjectId: typeof r.storage_object_id === 'string' ? r.storage_object_id : null,
+        objectPath: String(r.object_path ?? ''),
+        storyId: String(r.story_id ?? ''),
+        episodeId: typeof r.episode_id === 'string' ? r.episode_id : null,
+        ownerUid: typeof r.owner_uid === 'string' ? r.owner_uid : null,
+        requestedByUid: typeof r.requested_by_uid === 'string' ? r.requested_by_uid : null,
+        category: String(r.category ?? 'audio'),
+        version: Math.max(1, Number(r.version ?? 1) || 1),
+        sizeBytes: Math.max(0, Number(r.size_bytes ?? 0) || 0),
+        status: String(r.status ?? 'pending'),
+        versionsFound: Math.max(0, Number(r.versions_found ?? 0) || 0),
+        versionsDeleted: Math.max(0, Number(r.versions_deleted ?? 0) || 0),
+        deleteMarkersRemoved: Math.max(0, Number(r.delete_markers_removed ?? 0) || 0),
+        b2VerifiedRemoved: Boolean(r.b2_verified_removed),
+        cdnPurgeStatus: String(r.cdn_purge_status ?? 'not_attempted'),
+        errorMessage: typeof r.error_message === 'string' ? r.error_message : null,
+        attempts: Math.max(0, Number(r.attempts ?? 0) || 0),
+        createdAt: String(r.created_at ?? ''),
+        updatedAt: String(r.updated_at ?? ''),
+        completedAt: typeof r.completed_at === 'string' ? r.completed_at : null,
+      })),
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Network error loading deletion operations.' };
+  }
+}
+
+export async function getMediaDeletionOperationById(
+  target: SupabaseRestTarget | null,
+  operationId: string
+): Promise<{ ok: true; operation: MediaDeletionOperationRow | null } | { ok: false; error: string }> {
+  if (!target?.url || !target?.serviceRoleKey || !operationId) {
+    return { ok: false, error: 'Invalid deletion operation lookup.' };
+  }
+  try {
+    const res = await restFetch(
+      target,
+      `media_deletion_operations?id=eq.${encodeURIComponent(operationId)}&select=id,storage_object_id,object_path,story_id,episode_id,owner_uid,requested_by_uid,category,version,size_bytes,status,versions_found,versions_deleted,delete_markers_removed,b2_verified_removed,cdn_purge_status,error_message,attempts,created_at,updated_at,completed_at&limit=1`
+    );
+    if (!res.ok) return { ok: false, error: `Unable to look up deletion operation (HTTP ${res.status}).` };
+    const rows = (await res.json()) as Array<Record<string, unknown>>;
+    const r = rows?.[0];
+    if (!r) return { ok: true, operation: null };
+    return {
+      ok: true,
+      operation: {
+        id: String(r.id ?? ''),
+        storageObjectId: typeof r.storage_object_id === 'string' ? r.storage_object_id : null,
+        objectPath: String(r.object_path ?? ''),
+        storyId: String(r.story_id ?? ''),
+        episodeId: typeof r.episode_id === 'string' ? r.episode_id : null,
+        ownerUid: typeof r.owner_uid === 'string' ? r.owner_uid : null,
+        requestedByUid: typeof r.requested_by_uid === 'string' ? r.requested_by_uid : null,
+        category: String(r.category ?? 'audio'),
+        version: Math.max(1, Number(r.version ?? 1) || 1),
+        sizeBytes: Math.max(0, Number(r.size_bytes ?? 0) || 0),
+        status: String(r.status ?? 'pending'),
+        versionsFound: Math.max(0, Number(r.versions_found ?? 0) || 0),
+        versionsDeleted: Math.max(0, Number(r.versions_deleted ?? 0) || 0),
+        deleteMarkersRemoved: Math.max(0, Number(r.delete_markers_removed ?? 0) || 0),
+        b2VerifiedRemoved: Boolean(r.b2_verified_removed),
+        cdnPurgeStatus: String(r.cdn_purge_status ?? 'not_attempted'),
+        errorMessage: typeof r.error_message === 'string' ? r.error_message : null,
+        attempts: Math.max(0, Number(r.attempts ?? 0) || 0),
+        createdAt: String(r.created_at ?? ''),
+        updatedAt: String(r.updated_at ?? ''),
+        completedAt: typeof r.completed_at === 'string' ? r.completed_at : null,
+      },
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Network error looking up deletion operation.' };
+  }
+}
+
+export async function listMediaAuditLogs(
+  target: SupabaseRestTarget | null,
+  limit = 80
+): Promise<MediaAuditLogRow[]> {
+  if (!target?.url || !target?.serviceRoleKey) return [];
+  try {
+    const actions =
+      'media_version_restore,media_version_delete,media_version_delete_failed,media_deletion_recovered';
+    const res = await restFetch(
+      target,
+      `audit_logs?action=in.(${actions})&order=created_at.desc&limit=${Math.min(200, Math.max(1, limit))}&select=id,admin_id,admin_email,action,target,target_id,details,summary,created_at`
+    );
+    if (!res.ok) return [];
+    const rows = (await res.json()) as Array<Record<string, unknown>>;
+    return (Array.isArray(rows) ? rows : []).map((r) => ({
+      id: String(r.id ?? ''),
+      adminId: typeof r.admin_id === 'string' ? r.admin_id : null,
+      adminEmail: String(r.admin_email ?? ''),
+      action: String(r.action ?? ''),
+      target: String(r.target ?? ''),
+      targetId: String(r.target_id ?? ''),
+      details:
+        r.details && typeof r.details === 'object' && !Array.isArray(r.details)
+          ? (r.details as Record<string, unknown>)
+          : {},
+      summary: String(r.summary ?? ''),
+      createdAt: String(r.created_at ?? ''),
+    }));
+  } catch {
+    return [];
+  }
+}
+
+export async function writeMediaAuditLog(
+  target: SupabaseRestTarget | null,
+  entry: {
+    actorUid: string;
+    actorEmail: string;
+    action: string;
+    targetId: string;
+    details: Record<string, unknown>;
+    summary: string;
+  }
+): Promise<void> {
+  if (!target?.url || !target?.serviceRoleKey) return;
+  try {
+    await restFetch(target, 'audit_logs', {
+      method: 'POST',
+      body: JSON.stringify({
+        admin_id: entry.actorUid,
+        admin_email: entry.actorEmail,
+        action: entry.action,
+        target: 'storage_objects',
+        target_id: entry.targetId,
+        details: sanitizeMediaAuditDetails(entry.details),
+        summary: entry.summary.slice(0, 300),
+      }),
+    });
+  } catch {
+    // Non-fatal fallback
+  }
+}
+
+function parsePgRpcError(
+  rawText: string,
+  status: number
+): { code: string; status: number; message: string } {
+  let pgCode = '';
+  let message = '';
+  try {
+    const parsed = JSON.parse(rawText) as { code?: unknown; message?: unknown; error?: unknown };
+    if (typeof parsed.code === 'string') pgCode = parsed.code;
+    if (typeof parsed.message === 'string') message = parsed.message;
+    else if (typeof parsed.error === 'string') message = parsed.error;
+  } catch {
+    // ignore
+  }
+  if (status === 404 || pgCode === 'PGRST202' || pgCode === '42883') {
+    return {
+      code: 'migration_missing',
+      status: 503,
+      message: 'Phase 3.3 media management database functions are not installed yet.',
+    };
+  }
+  if (message.startsWith('DT_FORBIDDEN:')) {
+    const parts = message.split(':');
+    return {
+      code: parts[1] || 'forbidden',
+      status: 403,
+      message: parts.slice(2).join(':').trim() || 'Not authorized.',
+    };
+  }
+  if (message.startsWith('DT_NOT_FOUND:')) {
+    const parts = message.split(':');
+    return {
+      code: parts[1] || 'not_found',
+      status: 404,
+      message: parts.slice(2).join(':').trim() || 'Record not found.',
+    };
+  }
+  if (message.startsWith('DT_CONFLICT:')) {
+    const parts = message.split(':');
+    return {
+      code: parts[1] || 'conflict',
+      status: 409,
+      message: parts.slice(2).join(':').trim() || 'Conflict modifying media version.',
+    };
+  }
+  if (message.startsWith('DT_INVALID:')) {
+    const parts = message.split(':');
+    return {
+      code: parts[1] || 'invalid_request',
+      status: 400,
+      message: parts.slice(2).join(':').trim() || 'Invalid request.',
+    };
+  }
+  return {
+    code: 'rpc_failed',
+    status: status >= 400 && status < 600 ? status : 503,
+    message: `Database operation failed (HTTP ${status}).`,
+  };
+}
+
+export async function restoreStorageObjectVersionRpc(
+  target: SupabaseRestTarget | null,
+  input: {
+    storageObjectId: string;
+    actorUid: string;
+    actorEmail: string;
+    actorIsAdmin: boolean;
+    expectedRevision?: number | null;
+    expectedActivePath?: string | null;
+  }
+): Promise<
+  | { ok: true; data: Record<string, unknown> }
+  | { ok: false; code: string; status: number; error: string }
+> {
+  if (!target?.url || !target?.serviceRoleKey) {
+    return { ok: false, code: 'missing_config', status: 503, error: 'Database not configured.' };
+  }
+  try {
+    const res = await restFetch(target, 'rpc/restore_storage_object_version', {
+      method: 'POST',
+      body: JSON.stringify({
+        p_storage_object_id: input.storageObjectId,
+        p_actor_uid: input.actorUid,
+        p_actor_email: input.actorEmail,
+        p_actor_is_admin: input.actorIsAdmin,
+        p_expected_revision:
+          typeof input.expectedRevision === 'number' && Number.isInteger(input.expectedRevision)
+            ? input.expectedRevision
+            : null,
+        p_expected_active_path:
+          typeof input.expectedActivePath === 'string' ? input.expectedActivePath.trim() : null,
+      }),
+    });
+    const rawText = await res.text();
+    if (!res.ok) {
+      const parsed = parsePgRpcError(rawText, res.status);
+      return { ok: false, code: parsed.code, status: parsed.status, error: parsed.message };
+    }
+    const data = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {};
+    return { ok: true, data };
+  } catch (err) {
+    return {
+      ok: false,
+      code: 'network_error',
+      status: 503,
+      error: err instanceof Error ? err.message : 'Network error restoring media version.',
+    };
+  }
+}
+
+export async function beginMediaDeletionRpc(
+  target: SupabaseRestTarget | null,
+  input: {
+    storageObjectId: string;
+    actorUid: string;
+    actorIsAdmin: boolean;
+    retryOperationId?: string | null;
+  }
+): Promise<
+  | { ok: true; data: Record<string, unknown> }
+  | { ok: false; code: string; status: number; error: string }
+> {
+  if (!target?.url || !target?.serviceRoleKey) {
+    return { ok: false, code: 'missing_config', status: 503, error: 'Database not configured.' };
+  }
+  try {
+    const res = await restFetch(target, 'rpc/begin_media_deletion_operation', {
+      method: 'POST',
+      body: JSON.stringify({
+        p_storage_object_id: input.storageObjectId,
+        p_actor_uid: input.actorUid,
+        p_actor_is_admin: input.actorIsAdmin,
+        p_retry_operation_id: input.retryOperationId ?? null,
+      }),
+    });
+    const rawText = await res.text();
+    if (!res.ok) {
+      const parsed = parsePgRpcError(rawText, res.status);
+      return { ok: false, code: parsed.code, status: parsed.status, error: parsed.message };
+    }
+    const data = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {};
+    return { ok: true, data };
+  } catch (err) {
+    return {
+      ok: false,
+      code: 'network_error',
+      status: 503,
+      error: err instanceof Error ? err.message : 'Network error starting deletion.',
+    };
+  }
+}
+
+export async function finalizeMediaDeletionRpc(
+  target: SupabaseRestTarget | null,
+  input: {
+    operationId: string;
+    outcome: 'storage_deleted' | 'completed' | 'failed' | 'cancelled';
+    actorUid: string;
+    actorEmail: string;
+    versionsFound?: number;
+    versionsDeleted?: number;
+    deleteMarkersRemoved?: number;
+    b2VerifiedRemoved?: boolean;
+    cdnPurgeStatus?: string;
+    errorMessage?: string | null;
+    isRecovery?: boolean;
+  }
+): Promise<
+  | { ok: true; data: Record<string, unknown> }
+  | { ok: false; code: string; status: number; error: string }
+> {
+  if (!target?.url || !target?.serviceRoleKey) {
+    return { ok: false, code: 'missing_config', status: 503, error: 'Database not configured.' };
+  }
+  try {
+    const res = await restFetch(target, 'rpc/finalize_media_deletion_operation', {
+      method: 'POST',
+      body: JSON.stringify({
+        p_operation_id: input.operationId,
+        p_outcome: input.outcome,
+        p_actor_uid: input.actorUid,
+        p_actor_email: input.actorEmail,
+        p_versions_found: input.versionsFound ?? 0,
+        p_versions_deleted: input.versionsDeleted ?? 0,
+        p_delete_markers_removed: input.deleteMarkersRemoved ?? 0,
+        p_b2_verified_removed: Boolean(input.b2VerifiedRemoved),
+        p_cdn_purge_status: input.cdnPurgeStatus ?? 'not_attempted',
+        p_error_message: input.errorMessage ?? null,
+        p_is_recovery: Boolean(input.isRecovery),
+      }),
+    });
+    const rawText = await res.text();
+    if (!res.ok) {
+      const parsed = parsePgRpcError(rawText, res.status);
+      return { ok: false, code: parsed.code, status: parsed.status, error: parsed.message };
+    }
+    const data = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {};
+    return { ok: true, data };
+  } catch (err) {
+    return {
+      ok: false,
+      code: 'network_error',
+      status: 503,
+      error: err instanceof Error ? err.message : 'Network error finalizing deletion.',
+    };
+  }
+}
+
+export interface MediaLookupContext {
+  stories: Array<{
+    id: string;
+    title: string;
+    titleHi: string;
+    ownerUid: string | null;
+    coverUrl: string | null;
+    isDeleted: boolean;
+  }>;
+  episodes: Array<{
+    id: string;
+    storyId: string;
+    episodeNumber: number;
+    title: string;
+    titleHi: string;
+    durationSec: number;
+    audioDurationSec: number | null;
+    videoDurationSec: number | null;
+    audioRefId: string | null;
+    videoRefId: string | null;
+    mediaRefId: string | null;
+    isDeleted: boolean;
+  }>;
+  ownerLabels: Record<string, string>;
+}
+
+export async function loadMediaLookupContext(
+  target: SupabaseRestTarget | null,
+  ownerUid?: string
+): Promise<MediaLookupContext> {
+  const empty: MediaLookupContext = { stories: [], episodes: [], ownerLabels: {} };
+  if (!target?.url || !target?.serviceRoleKey) return empty;
+
+  const ownerFilter = ownerUid ? `&creator_owner_uid=eq.${encodeURIComponent(ownerUid)}` : '';
+
+  try {
+    let [storiesRes, episodesRes, profilesRes] = await Promise.all([
+      restFetch(
+        target,
+        `stories?select=id,title,title_hi,creator_owner_uid,cover_url,backdrop_url,is_deleted${ownerFilter}&limit=500`
+      ),
+      restFetch(
+        target,
+        `episodes?select=id,story_id,episode_number,title,title_hi,duration_sec,audio_duration_sec,video_duration_sec,media_ref,audio_ref,video_media_ref,is_deleted${ownerFilter}&limit=2000`
+      ),
+      ownerUid
+        ? restFetch(
+            target,
+            `profiles?id=eq.${encodeURIComponent(ownerUid)}&select=id,display_name,email,user_code&limit=1`
+          )
+        : restFetch(target, `profiles?role=in.(creator,admin)&select=id,display_name,email,user_code&limit=500`),
+    ]);
+
+    if (!storiesRes.ok && storiesRes.status === 400) {
+      storiesRes = await restFetch(
+        target,
+        `stories?select=id,title,title_hi,creator_owner_uid,cover_url,is_deleted${ownerFilter}&limit=500`
+      );
+    }
+    if (!episodesRes.ok && episodesRes.status === 400) {
+      episodesRes = await restFetch(
+        target,
+        `episodes?select=id,story_id,episode_number,title,title_hi,duration_sec,media_ref,audio_ref,video_media_ref,is_deleted${ownerFilter}&limit=2000`
+      );
+    }
+
+    const storiesRaw = storiesRes.ok ? ((await storiesRes.json()) as Array<Record<string, unknown>>) : [];
+    const episodesRaw = episodesRes.ok ? ((await episodesRes.json()) as Array<Record<string, unknown>>) : [];
+    const profilesRaw = profilesRes.ok ? ((await profilesRes.json()) as Array<Record<string, unknown>>) : [];
+
+    const ownerLabels: Record<string, string> = {};
+    for (const p of Array.isArray(profilesRaw) ? profilesRaw : []) {
+      const id = typeof p.id === 'string' ? p.id : '';
+      if (!id) continue;
+      const name = typeof p.display_name === 'string' && p.display_name.trim() ? p.display_name.trim() : '';
+      const email = typeof p.email === 'string' ? p.email : '';
+      const code = typeof p.user_code === 'string' ? p.user_code : '';
+      ownerLabels[id] = name || code || email.split('@')[0] || id.slice(0, 8);
+    }
+
+    const extractRefId = (ref: unknown): string | null => {
+      if (!ref || typeof ref !== 'object' || Array.isArray(ref)) return null;
+      const id = (ref as { id?: unknown }).id;
+      return typeof id === 'string' && id.trim() ? id.trim() : null;
+    };
+
+    return {
+      stories: (Array.isArray(storiesRaw) ? storiesRaw : []).map((s) => ({
+        id: String(s.id ?? ''),
+        title: String(s.title ?? 'Untitled Story'),
+        titleHi: String(s.title_hi ?? s.title ?? ''),
+        ownerUid: typeof s.creator_owner_uid === 'string' ? s.creator_owner_uid : null,
+        coverUrl: typeof s.cover_url === 'string' ? s.cover_url : null,
+        isDeleted: s.is_deleted === true,
+      })),
+      episodes: (Array.isArray(episodesRaw) ? episodesRaw : []).map((e) => ({
+        id: String(e.id ?? ''),
+        storyId: String(e.story_id ?? ''),
+        episodeNumber: Math.max(1, Number(e.episode_number ?? 1) || 1),
+        title: String(e.title ?? 'Untitled Episode'),
+        titleHi: String(e.title_hi ?? e.title ?? ''),
+        durationSec: Math.max(0, Number(e.duration_sec ?? 0) || 0),
+        audioDurationSec:
+          typeof e.audio_duration_sec === 'number' && Number.isFinite(e.audio_duration_sec)
+            ? e.audio_duration_sec
+            : null,
+        videoDurationSec:
+          typeof e.video_duration_sec === 'number' && Number.isFinite(e.video_duration_sec)
+            ? e.video_duration_sec
+            : null,
+        audioRefId: extractRefId(e.audio_ref),
+        videoRefId: extractRefId(e.video_media_ref),
+        mediaRefId: extractRefId(e.media_ref),
+        isDeleted: e.is_deleted === true,
+      })),
+      ownerLabels,
+    };
+  } catch {
+    return empty;
+  }
+}
+
+export async function commitEpisodeMediaSelectionRpc(
+  target: SupabaseRestTarget | null,
+  input: {
+    storyId: string;
+    episodeId: string;
+    actorUid: string;
+    actorEmail: string;
+    actorIsAdmin: boolean;
+    audioObjectPath?: string | null;
+    videoObjectPath?: string | null;
+    audioDurationSec?: number | null;
+    videoDurationSec?: number | null;
+    episodeDurationSec?: number | null;
+    expectedAudioRevision?: number | null;
+    expectedVideoRevision?: number | null;
+    expectedAudioPath?: string | null;
+    expectedVideoPath?: string | null;
+  }
+): Promise<
+  | { ok: true; data: Record<string, unknown> }
+  | { ok: false; code: string; status: number; error: string }
+> {
+  if (!target?.url || !target?.serviceRoleKey) {
+    return { ok: false, code: 'missing_config', status: 503, error: 'Database not configured.' };
+  }
+  try {
+    const res = await restFetch(target, 'rpc/commit_episode_media_selection', {
+      method: 'POST',
+      body: JSON.stringify({
+        p_story_id: input.storyId,
+        p_episode_id: input.episodeId,
+        p_actor_uid: input.actorUid,
+        p_actor_email: input.actorEmail,
+        p_actor_is_admin: input.actorIsAdmin,
+        p_audio_object_path: input.audioObjectPath ?? null,
+        p_video_object_path: input.videoObjectPath ?? null,
+        p_audio_duration_sec:
+          typeof input.audioDurationSec === 'number' && Number.isFinite(input.audioDurationSec) && input.audioDurationSec > 0
+            ? Math.max(1, Math.min(86400, Math.round(input.audioDurationSec)))
+            : null,
+        p_video_duration_sec:
+          typeof input.videoDurationSec === 'number' && Number.isFinite(input.videoDurationSec) && input.videoDurationSec > 0
+            ? Math.max(1, Math.min(86400, Math.round(input.videoDurationSec)))
+            : null,
+        p_episode_duration_sec:
+          typeof input.episodeDurationSec === 'number' && Number.isFinite(input.episodeDurationSec) && input.episodeDurationSec > 0
+            ? Math.max(1, Math.min(86400, Math.round(input.episodeDurationSec)))
+            : null,
+        p_expected_audio_revision:
+          typeof input.expectedAudioRevision === 'number' && Number.isInteger(input.expectedAudioRevision)
+            ? input.expectedAudioRevision
+            : null,
+        p_expected_video_revision:
+          typeof input.expectedVideoRevision === 'number' && Number.isInteger(input.expectedVideoRevision)
+            ? input.expectedVideoRevision
+            : null,
+        p_expected_audio_path:
+          typeof input.expectedAudioPath === 'string' ? input.expectedAudioPath.trim() : null,
+        p_expected_video_path:
+          typeof input.expectedVideoPath === 'string' ? input.expectedVideoPath.trim() : null,
+      }),
+    });
+    const rawText = await res.text();
+    if (!res.ok) {
+      const parsed = parsePgRpcError(rawText, res.status);
+      return { ok: false, code: parsed.code, status: parsed.status, error: parsed.message };
+    }
+    const data = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {};
+    return { ok: true, data };
+  } catch (err) {
+    return {
+      ok: false,
+      code: 'network_error',
+      status: 503,
+      error: err instanceof Error ? err.message : 'Network error committing episode media.',
+    };
+  }
+}
+
+export interface SaveEpisodeAtomicRpcInput {
+  mode: 'create' | 'update';
+  storyId: string;
+  episodeId: string;
+  actorUid: string;
+  actorEmail: string;
+  actorIsAdmin: boolean;
+  episodeNumber: number;
+  title: string;
+  titleHi: string;
+  description?: string;
+  descriptionHi?: string;
+  durationSec: number;
+  priceStars: number;
+  isEnding?: boolean;
+  choicePoint?: Record<string, unknown> | null;
+  audioRef?: Record<string, unknown> | null;
+  videoRef?: Record<string, unknown> | null;
+  audioDurationSec?: number | null;
+  videoDurationSec?: number | null;
+  expectedAudioRevision?: number | null;
+  expectedVideoRevision?: number | null;
+  expectedAudioPath?: string | null;
+  expectedVideoPath?: string | null;
+  updateAudioSlot?: boolean;
+  updateVideoSlot?: boolean;
+  updateChoicePoint?: boolean;
+  updateIsEnding?: boolean;
+  updateTitleHi?: boolean;
+  updateDescription?: boolean;
+  updateDescriptionHi?: boolean;
+  updateDurationSec?: boolean;
+  updatePriceStars?: boolean;
+  updateEpisodeNumber?: boolean;
+}
+
+export async function saveEpisodeWithMediaAtomicRpc(
+  target: SupabaseRestTarget | null,
+  input: SaveEpisodeAtomicRpcInput
+): Promise<
+  | { ok: true; data: Record<string, unknown> }
+  | { ok: false; code: string; status: number; error: string }
+> {
+  if (!target?.url || !target?.serviceRoleKey) {
+    return { ok: false, code: 'missing_config', status: 503, error: 'Database not configured.' };
+  }
+  try {
+    const res = await restFetch(target, 'rpc/save_episode_with_media_atomic', {
+      method: 'POST',
+      body: JSON.stringify({
+        p_mode: input.mode,
+        p_story_id: input.storyId,
+        p_episode_id: input.episodeId,
+        p_actor_uid: input.actorUid,
+        p_actor_email: input.actorEmail,
+        p_actor_is_admin: input.actorIsAdmin,
+        p_episode_number: Math.max(1, Math.min(500, Math.floor(input.episodeNumber || 1))),
+        p_title: input.title,
+        p_title_hi: input.titleHi || input.title,
+        p_description: input.description ?? '',
+        p_description_hi: input.descriptionHi ?? input.description ?? '',
+        p_duration_sec: Math.max(1, Math.min(86400, Math.round(input.durationSec || 180))),
+        p_price_stars: Math.max(0, Math.min(100_000, Math.floor(input.priceStars || 0))),
+        p_is_ending: Boolean(input.isEnding),
+        p_choice_point: input.choicePoint ?? null,
+        p_audio_ref: input.audioRef ?? null,
+        p_video_ref: input.videoRef ?? null,
+        p_audio_duration_sec:
+          typeof input.audioDurationSec === 'number' && Number.isFinite(input.audioDurationSec) && input.audioDurationSec > 0
+            ? Math.max(1, Math.min(86400, Math.round(input.audioDurationSec)))
+            : null,
+        p_video_duration_sec:
+          typeof input.videoDurationSec === 'number' && Number.isFinite(input.videoDurationSec) && input.videoDurationSec > 0
+            ? Math.max(1, Math.min(86400, Math.round(input.videoDurationSec)))
+            : null,
+        p_expected_audio_revision:
+          typeof input.expectedAudioRevision === 'number' && Number.isInteger(input.expectedAudioRevision)
+            ? input.expectedAudioRevision
+            : null,
+        p_expected_video_revision:
+          typeof input.expectedVideoRevision === 'number' && Number.isInteger(input.expectedVideoRevision)
+            ? input.expectedVideoRevision
+            : null,
+        p_expected_audio_path:
+          typeof input.expectedAudioPath === 'string' ? input.expectedAudioPath.trim() : null,
+        p_expected_video_path:
+          typeof input.expectedVideoPath === 'string' ? input.expectedVideoPath.trim() : null,
+        p_update_audio_slot: input.mode === 'create' ? input.updateAudioSlot !== false : input.updateAudioSlot === true,
+        p_update_video_slot: input.mode === 'create' ? input.updateVideoSlot !== false : input.updateVideoSlot === true,
+        p_update_choice_point: input.updateChoicePoint === true,
+        p_update_is_ending: input.updateIsEnding === true,
+        p_update_title_hi: input.updateTitleHi !== false,
+        p_update_description: input.updateDescription !== false,
+        p_update_description_hi: input.updateDescriptionHi !== false,
+        p_update_duration_sec: input.updateDurationSec !== false,
+        p_update_price_stars: input.updatePriceStars !== false,
+        p_update_episode_number: input.updateEpisodeNumber !== false,
+      }),
+    });
+    const rawText = await res.text();
+    if (!res.ok) {
+      const parsed = parsePgRpcError(rawText, res.status);
+      return { ok: false, code: parsed.code, status: parsed.status, error: parsed.message };
+    }
+    const data = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {};
+    return { ok: true, data };
+  } catch (err) {
+    return {
+      ok: false,
+      code: 'network_error',
+      status: 503,
+      error: err instanceof Error ? err.message : 'Network error saving episode atomically.',
+    };
+  }
+}
+
+export async function manuallyReconcileStorageObjectRpc(
+  target: SupabaseRestTarget | null,
+  input: {
+    storageObjectId: string;
+    episodeId: string;
+    slot: 'audio' | 'video';
+    actorUid: string;
+    actorEmail: string;
+    actorIsAdmin: boolean;
+  }
+): Promise<
+  | { ok: true; data: Record<string, unknown> }
+  | { ok: false; code: string; status: number; error: string }
+> {
+  if (!target?.url || !target?.serviceRoleKey) {
+    return { ok: false, code: 'missing_config', status: 503, error: 'Database not configured.' };
+  }
+  try {
+    const res = await restFetch(target, 'rpc/manually_reconcile_storage_object', {
+      method: 'POST',
+      body: JSON.stringify({
+        p_storage_object_id: input.storageObjectId,
+        p_episode_id: input.episodeId,
+        p_slot: input.slot,
+        p_actor_uid: input.actorUid,
+        p_actor_email: input.actorEmail,
+        p_actor_is_admin: input.actorIsAdmin,
+      }),
+    });
+    const rawText = await res.text();
+    if (!res.ok) {
+      const parsed = parsePgRpcError(rawText, res.status);
+      return { ok: false, code: parsed.code, status: parsed.status, error: parsed.message };
+    }
+    const data = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {};
+    return { ok: true, data };
+  } catch (err) {
+    return {
+      ok: false,
+      code: 'network_error',
+      status: 503,
+      error: err instanceof Error ? err.message : 'Network error reconciling media record.',
+    };
+  }
+}
+
+export async function updateStorageObjectDurationRpc(
+  target: SupabaseRestTarget | null,
+  input: {
+    storageObjectId: string;
+    durationSec: number;
+    actorUid: string;
+    actorIsAdmin: boolean;
+    force?: boolean;
+  }
+): Promise<
+  | { ok: true; data: Record<string, unknown> }
+  | { ok: false; code: string; status: number; error: string }
+> {
+  if (!target?.url || !target?.serviceRoleKey) {
+    return { ok: false, code: 'missing_config', status: 503, error: 'Database not configured.' };
+  }
+  try {
+    const res = await restFetch(target, 'rpc/update_storage_object_duration', {
+      method: 'POST',
+      body: JSON.stringify({
+        p_storage_object_id: input.storageObjectId,
+        p_duration_sec: Math.max(1, Math.min(86400, Math.round(input.durationSec))),
+        p_actor_uid: input.actorUid,
+        p_actor_is_admin: input.actorIsAdmin,
+        p_force: Boolean(input.force),
+      }),
+    });
+    const rawText = await res.text();
+    if (!res.ok) {
+      const parsed = parsePgRpcError(rawText, res.status);
+      return { ok: false, code: parsed.code, status: parsed.status, error: parsed.message };
+    }
+    const data = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {};
+    return { ok: true, data };
+  } catch (err) {
+    return {
+      ok: false,
+      code: 'network_error',
+      status: 503,
+      error: err instanceof Error ? err.message : 'Network error recording media duration.',
+    };
+  }
+}
+
+export async function reconcileStorageAssociationsRpc(
+  target: SupabaseRestTarget | null
+): Promise<
+  | { ok: true; data: Record<string, unknown> }
+  | { ok: false; code: string; status: number; error: string }
+> {
+  if (!target?.url || !target?.serviceRoleKey) {
+    return { ok: false, code: 'missing_config', status: 503, error: 'Database not configured.' };
+  }
+  try {
+    const res = await restFetch(target, 'rpc/reconcile_storage_object_associations', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+    const rawText = await res.text();
+    if (!res.ok) {
+      const parsed = parsePgRpcError(rawText, res.status);
+      return { ok: false, code: parsed.code, status: parsed.status, error: parsed.message };
+    }
+    return { ok: true, data: rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {} };
+  } catch (err) {
+    return {
+      ok: false,
+      code: 'network_error',
+      status: 503,
+      error: err instanceof Error ? err.message : 'Network error reconciling media associations.',
+    };
+  }
+}
+
+export async function getStorageUsageSummaryRpc(
+  target: SupabaseRestTarget | null,
+  ownerUid?: string | null
+): Promise<
+  | { ok: true; summary: Record<string, unknown> }
+  | { ok: false; code: string; status: number; error: string }
+> {
+  if (!target?.url || !target?.serviceRoleKey) {
+    return { ok: false, code: 'missing_config', status: 503, error: 'Database not configured.' };
+  }
+  try {
+    const res = await restFetch(target, 'rpc/get_storage_usage_summary', {
+      method: 'POST',
+      body: JSON.stringify({
+        p_owner_uid: ownerUid ?? null,
+      }),
+    });
+    const rawText = await res.text();
+    if (!res.ok) {
+      const parsed = parsePgRpcError(rawText, res.status);
+      return { ok: false, code: parsed.code, status: parsed.status, error: parsed.message };
+    }
+    const parsed = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {};
+    return { ok: true, summary: parsed };
+  } catch (err) {
+    return {
+      ok: false,
+      code: 'network_error',
+      status: 503,
+      error: err instanceof Error ? err.message : 'Network error aggregating storage usage.',
+    };
+  }
+}
+
+export async function listManagedStorageObjectsPageRpc(
+  target: SupabaseRestTarget | null,
+  params: {
+    ownerUid?: string | null;
+    storyId?: string | null;
+    episodeId?: string | null;
+    category?: string | null;
+    status?: string | null;
+    search?: string | null;
+    sort?: string | null;
+    page?: number;
+    pageSize?: number;
+  }
+): Promise<
+  | { ok: true; data: Record<string, unknown> }
+  | { ok: false; code: string; status: number; error: string }
+> {
+  if (!target?.url || !target?.serviceRoleKey) {
+    return { ok: false, code: 'missing_config', status: 503, error: 'Database not configured.' };
+  }
+  try {
+    const res = await restFetch(target, 'rpc/list_managed_storage_objects_page', {
+      method: 'POST',
+      body: JSON.stringify({
+        p_owner_uid: params.ownerUid ?? null,
+        p_story_id: params.storyId ?? null,
+        p_episode_id: params.episodeId ?? null,
+        p_category: params.category ?? null,
+        p_status: params.status ?? null,
+        p_search: params.search ?? null,
+        p_sort: params.sort ?? 'newest',
+        p_page: params.page ?? 1,
+        p_page_size: params.pageSize ?? 25,
+      }),
+    });
+    const rawText = await res.text();
+    if (!res.ok) {
+      const parsed = parsePgRpcError(rawText, res.status);
+      return { ok: false, code: parsed.code, status: parsed.status, error: parsed.message };
+    }
+    const parsed = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {};
+    return { ok: true, data: parsed };
+  } catch (err) {
+    return {
+      ok: false,
+      code: 'network_error',
+      status: 503,
+      error: err instanceof Error ? err.message : 'Network error loading paginated media.',
+    };
+  }
+}
+
+export async function getStorageReconciliationIssuesRpc(
+  target: SupabaseRestTarget | null
+): Promise<
+  | { ok: true; issues: Array<Record<string, unknown>> }
+  | { ok: false; code: string; status: number; error: string }
+> {
+  if (!target?.url || !target?.serviceRoleKey) {
+    return { ok: false, code: 'missing_config', status: 503, error: 'Database not configured.' };
+  }
+  try {
+    const res = await restFetch(target, 'rpc/get_storage_reconciliation_issues', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+    const rawText = await res.text();
+    if (!res.ok) {
+      const parsed = parsePgRpcError(rawText, res.status);
+      return { ok: false, code: parsed.code, status: parsed.status, error: parsed.message };
+    }
+    const parsed = rawText ? (JSON.parse(rawText) as unknown) : [];
+    return { ok: true, issues: Array.isArray(parsed) ? (parsed as Array<Record<string, unknown>>) : [] };
+  } catch (err) {
+    return {
+      ok: false,
+      code: 'network_error',
+      status: 503,
+      error: err instanceof Error ? err.message : 'Network error detecting storage issues.',
+    };
+  }
+}
+
+
+
 

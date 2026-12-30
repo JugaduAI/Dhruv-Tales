@@ -32,6 +32,7 @@ import {
   selectPrimaryPlaybackRef,
   type MediaPlaybackResolution,
 } from '../services/media';
+import { resolveInitialPlaybackDurationSec } from '../services/media/durationHelper';
 import {
   isMediaRefUnavailable,
   MEDIA_UNAVAILABLE_MESSAGE,
@@ -135,6 +136,7 @@ interface AudioPlayerContextValue {
   replayFromChoice: (story: Story, episode: Episode) => Promise<void>;
   setIsExpanded: (expanded: boolean) => void;
   closePlayer: () => void;
+  syncEpisodeMediaUpdate: (updatedEpisode: Episode) => void;
 }
 
 const AudioPlayerContext = createContext<AudioPlayerContextValue | null>(null);
@@ -735,7 +737,7 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
         Number.isFinite(initialDurationSec) &&
         initialDurationSec > 0
           ? initialDurationSec
-          : episode.durationSec;
+          : resolveInitialPlaybackDurationSec({ episode, format: targetFormat });
 
       const handoff: PendingMediaHandoff = {
         targetFormat,
@@ -931,8 +933,11 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
           : prior && !prior.completed && prior.positionSec > 2
             ? prior.positionSec
             : 0;
-      const initialDurationSec =
-        prior && prior.durationSec > 0 ? prior.durationSec : episode.durationSec;
+      const initialDurationSec = resolveInitialPlaybackDurationSec({
+        episode,
+        format: resolvedFormat,
+        priorHistory: prior,
+      });
 
       try {
         await loadMediaForEpisode(
@@ -1425,6 +1430,70 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
     setVideoError(null);
   }, [cancelAutoPlay, getActiveMediaElement, persistProgress]);
 
+  const syncEpisodeMediaUpdate = useCallback(
+    (updatedEpisode: Episode) => {
+      invalidatePlaybackUrlCache(updatedEpisode.id);
+      upsertEpisodes([updatedEpisode]);
+      if (currentEpisodeRef.current?.id === updatedEpisode.id) {
+        currentEpisodeRef.current = updatedEpisode;
+        setCurrentEpisode(updatedEpisode);
+        const formatDur =
+          activeFormatRef.current === 'video'
+            ? updatedEpisode.videoDurationSec
+            : updatedEpisode.audioDurationSec;
+        const nextDur = resolveInitialPlaybackDurationSec({
+          episode: updatedEpisode,
+          format: activeFormatRef.current,
+        });
+        if (typeof formatDur === 'number' && formatDur > 0) {
+          setDuration(formatDur);
+          durationRef.current = formatDur;
+          setCurrentTime((prev) => (prev > formatDur ? formatDur : prev));
+          const activeEl = getActiveMediaElement();
+          if (activeEl && Number.isFinite(activeEl.currentTime) && activeEl.currentTime > formatDur) {
+            try {
+              activeEl.currentTime = formatDur;
+            } catch {
+              // ignore seek errors while media reloads
+            }
+          }
+        } else if (nextDur > 1) {
+          setDuration(nextDur);
+          durationRef.current = nextDur;
+          setCurrentTime((prev) => (prev > nextDur ? nextDur : prev));
+          const activeEl = getActiveMediaElement();
+          if (activeEl && Number.isFinite(activeEl.currentTime) && activeEl.currentTime > nextDur) {
+            try {
+              activeEl.currentTime = nextDur;
+            } catch {
+              // ignore seek errors while media reloads
+            }
+          }
+        } else {
+          // Restored historical version has unmeasured duration — clear stale duration
+          // and wait for authoritative loadedmetadata from the media stream.
+          setDuration(0);
+          durationRef.current = 0;
+          setCurrentTime(0);
+        }
+        const activeStory = currentStoryRef.current;
+        if (activeStory && isPlayingRef.current) {
+          void loadMediaForEpisode(
+            activeStory,
+            updatedEpisode,
+            activeFormatRef.current,
+            0,
+            playbackRateRef.current,
+            true,
+            typeof formatDur === 'number' && formatDur > 0 ? formatDur : undefined,
+            false
+          );
+        }
+      }
+    },
+    [upsertEpisodes, loadMediaForEpisode]
+  );
+
   // Attach shared DOM event listeners to BOTH <audio> and <video>
   const bindMediaListeners = useCallback(
     (el: HTMLMediaElement, format: PlaybackFormat) => {
@@ -1759,6 +1828,7 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
         replayFromChoice,
         setIsExpanded,
         closePlayer,
+        syncEpisodeMediaUpdate,
       }}
     >
       {children}

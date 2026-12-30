@@ -393,6 +393,457 @@ export async function deleteMedia(input: {
   return { deleted: true, objectPath };
 }
 
+export interface ListedObjectVersion {
+  objectPath: string;
+  versionId: string;
+  isLatest: boolean;
+  isDeleteMarker: boolean;
+  sizeBytes: number;
+  lastModified: string | null;
+}
+
+export type ListObjectVersionsResult =
+  | {
+      ok: true;
+      versions: ListedObjectVersion[];
+      deleteMarkers: ListedObjectVersion[];
+      isTruncated: boolean;
+    }
+  | {
+      ok: false;
+      code: 'access_denied' | 'list_versions_failed' | 'network_error';
+      status?: number;
+      missingPermissionHint?: string;
+      error: string;
+    };
+
+export interface DeleteMediaAllVersionsResult {
+  ok: boolean;
+  objectPath: string;
+  verifiedRemoved: boolean;
+  versionsFound: number;
+  versionsDeleted: number;
+  deleteMarkersRemoved: number;
+  usedUnversionedFallback: boolean;
+  missingPermissionHint?: string;
+  httpStatus?: number;
+  error?: string;
+}
+
+function decodeXmlEntities(raw: string): string {
+  return raw
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+function parseListObjectVersionsXml(
+  xml: string,
+  exactObjectPath: string
+): {
+  versions: ListedObjectVersion[];
+  deleteMarkers: ListedObjectVersion[];
+  isTruncated: boolean;
+  nextKeyMarker: string | null;
+  nextVersionIdMarker: string | null;
+} {
+  const versions: ListedObjectVersion[] = [];
+  const deleteMarkers: ListedObjectVersion[] = [];
+
+  const versionRe = /<Version[^>]*>([\s\S]*?)<\/Version>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = versionRe.exec(xml)) !== null) {
+    const block = match[1];
+    const keyRaw = extractXmlTag(block, 'Key');
+    const verRaw = extractXmlTag(block, 'VersionId');
+    if (!keyRaw || !verRaw) continue;
+    const key = decodeXmlEntities(keyRaw);
+    // Strict exact-key match — never include sibling prefix keys
+    if (key !== exactObjectPath) continue;
+    const sizeNum = Number(extractXmlTag(block, 'Size') ?? '0');
+    versions.push({
+      objectPath: key,
+      versionId: decodeXmlEntities(verRaw),
+      isLatest: (extractXmlTag(block, 'IsLatest') ?? '').toLowerCase() === 'true',
+      isDeleteMarker: false,
+      sizeBytes: Number.isFinite(sizeNum) && sizeNum >= 0 ? sizeNum : 0,
+      lastModified: extractXmlTag(block, 'LastModified'),
+    });
+  }
+
+  const markerRe = /<DeleteMarker[^>]*>([\s\S]*?)<\/DeleteMarker>/gi;
+  while ((match = markerRe.exec(xml)) !== null) {
+    const block = match[1];
+    const keyRaw = extractXmlTag(block, 'Key');
+    const verRaw = extractXmlTag(block, 'VersionId');
+    if (!keyRaw || !verRaw) continue;
+    const key = decodeXmlEntities(keyRaw);
+    if (key !== exactObjectPath) continue;
+    deleteMarkers.push({
+      objectPath: key,
+      versionId: decodeXmlEntities(verRaw),
+      isLatest: (extractXmlTag(block, 'IsLatest') ?? '').toLowerCase() === 'true',
+      isDeleteMarker: true,
+      sizeBytes: 0,
+      lastModified: extractXmlTag(block, 'LastModified'),
+    });
+  }
+
+  const isTruncated = (extractXmlTag(xml, 'IsTruncated') ?? '').toLowerCase() === 'true';
+  const nextKeyRaw = extractXmlTag(xml, 'NextKeyMarker');
+  const nextVerRaw = extractXmlTag(xml, 'NextVersionIdMarker');
+
+  return {
+    versions,
+    deleteMarkers,
+    isTruncated,
+    nextKeyMarker: nextKeyRaw ? decodeXmlEntities(nextKeyRaw) : null,
+    nextVersionIdMarker: nextVerRaw ? decodeXmlEntities(nextVerRaw) : null,
+  };
+}
+
+function buildB2PermissionHint(provider: string, action: 'list' | 'delete'): string {
+  if (provider === 'backblaze') {
+    return action === 'list'
+      ? 'Verify the Backblaze B2 Application Key has listFiles capability (and readFiles/deleteFiles for versioned removal) on this bucket.'
+      : 'Verify the Backblaze B2 Application Key has deleteFiles capability (and listFiles to verify permanent removal of all file versions and hide markers).';
+  }
+  return action === 'list'
+    ? 'Verify the storage credentials allow s3:ListBucketVersions on this bucket.'
+    : 'Verify the storage credentials allow s3:DeleteObjectVersion and s3:DeleteObject on this bucket.';
+}
+
+/**
+ * Lists ALL underlying object versions and delete markers strictly matching
+ * `exactObjectPath` (S3 ListObjectVersions / Backblaze B2 S3-compatible API).
+ */
+export async function listObjectVersionsForKey(input: {
+  objectPath: string;
+  config?: StorageConfig;
+  env?: StorageEnv;
+  fetchFn?: typeof fetch;
+  maxPages?: number;
+}): Promise<ListObjectVersionsResult> {
+  const config = input.config ?? resolveStorageConfig(input.env);
+  const creds = assertConfigured(config);
+  const objectPath = assertValidKey(input.objectPath);
+  const fetchImpl = input.fetchFn ?? fetch;
+  const maxPages = Math.min(20, Math.max(1, input.maxPages ?? 10));
+
+  const allVersions: ListedObjectVersion[] = [];
+  const allMarkers: ListedObjectVersion[] = [];
+  let keyMarker: string | undefined;
+  let versionIdMarker: string | undefined;
+  let isTruncated = false;
+
+  try {
+    for (let page = 0; page < maxPages; page++) {
+      const signed = await signS3Request({
+        creds,
+        method: 'GET',
+        queryParams: {
+          versions: '',
+          prefix: objectPath,
+          'max-keys': '100',
+          ...(keyMarker ? { 'key-marker': keyMarker } : {}),
+          ...(versionIdMarker ? { 'version-id-marker': versionIdMarker } : {}),
+        },
+        payloadHash: EMPTY_PAYLOAD_SHA256,
+      });
+
+      const res = await fetchImpl(signed.url, {
+        method: 'GET',
+        headers: signed.headers,
+        cache: 'no-store',
+      });
+
+      if (!res.ok) {
+        const errXml = await res.text().catch(() => '');
+        if (res.status === 403) {
+          return {
+            ok: false,
+            code: 'access_denied',
+            status: 403,
+            missingPermissionHint: buildB2PermissionHint(config.provider, 'list'),
+            error: formatStorageHttpError('ListObjectVersions', config.provider, 403, errXml),
+          };
+        }
+        return {
+          ok: false,
+          code: 'list_versions_failed',
+          status: res.status,
+          error: formatStorageHttpError('ListObjectVersions', config.provider, res.status, errXml),
+        };
+      }
+
+      const xml = await res.text();
+      const parsed = parseListObjectVersionsXml(xml, objectPath);
+      allVersions.push(...parsed.versions);
+      allMarkers.push(...parsed.deleteMarkers);
+      isTruncated = parsed.isTruncated;
+
+      if (!parsed.isTruncated || !parsed.nextKeyMarker) {
+        break;
+      }
+      // Optimization: stop paging if lexicographical key marker has passed exactObjectPath
+      if (parsed.nextKeyMarker > objectPath) {
+        isTruncated = false;
+        break;
+      }
+      keyMarker = parsed.nextKeyMarker;
+      versionIdMarker = parsed.nextVersionIdMarker ?? undefined;
+    }
+
+    return {
+      ok: true,
+      versions: allVersions,
+      deleteMarkers: allMarkers,
+      isTruncated,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      code: 'network_error',
+      error: err instanceof Error ? err.message : 'Network error listing object versions.',
+    };
+  }
+}
+
+/**
+ * Permanently deletes an object AND ALL underlying file versions & delete markers
+ * matching the EXACT object path, then verifies removal before reporting success.
+ *
+ * CRITICAL:
+ * - A plain S3 DELETE on a versioned B2 bucket only creates a hide/delete marker
+ *   and does NOT free storage! This function explicitly removes every exact-key
+ *   <Version> and <DeleteMarker> using `?versionId=<id>`.
+ * - Delete markers alone are NEVER reported as permanently freed storage.
+ * - Fails safely with actionable permission guidance on HTTP 403.
+ */
+export async function deleteMediaAllVersions(input: {
+  objectPath: string;
+  config?: StorageConfig;
+  env?: StorageEnv;
+  fetchFn?: typeof fetch;
+}): Promise<DeleteMediaAllVersionsResult> {
+  const config = input.config ?? resolveStorageConfig(input.env);
+  const creds = assertConfigured(config);
+  const objectPath = assertValidKey(input.objectPath);
+  const fetchImpl = input.fetchFn ?? fetch;
+
+  // 1. Inspect ALL existing versions and delete markers for the exact key
+  const listRes = await listObjectVersionsForKey({
+    objectPath,
+    config,
+    fetchFn: fetchImpl,
+  });
+
+  if (!listRes.ok) {
+    return {
+      ok: false,
+      objectPath,
+      verifiedRemoved: false,
+      versionsFound: 0,
+      versionsDeleted: 0,
+      deleteMarkersRemoved: 0,
+      usedUnversionedFallback: false,
+      httpStatus: listRes.status,
+      missingPermissionHint: listRes.missingPermissionHint,
+      error: listRes.error,
+    };
+  }
+
+  if (listRes.isTruncated) {
+    return {
+      ok: false,
+      objectPath,
+      verifiedRemoved: false,
+      versionsFound: listRes.versions.length + listRes.deleteMarkers.length,
+      versionsDeleted: 0,
+      deleteMarkersRemoved: 0,
+      usedUnversionedFallback: false,
+      error:
+        'Version listing was truncated before all stored versions could be inspected. Storage has NOT been marked permanently deleted; retry later.',
+    };
+  }
+
+  const allEntries = [...listRes.versions, ...listRes.deleteMarkers];
+  let versionsDeleted = 0;
+  let deleteMarkersRemoved = 0;
+  let usedUnversionedFallback = false;
+
+  // 2. Delete every matching Version and DeleteMarker by exact versionId
+  if (allEntries.length > 0) {
+    for (const entry of allEntries) {
+      const signed = await signS3Request({
+        creds,
+        method: 'DELETE',
+        objectKey: objectPath,
+        queryParams:
+          entry.versionId && entry.versionId !== 'null'
+            ? { versionId: entry.versionId }
+            : undefined,
+        payloadHash: EMPTY_PAYLOAD_SHA256,
+      });
+
+      const res = await fetchImpl(signed.url, {
+        method: 'DELETE',
+        headers: signed.headers,
+        cache: 'no-store',
+      });
+
+      if (!res.ok && res.status !== 204 && res.status !== 404) {
+        const errXml = await res.text().catch(() => '');
+        return {
+          ok: false,
+          objectPath,
+          verifiedRemoved: false,
+          versionsFound: allEntries.length,
+          versionsDeleted,
+          deleteMarkersRemoved,
+          usedUnversionedFallback: false,
+          httpStatus: res.status,
+          missingPermissionHint:
+            res.status === 403 ? buildB2PermissionHint(config.provider, 'delete') : undefined,
+          error: formatStorageHttpError(
+            `DeleteObjectVersion (${entry.isDeleteMarker ? 'marker' : 'version'})`,
+            config.provider,
+            res.status,
+            errXml
+          ),
+        };
+      }
+
+      if (entry.isDeleteMarker) {
+        deleteMarkersRemoved += 1;
+      } else {
+        versionsDeleted += 1;
+      }
+    }
+  } else {
+    // 3. Bucket returned zero versions (either already gone or unversioned bucket)
+    const meta = await getMediaMetadata({
+      objectPath,
+      config,
+      fetchFn: fetchImpl,
+    }).catch(() => null);
+
+    if (meta === null) {
+      return {
+        ok: false,
+        objectPath,
+        verifiedRemoved: false,
+        versionsFound: 0,
+        versionsDeleted: 0,
+        deleteMarkersRemoved: 0,
+        usedUnversionedFallback: true,
+        error: 'Could not verify whether the object exists in storage before deleting.',
+      };
+    }
+
+    if (meta.exists) {
+      usedUnversionedFallback = true;
+      const signed = await signS3Request({
+        creds,
+        method: 'DELETE',
+        objectKey: objectPath,
+        payloadHash: EMPTY_PAYLOAD_SHA256,
+      });
+      const res = await fetchImpl(signed.url, {
+        method: 'DELETE',
+        headers: signed.headers,
+        cache: 'no-store',
+      });
+      if (!res.ok && res.status !== 204 && res.status !== 404) {
+        const errXml = await res.text().catch(() => '');
+        return {
+          ok: false,
+          objectPath,
+          verifiedRemoved: false,
+          versionsFound: 1,
+          versionsDeleted: 0,
+          deleteMarkersRemoved: 0,
+          usedUnversionedFallback: true,
+          httpStatus: res.status,
+          missingPermissionHint:
+            res.status === 403 ? buildB2PermissionHint(config.provider, 'delete') : undefined,
+          error: formatStorageHttpError('DeleteObject', config.provider, res.status, errXml),
+        };
+      }
+      versionsDeleted = 1;
+    }
+  }
+
+  // 4. Verify permanent removal — zero versions AND zero delete markers may remain
+  const verifyRes = await listObjectVersionsForKey({
+    objectPath,
+    config,
+    fetchFn: fetchImpl,
+  });
+
+  if (!verifyRes.ok) {
+    return {
+      ok: false,
+      objectPath,
+      verifiedRemoved: false,
+      versionsFound: allEntries.length,
+      versionsDeleted,
+      deleteMarkersRemoved,
+      usedUnversionedFallback,
+      httpStatus: verifyRes.status,
+      missingPermissionHint: verifyRes.missingPermissionHint,
+      error: `Deletion requested, but post-delete verification failed: ${verifyRes.error}`,
+    };
+  }
+
+  const remainingTotal = verifyRes.versions.length + verifyRes.deleteMarkers.length;
+  if (remainingTotal > 0 || verifyRes.isTruncated) {
+    return {
+      ok: false,
+      objectPath,
+      verifiedRemoved: false,
+      versionsFound: allEntries.length + remainingTotal,
+      versionsDeleted,
+      deleteMarkersRemoved,
+      usedUnversionedFallback,
+      error: `Verification found ${verifyRes.versions.length} remaining file version(s) and ${verifyRes.deleteMarkers.length} delete marker(s). Storage has NOT been marked permanently deleted.`,
+    };
+  }
+
+  // Extra HEAD check if we used unversioned fallback
+  if (usedUnversionedFallback) {
+    const postMeta = await getMediaMetadata({
+      objectPath,
+      config,
+      fetchFn: fetchImpl,
+    }).catch(() => null);
+    if (!postMeta || postMeta.exists) {
+      return {
+        ok: false,
+        objectPath,
+        verifiedRemoved: false,
+        versionsFound: 1,
+        versionsDeleted,
+        deleteMarkersRemoved,
+        usedUnversionedFallback: true,
+        error: 'Post-delete verification could not confirm the object was removed.',
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    objectPath,
+    verifiedRemoved: true,
+    versionsFound: allEntries.length || versionsDeleted,
+    versionsDeleted,
+    deleteMarkersRemoved,
+    usedUnversionedFallback,
+  };
+}
+
 /**
  * Resolves the canonical delivery URL for an object path.
  * Never returns permanent raw origin bucket URLs.

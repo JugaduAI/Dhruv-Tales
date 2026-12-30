@@ -26,6 +26,72 @@ export interface DirectStorageUploadResult {
   mimeType: string;
   assetId?: string;
   detectedFormat?: string;
+  durationSec?: number;
+  originalFileName?: string;
+  status?: string;
+  staged?: boolean;
+  ownerUid?: string | null;
+  uploadedByUid?: string | null;
+}
+
+/**
+ * Probes the real duration of a local audio/video file in the browser using
+ * an off-screen media element. Fails softly (returns null) in non-DOM tests
+ * or if the browser cannot parse metadata within timeoutMs.
+ */
+export function probeLocalMediaDurationSec(
+  file: File,
+  category: StorageUploadCategory,
+  timeoutMs = 5000
+): Promise<number | null> {
+  if (category !== 'audio' && category !== 'video') {
+    return Promise.resolve(null);
+  }
+  if (
+    typeof document === 'undefined' ||
+    typeof URL === 'undefined' ||
+    typeof URL.createObjectURL !== 'function'
+  ) {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const objectUrl = URL.createObjectURL(file);
+    const el = document.createElement(category === 'video' ? 'video' : 'audio');
+    el.preload = 'metadata';
+
+    const finish = (val: number | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      el.onloadedmetadata = null;
+      el.onerror = null;
+      try {
+        el.src = '';
+        el.load();
+      } catch {
+        // ignore cleanup errors
+      }
+      try {
+        URL.revokeObjectURL(objectUrl);
+      } catch {
+        // ignore revoke errors
+      }
+      resolve(val);
+    };
+
+    const timer = setTimeout(() => finish(null), timeoutMs);
+    el.onloadedmetadata = () => {
+      const d = el.duration;
+      if (typeof d === 'number' && Number.isFinite(d) && d > 0) {
+        finish(Math.max(1, Math.min(86400, Math.round(d))));
+      } else {
+        finish(null);
+      }
+    };
+    el.onerror = () => finish(null);
+    el.src = objectUrl;
+  });
 }
 
 export interface StorageConfigSummary {
@@ -227,6 +293,7 @@ export async function uploadMediaDirectToStorage(input: {
   episodeNumber?: number;
   category: StorageUploadCategory;
   purpose?: StorageUploadPurpose;
+  stageOnly?: boolean;
   maxRetries?: number;
   onProgress?: (ev: UploadProgressEvent) => void;
 }): Promise<DirectStorageUploadResult> {
@@ -236,6 +303,7 @@ export async function uploadMediaDirectToStorage(input: {
   }
 
   const purpose = input.purpose ?? 'episode';
+  const durationPromise = probeLocalMediaDurationSec(input.file, input.category).catch(() => null);
   const pendingKey = buildPendingUploadKey({
     file: input.file,
     storyId: input.storyId,
@@ -332,6 +400,8 @@ export async function uploadMediaDirectToStorage(input: {
     stage: 'verifying',
   });
 
+  const probedDurationSec = await durationPromise;
+
   const confirmRes = await fetchApiJson<{
     ok?: boolean;
     mediaRef?: MediaRef;
@@ -340,6 +410,10 @@ export async function uploadMediaDirectToStorage(input: {
     mimeType?: string;
     assetId?: string;
     detectedFormat?: string;
+    status?: string;
+    staged?: boolean;
+    ownerUid?: string | null;
+    uploadedByUid?: string | null;
     code?: string;
     error?: string;
   }>('/api/storage/confirm-upload', {
@@ -348,7 +422,10 @@ export async function uploadMediaDirectToStorage(input: {
       objectPath,
       storyId: input.storyId,
       episodeId: input.episodeId,
+      ...(input.stageOnly ? { stageOnly: true } : {}),
       ...(allocationToken ? { allocationToken } : {}),
+      ...(probedDurationSec ? { durationSec: probedDurationSec } : {}),
+      ...(input.file.name ? { originalFileName: input.file.name } : {}),
     }),
   });
 
@@ -387,6 +464,215 @@ export async function uploadMediaDirectToStorage(input: {
     mimeType: confirmRes.data.mimeType ?? input.file.type,
     ...(confirmRes.data.assetId ? { assetId: confirmRes.data.assetId } : {}),
     detectedFormat: confirmRes.data.detectedFormat,
+    ...(probedDurationSec ? { durationSec: probedDurationSec } : {}),
+    ...(input.file.name ? { originalFileName: input.file.name } : {}),
+    ...(confirmRes.data.status ? { status: confirmRes.data.status } : {}),
+    ...(confirmRes.data.staged !== undefined ? { staged: Boolean(confirmRes.data.staged) } : {}),
+    ...(confirmRes.data.ownerUid !== undefined ? { ownerUid: confirmRes.data.ownerUid } : {}),
+    ...(confirmRes.data.uploadedByUid !== undefined
+      ? { uploadedByUid: confirmRes.data.uploadedByUid }
+      : {}),
+  };
+}
+
+export class StorageApiError extends Error {
+  status: number;
+  code: string;
+
+  constructor(message: string, status: number, code: string) {
+    super(message);
+    this.name = 'StorageApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export function isStaleMediaConflictError(err: unknown): boolean {
+  if (!err) return false;
+  if (err instanceof StorageApiError) {
+    return err.status === 409 || err.code === 'stale_media_revision';
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  const code = typeof (err as { code?: unknown }).code === 'string' ? (err as { code: string }).code : '';
+  return (
+    code === 'stale_media_revision' ||
+    msg.toLowerCase().includes('updated in another session') ||
+    msg.toLowerCase().includes('stale_media_revision')
+  );
+}
+
+export interface CommitEpisodeMediaResult {
+  ok: boolean;
+  skippedPreMigration?: boolean;
+  data?: Record<string, unknown>;
+}
+
+/**
+ * Atomically links newly uploaded (NULL episode_id) files and/or activates staged
+ * replacement uploads when an episode is explicitly saved.
+ */
+export async function commitEpisodeMediaSelection(input: {
+  storyId: string;
+  episodeId: string;
+  audioObjectPath?: string | null;
+  videoObjectPath?: string | null;
+  audioStorageObjectId?: string | null;
+  videoStorageObjectId?: string | null;
+  audioDurationSec?: number | null;
+  videoDurationSec?: number | null;
+  episodeDurationSec?: number | null;
+  expectedAudioRevision?: number | null;
+  expectedVideoRevision?: number | null;
+  expectedAudioPath?: string | null;
+  expectedVideoPath?: string | null;
+}): Promise<CommitEpisodeMediaResult> {
+  const audioPath = input.audioObjectPath?.trim() || null;
+  const videoPath = input.videoObjectPath?.trim() || null;
+  const audioObjId = input.audioStorageObjectId?.trim() || null;
+  const videoObjId = input.videoStorageObjectId?.trim() || null;
+  if (
+    !(audioPath && audioPath.startsWith('Dhruv-Tales/')) &&
+    !(videoPath && videoPath.startsWith('Dhruv-Tales/')) &&
+    !audioObjId &&
+    !videoObjId
+  ) {
+    return { ok: true };
+  }
+
+  const res = await fetchApiJson<{
+    ok?: boolean;
+    code?: string;
+    error?: string;
+    data?: Record<string, unknown>;
+  }>('/api/storage/commit-episode-media', {
+    method: 'POST',
+    body: JSON.stringify({
+      storyId: input.storyId,
+      episodeId: input.episodeId,
+      audioObjectPath: audioPath && audioPath.startsWith('Dhruv-Tales/') ? audioPath : null,
+      videoObjectPath: videoPath && videoPath.startsWith('Dhruv-Tales/') ? videoPath : null,
+      ...(audioObjId ? { audioStorageObjectId: audioObjId } : {}),
+      ...(videoObjId ? { videoStorageObjectId: videoObjId } : {}),
+      ...(typeof input.audioDurationSec === 'number' && input.audioDurationSec > 0
+        ? { audioDurationSec: Math.round(input.audioDurationSec) }
+        : {}),
+      ...(typeof input.videoDurationSec === 'number' && input.videoDurationSec > 0
+        ? { videoDurationSec: Math.round(input.videoDurationSec) }
+        : {}),
+      ...(typeof input.episodeDurationSec === 'number' && input.episodeDurationSec > 0
+        ? { episodeDurationSec: Math.round(input.episodeDurationSec) }
+        : {}),
+      ...(typeof input.expectedAudioRevision === 'number'
+        ? { expectedAudioRevision: input.expectedAudioRevision }
+        : {}),
+      ...(typeof input.expectedVideoRevision === 'number'
+        ? { expectedVideoRevision: input.expectedVideoRevision }
+        : {}),
+      ...(input.expectedAudioPath !== undefined ? { expectedAudioPath: input.expectedAudioPath } : {}),
+      ...(input.expectedVideoPath !== undefined ? { expectedVideoPath: input.expectedVideoPath } : {}),
+    }),
+  });
+
+  if (!res.ok) {
+    const code = (res.code || res.data?.code || 'commit_failed').toLowerCase();
+    if (code === 'migration_missing') {
+      return { ok: true, skippedPreMigration: true };
+    }
+    throw new StorageApiError(
+      res.error || res.data?.error || 'Episode saved, but committing media selection failed.',
+      res.status || 500,
+      code
+    );
+  }
+
+  return { ok: true, data: res.data?.data ?? (res.data as Record<string, unknown> | undefined) };
+}
+
+export interface SaveEpisodeAtomicInput {
+  mode: 'create' | 'update';
+  storyId: string;
+  episodeId: string;
+  episodeNumber: number;
+  title: string;
+  titleHi: string;
+  description?: string;
+  descriptionHi?: string;
+  durationSec: number;
+  priceCoins: number;
+  isEnding?: boolean;
+  choicePoint?: Record<string, unknown> | null;
+  clearChoicePoint?: boolean;
+  audioRef?: MediaRef | null;
+  videoMediaRef?: MediaRef | null;
+  audioDurationSec?: number | null;
+  videoDurationSec?: number | null;
+  expectedAudioRevision?: number | null;
+  expectedVideoRevision?: number | null;
+  expectedAudioPath?: string | null;
+  expectedVideoPath?: string | null;
+  updateAudioSlot?: boolean;
+  updateVideoSlot?: boolean;
+  updateChoicePoint?: boolean;
+  updateIsEnding?: boolean;
+  updateTitleHi?: boolean;
+  updateDescription?: boolean;
+  updateDescriptionHi?: boolean;
+  updateDurationSec?: boolean;
+  updatePriceStars?: boolean;
+  updateEpisodeNumber?: boolean;
+}
+
+export interface SaveEpisodeAtomicResult {
+  ok: true;
+  skippedPreMigration?: boolean;
+  idempotent?: boolean;
+  episodeId?: string;
+  storyId?: string;
+  audioMediaRevision?: number;
+  videoMediaRevision?: number;
+  audioDurationSec?: number | null;
+  videoDurationSec?: number | null;
+  durationSec?: number;
+  audioRef?: MediaRef | null;
+  videoMediaRef?: MediaRef | null;
+  mediaRef?: MediaRef | null;
+  episodeCount?: number;
+  storyFormat?: string;
+  mediaCommitted?: boolean;
+}
+
+/**
+ * Single-transaction episode create/update + media commit + OCC validation.
+ * Returns `skippedPreMigration: true` ONLY when the Phase 3.5 SQL function is absent.
+ * Throws `StorageApiError` with HTTP 409 / `stale_media_revision` on stale concurrent saves.
+ */
+export async function saveEpisodeWithMediaAtomic(
+  input: SaveEpisodeAtomicInput
+): Promise<SaveEpisodeAtomicResult> {
+  const res = await fetchApiJson<SaveEpisodeAtomicResult & { ok?: boolean; code?: string; error?: string }>(
+    '/api/storage/save-episode-atomic',
+    {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }
+  );
+
+  if (!res.ok) {
+    const code = (res.code || res.data?.code || 'atomic_save_failed').toLowerCase();
+    if (code === 'migration_missing' || (res.unreachable && res.status === 404)) {
+      return { ok: true, skippedPreMigration: true };
+    }
+    throw new StorageApiError(
+      res.error || res.data?.error || 'Unable to save episode safely. Please refresh and try again.',
+      res.status || 500,
+      code
+    );
+  }
+
+  return {
+    ...(res.data ?? {}),
+    ok: true,
+    mediaCommitted: res.data?.mediaCommitted ?? true,
   };
 }
 

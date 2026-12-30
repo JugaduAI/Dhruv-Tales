@@ -1,19 +1,22 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
-  AlertTriangle,
-  ArrowRightLeft,
-  CheckCircle2,
   Database,
   HardDrive,
+  History,
   Loader2,
   RefreshCw,
+  RotateCcw,
   Save,
   ShieldCheck,
   ShieldAlert,
   Trash2,
+  Users,
+  AlertTriangle,
+  ArrowRightLeft,
+  CheckCircle2,
+  BookOpen,
 } from 'lucide-react';
 import {
-  deleteStorageObjectByPath,
   getAdminStorageUsage,
   runAdminStorageMigration,
   updateAdminStorageLimits,
@@ -22,6 +25,19 @@ import {
   type MigrationDestinationInput,
   type StorageUsageMetric,
 } from '../../services/media/storageUploadClient';
+import {
+  fetchAdminMediaAnalytics,
+  fetchArchivedPreviewUrl,
+  formatStorageBytes,
+  manuallyReconcileMediaObject,
+  reconcileMediaAssociations,
+  retryMediaDeletionOperation,
+  type AdminMediaAnalyticsResponse,
+  type StorageInconsistencyItem,
+} from '../../services/media/mediaManagerClient';
+import { fetchEpisodesPage } from '../../services/supabase/catalogService';
+import type { Episode } from '../../types';
+import { CreatorMediaManager } from '../studio/CreatorMediaManager';
 import { useLanguage } from '../../hooks/useLanguage';
 
 function formatBytes(bytes: number): string {
@@ -96,43 +112,149 @@ export const AdminStorageDashboard: React.FC = () => {
   const [resumeKeys, setResumeKeys] = useState<string[]>([]);
   const [migrating, setMigrating] = useState(false);
   const [migrationResult, setMigrationResult] = useState<Record<string, unknown> | null>(null);
-  const [deletingPath, setDeletingPath] = useState<string | null>(null);
 
-  const handleDeleteSuperseded = async (objectPath: string) => {
-    setDeletingPath(objectPath);
+  // Phase 3.3 Admin Media Analytics & Recovery
+  const [mediaAnalytics, setMediaAnalytics] = useState<AdminMediaAnalyticsResponse | null>(null);
+  const [analyticsError, setAnalyticsError] = useState<string | null>(null);
+  const [retryingOpId, setRetryingOpId] = useState<string | null>(null);
+  const [adminOwnerFilter, setAdminOwnerFilter] = useState<string>('');
+  const [managerRefreshKey, setManagerRefreshKey] = useState(0);
+
+  const [reconciling, setReconciling] = useState(false);
+
+  // Phase 3.5 Manual Reconciliation Modal state (Admin-only, never auto-activates archived media)
+  const [manualRecTarget, setManualRecTarget] = useState<StorageInconsistencyItem | null>(null);
+  const [manualRecEpisodes, setManualRecEpisodes] = useState<Episode[]>([]);
+  const [manualRecLoadingEps, setManualRecLoadingEps] = useState(false);
+  const [manualRecEpisodeId, setManualRecEpisodeId] = useState('');
+  const [manualRecSlot, setManualRecSlot] = useState<'audio' | 'video'>('audio');
+  const [manualRecPreviewUrl, setManualRecPreviewUrl] = useState<string | null>(null);
+  const [manualRecPreviewErr, setManualRecPreviewErr] = useState<string | null>(null);
+  const [manualRecSubmitting, setManualRecSubmitting] = useState(false);
+  const [manualRecError, setManualRecError] = useState<string | null>(null);
+
+  const openManualReconcile = async (item: StorageInconsistencyItem) => {
+    if (!item.storageObjectId) return;
+    setManualRecTarget(item);
+    setManualRecEpisodes([]);
+    setManualRecEpisodeId('');
+    setManualRecSlot(item.objectPath?.toLowerCase().includes('/video/') ? 'video' : 'audio');
+    setManualRecPreviewUrl(null);
+    setManualRecPreviewErr(null);
+    setManualRecError(null);
+    setManualRecLoadingEps(true);
+    try {
+      const [epPage, previewRes] = await Promise.all([
+        fetchEpisodesPage({
+          storyId: item.storyId,
+          page: 1,
+          pageSize: 100,
+          includeDeleted: false,
+          forceRefresh: true,
+        }),
+        fetchArchivedPreviewUrl(item.storageObjectId).catch((err) => ({
+          ok: false as const,
+          error: err instanceof Error ? err.message : 'Preview unavailable.',
+        })),
+      ]);
+      setManualRecEpisodes(epPage.episodes);
+      if (epPage.episodes.length > 0) {
+        setManualRecEpisodeId(epPage.episodes[0].id);
+      }
+      if ('url' in previewRes && previewRes.url) {
+        setManualRecPreviewUrl(previewRes.url);
+      } else if ('error' in previewRes) {
+        setManualRecPreviewErr(previewRes.error);
+      }
+    } catch (err) {
+      setManualRecError(err instanceof Error ? err.message : 'Unable to load story episodes.');
+    } finally {
+      setManualRecLoadingEps(false);
+    }
+  };
+
+  const handleConfirmManualReconcile = async () => {
+    if (!manualRecTarget?.storageObjectId || !manualRecEpisodeId) return;
+    setManualRecSubmitting(true);
+    setManualRecError(null);
     setNotice(null);
     try {
-      await deleteStorageObjectByPath(objectPath);
-      setData((prev) =>
-        prev
-          ? {
-              ...prev,
-              supersededObjects: (prev.supersededObjects ?? []).filter(
-                (item) => item.objectPath !== objectPath
-              ),
-            }
-          : prev
-      );
+      await manuallyReconcileMediaObject({
+        storageObjectId: manualRecTarget.storageObjectId,
+        episodeId: manualRecEpisodeId,
+        slot: manualRecSlot,
+      });
       setNotice({
         type: 'success',
-        text: `Manually deleted old version: ${objectPath}`,
+        text: 'Media record manually linked to the selected episode. Archived media was NOT auto-activated — review and click Restore if you want to make it active.',
       });
-      void loadUsage();
+      setManualRecTarget(null);
+      setManagerRefreshKey((k) => k + 1);
+      await loadAnalytics();
+    } catch (err) {
+      setManualRecError(
+        err instanceof Error ? err.message : 'Manual reconciliation failed.'
+      );
+    } finally {
+      setManualRecSubmitting(false);
+    }
+  };
+
+  const handleReconcileMedia = async () => {
+    setReconciling(true);
+    setNotice(null);
+    try {
+      const res = await reconcileMediaAssociations();
+      const linked = Number(res.result.linkedByExactMatch ?? 0) || 0;
+      const flagged = Number(res.result.flaggedAmbiguousOrMissing ?? 0) || 0;
+      const owners = Number(res.result.ownersAligned ?? 0) || 0;
+      setNotice({
+        type: 'success',
+        text: `Media reconciliation complete: ${owners} owner(s) aligned, ${linked} file(s) linked by exact path, ${flagged} flagged for manual review.`,
+      });
+      setManagerRefreshKey((k) => k + 1);
+      await loadAnalytics();
     } catch (err) {
       setNotice({
         type: 'error',
-        text: err instanceof Error ? err.message : 'Unable to delete old version.',
+        text: err instanceof Error ? err.message : 'Unable to reconcile media associations.',
       });
     } finally {
-      setDeletingPath(null);
+      setReconciling(false);
     }
   };
+
+  const handleManageSupersededInManager = () => {
+    const el = document.querySelector('[data-testid="admin-media-manager"]');
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+    setNotice({
+      type: 'success',
+      text: 'Managed media files must be reviewed and deleted through the Platform Media & Version Manager below so safety checks and audit logs run.',
+    });
+  };
+
+  const loadAnalytics = useCallback(async () => {
+    setAnalyticsError(null);
+    try {
+      const res = await fetchAdminMediaAnalytics();
+      setMediaAnalytics(res);
+    } catch (err) {
+      setAnalyticsError(
+        err instanceof Error ? err.message : 'Unable to load detailed media analytics.'
+      );
+    }
+  }, []);
 
   const loadUsage = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const res = await getAdminStorageUsage();
+      const [res] = await Promise.all([
+        getAdminStorageUsage(),
+        loadAnalytics(),
+      ]);
       setData(res);
       setLimitDraft(res.limits);
     } catch (err) {
@@ -140,7 +262,30 @@ export const AdminStorageDashboard: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [loadAnalytics]);
+
+  const handleRetryDeletion = async (operationId: string) => {
+    setRetryingOpId(operationId);
+    setNotice(null);
+    try {
+      const res = await retryMediaDeletionOperation(operationId);
+      setNotice({
+        type: 'success',
+        text: res.recovered
+          ? `Deletion recovered and finalized (${res.status}).`
+          : `Deletion operation retried (${res.status}).`,
+      });
+      await loadUsage();
+      setManagerRefreshKey((k) => k + 1);
+    } catch (err) {
+      setNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to retry deletion operation.',
+      });
+    } finally {
+      setRetryingOpId(null);
+    }
+  };
 
   useEffect(() => {
     void loadUsage();
@@ -699,8 +844,8 @@ export const AdminStorageDashboard: React.FC = () => {
             )}
           </div>
 
-          {/* Superseded / Old Versions (Manual Admin Cleanup Only — Never Auto-Deleted) */}
-          {(data.supersededObjects?.length ?? 0) > 0 && (
+          {/* Superseded / Old Versions (Legacy Path Fallback — prefer Media Manager below) */}
+          {(data.supersededObjects?.length ?? 0) > 0 && !mediaAnalytics && (
             <div className="rounded-2xl bg-[#141418] border border-amber-400/25 p-5 space-y-3">
               <div className="flex flex-wrap items-start justify-between gap-2 border-b border-white/[0.07] pb-3">
                 <div className="space-y-0.5">
@@ -737,19 +882,473 @@ export const AdminStorageDashboard: React.FC = () => {
                     </div>
                     <button
                       type="button"
-                      disabled={deletingPath === obj.objectPath}
-                      onClick={() => void handleDeleteSuperseded(obj.objectPath)}
-                      className="min-h-[32px] px-2.5 rounded-lg border border-rose-500/35 text-rose-300 hover:bg-rose-500/15 disabled:opacity-50 text-[11px] font-medium inline-flex items-center gap-1 shrink-0"
+                      onClick={handleManageSupersededInManager}
+                      className="min-h-[32px] px-2.5 rounded-lg border border-amber-400/35 text-amber-200 hover:bg-amber-500/15 text-[11px] font-medium inline-flex items-center gap-1 shrink-0"
                     >
-                      {deletingPath === obj.objectPath ? (
-                        <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
-                      ) : (
-                        <Trash2 className="w-3 h-3" aria-hidden="true" />
-                      )}
-                      Delete
+                      Manage in Media Manager
                     </button>
                   </div>
                 ))}
+              </div>
+            </div>
+          )}
+
+          {/* Phase 3.3 Platform Media Usage Breakdown, Creator/Story Tables, Recovery & Audit */}
+          {analyticsError && (
+            <div className="rounded-xl bg-amber-500/10 border border-amber-500/35 px-4 py-3 text-xs text-amber-200 flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+              <span>Detailed media analytics unavailable: {analyticsError}</span>
+            </div>
+          )}
+
+          {mediaAnalytics && (
+            <div data-testid="admin-media-analytics" className="space-y-6">
+              {/* Platform Breakdown KPIs */}
+              <div className="rounded-2xl bg-[#141418] border border-white/[0.08] p-5 space-y-4">
+                <div className="flex flex-wrap items-start justify-between gap-2 border-b border-white/[0.07] pb-3">
+                  <div>
+                    <h3 className="text-sm font-semibold text-[#F5F3EE]">
+                      {lang === 'hi'
+                        ? 'प्लेटफ़ॉर्म मीडिया उपयोग विश्लेषण'
+                        : 'Platform Media Usage Breakdown'}
+                    </h3>
+                    <p className="text-[11px] text-[#9B968B]">
+                      Deduplicated by unique object path. Permanent retention is active — archived media is never auto-deleted.
+                    </p>
+                  </div>
+                  {!mediaAnalytics.phase33ColumnsAvailable && (
+                    <span className="text-[11px] text-amber-300">
+                      Phase 3.3 SQL migration pending
+                    </span>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-2 lg:grid-cols-6 gap-3 tabular-nums">
+                  <div className="rounded-xl bg-[#0B0B0E] border border-white/[0.06] p-3.5 space-y-1">
+                    <p className="text-[11px] text-[#A39E93]">Total Measured</p>
+                    <p className="font-display text-lg font-semibold text-[#F5F3EE]">
+                      {formatStorageBytes(mediaAnalytics.usage.totalUsedBytes)}
+                    </p>
+                    <p className="text-[10px] text-[#8A857B]">
+                      {mediaAnalytics.usage.distinctObjectCount} distinct file(s)
+                    </p>
+                  </div>
+                  <div className="rounded-xl bg-[#0B0B0E] border border-white/[0.06] p-3.5 space-y-1">
+                    <p className="text-[11px] text-[#A39E93]">Active Audio</p>
+                    <p className="font-display text-lg font-semibold text-emerald-300">
+                      {formatStorageBytes(mediaAnalytics.usage.activeAudioBytes)}
+                    </p>
+                  </div>
+                  <div className="rounded-xl bg-[#0B0B0E] border border-white/[0.06] p-3.5 space-y-1">
+                    <p className="text-[11px] text-[#A39E93]">Active Video</p>
+                    <p className="font-display text-lg font-semibold text-emerald-300">
+                      {formatStorageBytes(mediaAnalytics.usage.activeVideoBytes)}
+                    </p>
+                  </div>
+                  <div className="rounded-xl bg-[#0B0B0E] border border-white/[0.06] p-3.5 space-y-1">
+                    <p className="text-[11px] text-[#A39E93]">Archived Audio</p>
+                    <p className="font-display text-lg font-semibold text-amber-300">
+                      {formatStorageBytes(mediaAnalytics.usage.archivedAudioBytes)}
+                    </p>
+                  </div>
+                  <div className="rounded-xl bg-[#0B0B0E] border border-white/[0.06] p-3.5 space-y-1">
+                    <p className="text-[11px] text-[#A39E93]">Archived Video</p>
+                    <p className="font-display text-lg font-semibold text-amber-300">
+                      {formatStorageBytes(mediaAnalytics.usage.archivedVideoBytes)}
+                    </p>
+                  </div>
+                  <div className="rounded-xl bg-[#0B0B0E] border border-white/[0.06] p-3.5 space-y-1">
+                    <p className="text-[11px] text-[#A39E93]">Pending / Failed</p>
+                    <p className="font-display text-lg font-semibold text-rose-300">
+                      {formatStorageBytes(mediaAnalytics.usage.pendingDeletionBytes)}
+                    </p>
+                    <p className="text-[10px] text-[#8A857B]">
+                      {mediaAnalytics.usage.pendingDeletionCount} file(s)
+                    </p>
+                  </div>
+                </div>
+
+                {(mediaAnalytics.usage.missingSizeCount > 0 ||
+                  mediaAnalytics.usage.deletedExcludedCount > 0) && (
+                  <p className="text-[11px] text-[#9B968B] tabular-nums">
+                    Reclaimable archived: {formatStorageBytes(mediaAnalytics.usage.reclaimableArchivedBytes)}
+                    {mediaAnalytics.usage.missingSizeCount > 0
+                      ? ` · ${mediaAnalytics.usage.missingSizeCount} object(s) missing measured size`
+                      : ''}
+                    {mediaAnalytics.usage.deletedExcludedCount > 0
+                      ? ` · ${mediaAnalytics.usage.deletedExcludedCount} deleted record(s) excluded`
+                      : ''}
+                  </p>
+                )}
+              </div>
+
+              {/* Creator-Wise & Story-Wise Usage Tables */}
+              <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+                <div className="rounded-2xl bg-[#141418] border border-white/[0.08] p-5 space-y-3">
+                  <div className="flex items-center justify-between gap-2 border-b border-white/[0.07] pb-2.5">
+                    <h3 className="text-sm font-semibold text-[#F5F3EE] inline-flex items-center gap-2">
+                      <Users className="w-4 h-4 text-[#E5A93C]" aria-hidden="true" />
+                      Creator Storage Usage
+                    </h3>
+                    {adminOwnerFilter && (
+                      <button
+                        type="button"
+                        onClick={() => setAdminOwnerFilter('')}
+                        className="text-[11px] text-[#E5A93C] hover:underline"
+                      >
+                        Clear filter
+                      </button>
+                    )}
+                  </div>
+                  {mediaAnalytics.usage.byCreator.length === 0 ? (
+                    <p className="text-xs text-[#8A857B]">No creator media records found.</p>
+                  ) : (
+                    <div className="overflow-x-auto max-h-72 overflow-y-auto">
+                      <table className="w-full text-left text-xs tabular-nums">
+                        <thead className="text-[10px] uppercase tracking-wider text-[#8A857B] border-b border-white/[0.06]">
+                          <tr>
+                            <th className="py-2 pr-3 font-medium">Creator</th>
+                            <th className="py-2 px-2 font-medium text-right">Files</th>
+                            <th className="py-2 px-2 font-medium text-right">Active</th>
+                            <th className="py-2 px-2 font-medium text-right">Archived</th>
+                            <th className="py-2 pl-2 font-medium text-right">Total</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-white/[0.05]">
+                          {mediaAnalytics.usage.byCreator.map((row) => {
+                            const selected = adminOwnerFilter === row.ownerUid;
+                            return (
+                              <tr
+                                key={row.ownerUid}
+                                onClick={() =>
+                                  setAdminOwnerFilter(selected ? '' : row.ownerUid)
+                                }
+                                className={`cursor-pointer transition-colors ${
+                                  selected ? 'bg-[#E5A93C]/10' : 'hover:bg-white/[0.03]'
+                                }`}
+                              >
+                                <td className="py-2 pr-3 text-[#F5F3EE]">
+                                  <div className="font-medium truncate max-w-[160px]">
+                                    {row.ownerLabel}
+                                  </div>
+                                  <div className="text-[10px] text-[#8A857B]">
+                                    {row.storyCount} stories · A: {formatStorageBytes(row.audioBytes)} · V: {formatStorageBytes(row.videoBytes)}
+                                  </div>
+                                </td>
+                                <td className="py-2 px-2 text-right text-[#D6D2C9]">{row.fileCount}</td>
+                                <td className="py-2 px-2 text-right text-emerald-300">
+                                  {formatStorageBytes(row.activeBytes)}
+                                </td>
+                                <td className="py-2 px-2 text-right text-amber-300">
+                                  {formatStorageBytes(row.archivedBytes)}
+                                </td>
+                                <td className="py-2 pl-2 text-right font-medium text-[#F5F3EE]">
+                                  {formatStorageBytes(row.totalBytes)}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+
+                <div className="rounded-2xl bg-[#141418] border border-white/[0.08] p-5 space-y-3">
+                  <div className="flex items-center justify-between gap-2 border-b border-white/[0.07] pb-2.5">
+                    <h3 className="text-sm font-semibold text-[#F5F3EE] inline-flex items-center gap-2">
+                      <BookOpen className="w-4 h-4 text-[#E5A93C]" aria-hidden="true" />
+                      Story Storage Usage
+                    </h3>
+                    <span className="text-[11px] text-[#8A857B] tabular-nums">
+                      {mediaAnalytics.usage.byStory.length} stories
+                    </span>
+                  </div>
+                  {mediaAnalytics.usage.byStory.length === 0 ? (
+                    <p className="text-xs text-[#8A857B]">No story media records found.</p>
+                  ) : (
+                    <div className="overflow-x-auto max-h-72 overflow-y-auto">
+                      <table className="w-full text-left text-xs tabular-nums">
+                        <thead className="text-[10px] uppercase tracking-wider text-[#8A857B] border-b border-white/[0.06]">
+                          <tr>
+                            <th className="py-2 pr-3 font-medium">Story</th>
+                            <th className="py-2 px-2 font-medium text-right">Files</th>
+                            <th className="py-2 px-2 font-medium text-right">Active</th>
+                            <th className="py-2 px-2 font-medium text-right">Archived</th>
+                            <th className="py-2 pl-2 font-medium text-right">Total</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-white/[0.05]">
+                          {mediaAnalytics.usage.byStory.map((row) => (
+                            <tr key={row.storyId} className="hover:bg-white/[0.03]">
+                              <td className="py-2 pr-3 text-[#F5F3EE]">
+                                <div className="font-medium truncate max-w-[180px]">
+                                  {row.storyTitle}
+                                </div>
+                                {row.missingSizeCount > 0 && (
+                                  <div className="text-[10px] text-amber-300">
+                                    {row.missingSizeCount} missing size
+                                  </div>
+                                )}
+                              </td>
+                              <td className="py-2 px-2 text-right text-[#D6D2C9]">{row.fileCount}</td>
+                              <td className="py-2 px-2 text-right text-emerald-300">
+                                {formatStorageBytes(row.activeBytes)}
+                              </td>
+                              <td className="py-2 px-2 text-right text-amber-300">
+                                {formatStorageBytes(row.archivedBytes)}
+                              </td>
+                              <td className="py-2 pl-2 text-right font-medium text-[#F5F3EE]">
+                                {formatStorageBytes(row.totalBytes)}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Reconciliation & Inconsistency Indicators */}
+              {mediaAnalytics.inconsistencies.length > 0 && (
+                <div className="rounded-2xl bg-[#141418] border border-amber-400/30 p-5 space-y-3">
+                  <div className="flex items-center justify-between gap-2 border-b border-white/[0.07] pb-2.5">
+                    <h3 className="text-sm font-semibold text-amber-200 inline-flex items-center gap-2">
+                      <AlertTriangle className="w-4 h-4 text-amber-400" aria-hidden="true" />
+                      Storage Reconciliation Indicators
+                    </h3>
+                    <div className="flex items-center gap-2">
+                      <span className="text-[11px] text-amber-300 tabular-nums">
+                        {mediaAnalytics.inconsistencies.length} item(s)
+                      </span>
+                      <button
+                        type="button"
+                        disabled={reconciling}
+                        onClick={() => void handleReconcileMedia()}
+                        className="min-h-[32px] px-2.5 rounded-lg border border-amber-400/40 text-amber-200 hover:bg-amber-500/15 disabled:opacity-50 text-[11px] font-medium inline-flex items-center gap-1"
+                      >
+                        {reconciling ? (
+                          <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                        ) : (
+                          <RefreshCw className="w-3 h-3" aria-hidden="true" />
+                        )}
+                        Reconcile Links
+                      </button>
+                    </div>
+                  </div>
+                  <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+                    {mediaAnalytics.inconsistencies.map((item, idx) => (
+                      <div
+                        key={`${item.code}-${item.objectPath || idx}`}
+                        className={`rounded-xl border px-3.5 py-2.5 text-xs flex flex-wrap items-start justify-between gap-2 ${
+                          item.severity === 'error'
+                            ? 'bg-rose-500/10 border-rose-500/35 text-rose-200'
+                            : 'bg-amber-500/10 border-amber-500/30 text-amber-100'
+                        }`}
+                      >
+                        <div className="space-y-0.5 min-w-0">
+                          <p className="font-medium">{item.message}</p>
+                          <p className="text-[10px] opacity-80">
+                            {item.code}
+                            {item.storyId ? ` · Story ${item.storyId}` : ''}
+                            {item.episodeId ? ` · Episode ${item.episodeId}` : ''}
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          {item.storageObjectId && (
+                            <button
+                              type="button"
+                              onClick={() => void openManualReconcile(item)}
+                              className="min-h-[30px] px-2.5 rounded-lg border border-[#E5A93C]/45 text-[#F3C669] hover:bg-[#E5A93C]/15 text-[11px] font-medium whitespace-nowrap"
+                            >
+                              Manual Reconcile
+                            </button>
+                          )}
+                          <span className="text-[10px] uppercase tracking-wider font-semibold">
+                            {item.severity}
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Deletion Operations & Recovery */}
+              <div className="rounded-2xl bg-[#141418] border border-white/[0.08] p-5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] pb-2.5">
+                  <div>
+                    <h3 className="text-sm font-semibold text-[#F5F3EE] inline-flex items-center gap-2">
+                      <RotateCcw className="w-4 h-4 text-[#E5A93C]" aria-hidden="true" />
+                      Deletion Operations & Recovery
+                    </h3>
+                    <p className="text-[11px] text-[#9B968B]">
+                      Tracks versioned Backblaze B2 removals, post-delete verification, and targeted CDN purge status.
+                    </p>
+                  </div>
+                  <span className="text-[11px] text-[#8A857B] tabular-nums">
+                    {mediaAnalytics.deletionOperations.length} recent op(s)
+                  </span>
+                </div>
+
+                {mediaAnalytics.deletionOpsTableMissing ? (
+                  <p className="text-xs text-amber-300">
+                    The deletion operations table is not installed yet. Run the Phase 3.3 SQL migration in Supabase to enable durable deletion tracking and retry recovery.
+                  </p>
+                ) : mediaAnalytics.deletionOperations.length === 0 ? (
+                  <p className="text-xs text-[#8A857B]">No manual deletion operations recorded yet.</p>
+                ) : (
+                  <div className="overflow-x-auto max-h-72 overflow-y-auto">
+                    <table className="w-full text-left text-xs tabular-nums">
+                      <thead className="text-[10px] uppercase tracking-wider text-[#8A857B] border-b border-white/[0.06]">
+                        <tr>
+                          <th className="py-2 pr-3 font-medium">Media</th>
+                          <th className="py-2 px-2 font-medium">Status</th>
+                          <th className="py-2 px-2 font-medium">Versions</th>
+                          <th className="py-2 px-2 font-medium">CDN Purge</th>
+                          <th className="py-2 px-2 font-medium text-right">Attempts</th>
+                          <th className="py-2 pl-2 font-medium text-right">Action</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-white/[0.05]">
+                        {mediaAnalytics.deletionOperations.map((op) => {
+                          const canRetry =
+                            op.status !== 'completed' && op.status !== 'deleted';
+                          return (
+                            <tr key={op.id} className="hover:bg-white/[0.03]">
+                              <td className="py-2 pr-3 text-[#F5F3EE]">
+                                <div className="font-medium capitalize">
+                                  {op.category} v{op.version} · {formatStorageBytes(op.sizeBytes)}
+                                </div>
+                                {op.errorMessage && (
+                                  <div className="text-[10px] text-rose-300 max-w-[260px] break-words">
+                                    {op.errorMessage}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="py-2 px-2">
+                                <span
+                                  className={`text-[11px] font-medium ${
+                                    op.status === 'completed'
+                                      ? 'text-emerald-300'
+                                      : op.status === 'failed'
+                                        ? 'text-rose-300'
+                                        : 'text-amber-300'
+                                  }`}
+                                >
+                                  {op.status}
+                                </span>
+                                {op.b2VerifiedRemoved && (
+                                  <div className="text-[10px] text-emerald-300/80">
+                                    B2 verified gone
+                                  </div>
+                                )}
+                              </td>
+                              <td className="py-2 px-2 text-[#D6D2C9]">
+                                {op.versionsDeleted}/{op.versionsFound}
+                                {op.deleteMarkersRemoved > 0
+                                  ? ` (+${op.deleteMarkersRemoved} dm)`
+                                  : ''}
+                              </td>
+                              <td className="py-2 px-2 text-[#A39E93]">{op.cdnPurgeStatus}</td>
+                              <td className="py-2 px-2 text-right text-[#D6D2C9]">
+                                {op.attempts}
+                              </td>
+                              <td className="py-2 pl-2 text-right">
+                                {canRetry ? (
+                                  <button
+                                    type="button"
+                                    disabled={retryingOpId === op.id}
+                                    onClick={() => void handleRetryDeletion(op.id)}
+                                    className="min-h-[30px] px-2.5 rounded-lg border border-[#E5A93C]/40 text-[#E5A93C] hover:bg-[#E5A93C]/10 disabled:opacity-50 text-[11px] font-medium inline-flex items-center gap-1"
+                                  >
+                                    {retryingOpId === op.id ? (
+                                      <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                                    ) : (
+                                      <RefreshCw className="w-3 h-3" aria-hidden="true" />
+                                    )}
+                                    Retry
+                                  </button>
+                                ) : (
+                                  <span className="text-[10px] text-[#8A857B]">Done</span>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+
+              {/* Embedded Safe Admin Media Manager (Preview / Restore / Manual Delete by ID) */}
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-sm font-semibold text-[#F5F3EE]">
+                    Platform Media Manager (All Creators)
+                  </h3>
+                  {mediaAnalytics.usage.byCreator.length > 0 && (
+                    <select
+                      aria-label="Filter media manager by creator"
+                      value={adminOwnerFilter}
+                      onChange={(e) => setAdminOwnerFilter(e.target.value)}
+                      className="h-9 px-3 rounded-lg bg-[#0B0B0E] border border-white/15 text-xs text-[#F5F3EE]"
+                    >
+                      <option value="">All Creators</option>
+                      {mediaAnalytics.usage.byCreator.map((c) => (
+                        <option key={c.ownerUid} value={c.ownerUid}>
+                          {c.ownerLabel}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+                <CreatorMediaManager
+                  key={`admin-mgr-${managerRefreshKey}-${adminOwnerFilter}`}
+                  adminMode
+                  ownerUidFilter={adminOwnerFilter || undefined}
+                  onStorageChanged={() => void loadUsage()}
+                  onVersionRestored={() => void loadUsage()}
+                />
+              </div>
+
+              {/* Restore & Deletion Audit History */}
+              <div className="rounded-2xl bg-[#141418] border border-white/[0.08] p-5 space-y-3">
+                <div className="flex items-center justify-between gap-2 border-b border-white/[0.07] pb-2.5">
+                  <h3 className="text-sm font-semibold text-[#F5F3EE] inline-flex items-center gap-2">
+                    <History className="w-4 h-4 text-[#E5A93C]" aria-hidden="true" />
+                    Media Restore & Deletion Audit History
+                  </h3>
+                  <span className="text-[11px] text-[#8A857B] tabular-nums">
+                    {mediaAnalytics.auditHistory.length} event(s)
+                  </span>
+                </div>
+                {mediaAnalytics.auditHistory.length === 0 ? (
+                  <p className="text-xs text-[#8A857B]">No media restore or deletion events recorded yet.</p>
+                ) : (
+                  <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
+                    {mediaAnalytics.auditHistory.map((entry) => (
+                      <div
+                        key={entry.id}
+                        className="rounded-xl bg-[#0B0B0E] border border-white/[0.06] px-3.5 py-2.5 flex flex-wrap items-start justify-between gap-2 text-xs"
+                      >
+                        <div className="space-y-0.5 min-w-0">
+                          <p className="text-[#F5F3EE] font-medium">
+                            {entry.summary || entry.action}
+                          </p>
+                          <p className="text-[10px] text-[#8A857B]">
+                            {entry.action} · {entry.adminEmail || 'system'}
+                          </p>
+                        </div>
+                        <span className="text-[10px] text-[#8A857B] tabular-nums shrink-0">
+                          {new Date(entry.createdAt).toLocaleString()}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -764,6 +1363,110 @@ export const AdminStorageDashboard: React.FC = () => {
             </ul>
           </div>
         </>
+      )}
+
+      {/* Admin Manual Reconciliation Modal (Phase 3.5) */}
+      {manualRecTarget && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Manual media reconciliation"
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-lg rounded-2xl bg-[#141418] border border-[#E5A93C]/40 p-6 space-y-4">
+            <div className="space-y-1">
+              <h3 className="font-display text-lg font-semibold text-[#F5F3EE]">
+                Manual Media Reconciliation
+              </h3>
+              <p className="text-xs text-[#A39E93]">{manualRecTarget.message}</p>
+            </div>
+
+            <div className="rounded-xl bg-amber-500/10 border border-amber-400/30 px-3.5 py-2.5 text-[11px] text-amber-100 leading-relaxed">
+              Linking this record associates it with the selected episode and clears the reconciliation flag. It does <strong>not</strong> auto-activate archived media or change live listener playback.
+            </div>
+
+            {manualRecPreviewUrl ? (
+              manualRecSlot === 'video' ? (
+                <video
+                  src={manualRecPreviewUrl}
+                  controls
+                  controlsList="nodownload"
+                  className="w-full max-h-48 rounded-xl bg-black"
+                />
+              ) : (
+                <audio src={manualRecPreviewUrl} controls controlsList="nodownload" className="w-full" />
+              )
+            ) : manualRecPreviewErr ? (
+              <p className="text-[11px] text-[#A39E93]">Preview unavailable: {manualRecPreviewErr}</p>
+            ) : null}
+
+            {manualRecLoadingEps ? (
+              <div className="py-4 flex items-center justify-center gap-2 text-xs text-[#A39E93]">
+                <Loader2 className="w-4 h-4 animate-spin text-[#E5A93C]" aria-hidden="true" />
+                Loading story episodes…
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                <label className="sm:col-span-2 space-y-1">
+                  <span className="text-[#A39E93]">Target Episode (same story)</span>
+                  <select
+                    value={manualRecEpisodeId}
+                    onChange={(e) => setManualRecEpisodeId(e.target.value)}
+                    className="w-full h-10 px-3 rounded-lg bg-[#0B0B0E] border border-white/15 text-[#F5F3EE]"
+                  >
+                    {manualRecEpisodes.length === 0 ? (
+                      <option value="">No active episodes found</option>
+                    ) : (
+                      manualRecEpisodes.map((ep) => (
+                        <option key={ep.id} value={ep.id}>
+                          Ep {ep.episodeNumber}: {ep.title}
+                        </option>
+                      ))
+                    )}
+                  </select>
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-[#A39E93]">Slot</span>
+                  <select
+                    value={manualRecSlot}
+                    onChange={(e) => setManualRecSlot(e.target.value as 'audio' | 'video')}
+                    className="w-full h-10 px-3 rounded-lg bg-[#0B0B0E] border border-white/15 text-[#F5F3EE]"
+                  >
+                    <option value="audio">Audio</option>
+                    <option value="video">Video</option>
+                  </select>
+                </label>
+              </div>
+            )}
+
+            {manualRecError && (
+              <p className="text-xs text-rose-200 rounded-lg bg-rose-500/10 border border-rose-500/35 px-3 py-2">
+                {manualRecError}
+              </p>
+            )}
+
+            <div className="flex items-center justify-end gap-2.5 pt-1">
+              <button
+                type="button"
+                disabled={manualRecSubmitting}
+                onClick={() => setManualRecTarget(null)}
+                className="min-h-[38px] px-4 rounded-xl border border-white/15 text-xs text-[#D6D2C9] hover:text-white"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={manualRecSubmitting || !manualRecEpisodeId}
+                onClick={() => void handleConfirmManualReconcile()}
+                className="min-h-[38px] px-4 rounded-xl bg-[#E5A93C] text-[#0B0B0E] hover:bg-[#F3C669] disabled:opacity-50 text-xs font-semibold inline-flex items-center gap-1.5"
+              >
+                {manualRecSubmitting && <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />}
+                Confirm Link
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </section>
   );

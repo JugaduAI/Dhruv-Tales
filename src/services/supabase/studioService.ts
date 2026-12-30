@@ -402,6 +402,8 @@ export interface StudioEpisodeFormInput {
   description?: string;
   descriptionHi?: string;
   durationSec: number;
+  audioDurationSec?: number | null;
+  videoDurationSec?: number | null;
   priceCoins: number;
   isEnding?: boolean;
   audioRef?: MediaRef;
@@ -443,6 +445,28 @@ export async function saveCreatorEpisodeToFirestore(
 
   let savedRow: DbRow;
 
+  const audioDurationSec =
+    typeof form.audioDurationSec === 'number' && Number.isFinite(form.audioDurationSec) && form.audioDurationSec > 0
+      ? Math.max(1, Math.min(86400, Math.round(form.audioDurationSec)))
+      : null;
+  const videoDurationSec =
+    typeof form.videoDurationSec === 'number' && Number.isFinite(form.videoDurationSec) && form.videoDurationSec > 0
+      ? Math.max(1, Math.min(86400, Math.round(form.videoDurationSec)))
+      : null;
+  const isMissingDurationCol = (err: { message?: string } | null | undefined) => {
+    const lower = (err?.message ?? '').toLowerCase();
+    return (
+      (lower.includes('audio_duration_sec') || lower.includes('video_duration_sec')) &&
+      (lower.includes('does not exist') || lower.includes('schema cache') || lower.includes('pgrst204') || lower.includes('42703'))
+    );
+  };
+  const stripDurationCols = (payload: Record<string, unknown>) => {
+    const copy = { ...payload };
+    delete copy.audio_duration_sec;
+    delete copy.video_duration_sec;
+    return copy;
+  };
+
   if (isEdit) {
     if (id.startsWith('demo-')) {
       throw new Error(
@@ -456,6 +480,8 @@ export async function saveCreatorEpisodeToFirestore(
       description,
       description_hi: descriptionHi,
       duration_sec: durationSec,
+      ...(audioDurationSec !== null ? { audio_duration_sec: audioDurationSec } : {}),
+      ...(videoDurationSec !== null ? { video_duration_sec: videoDurationSec } : {}),
       media_ref: mediaRef,
       audio_ref: form.audioRef ?? null,
       video_media_ref: form.videoMediaRef ?? null,
@@ -468,12 +494,20 @@ export async function saveCreatorEpisodeToFirestore(
       updatePayload.price_stars = priceStars;
     }
 
-    const { data, error } = await supabase
+    let { data, error } = await supabase
       .from('episodes')
       .update(updatePayload)
       .eq('id', id)
       .select('*')
       .maybeSingle();
+    if (error && isMissingDurationCol(error)) {
+      ({ data, error } = await supabase
+        .from('episodes')
+        .update(stripDurationCols(updatePayload))
+        .eq('id', id)
+        .select('*')
+        .maybeSingle());
+    }
     if (error) throw new Error(error.message);
     if (!data) {
       throw new Error(
@@ -499,31 +533,42 @@ export async function saveCreatorEpisodeToFirestore(
       );
     }
 
-    const { data, error } = await supabase
+    const insertPayload: Record<string, unknown> = {
+      id,
+      story_id: storyId,
+      creator_owner_uid: safeOwnerUid,
+      episode_number: Math.max(1, Math.floor(form.episodeNumber || 1)),
+      title,
+      title_hi: titleHi,
+      description,
+      description_hi: descriptionHi,
+      duration_sec: durationSec,
+      ...(audioDurationSec !== null ? { audio_duration_sec: audioDurationSec } : {}),
+      ...(videoDurationSec !== null ? { video_duration_sec: videoDurationSec } : {}),
+      price_stars: priceStars,
+      media_ref: mediaRef,
+      audio_ref: form.audioRef ?? null,
+      video_media_ref: form.videoMediaRef ?? null,
+      choice_point: form.choicePoint ?? null,
+      is_ending: Boolean(form.isEnding),
+      is_deleted: false,
+      published_at: nowIso,
+      created_at: nowIso,
+      updated_at: nowIso,
+    };
+
+    let { data, error } = await supabase
       .from('episodes')
-      .insert({
-        id,
-        story_id: storyId,
-        creator_owner_uid: safeOwnerUid,
-        episode_number: Math.max(1, Math.floor(form.episodeNumber || 1)),
-        title,
-        title_hi: titleHi,
-        description,
-        description_hi: descriptionHi,
-        duration_sec: durationSec,
-        price_stars: priceStars,
-        media_ref: mediaRef,
-        audio_ref: form.audioRef ?? null,
-        video_media_ref: form.videoMediaRef ?? null,
-        choice_point: form.choicePoint ?? null,
-        is_ending: Boolean(form.isEnding),
-        is_deleted: false,
-        published_at: nowIso,
-        created_at: nowIso,
-        updated_at: nowIso,
-      })
+      .insert(insertPayload)
       .select('*')
       .maybeSingle();
+    if (error && isMissingDurationCol(error)) {
+      ({ data, error } = await supabase
+        .from('episodes')
+        .insert(stripDurationCols(insertPayload))
+        .select('*')
+        .maybeSingle());
+    }
     if (error) throw new Error(error.message);
     if (!data) {
       throw new Error(

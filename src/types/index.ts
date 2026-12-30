@@ -229,6 +229,14 @@ export interface Episode {
   description?: string;
   descriptionHi?: string;
   durationSec: number;
+  /** Independent measured audio duration in seconds (optional, additive Phase 3.3). */
+  audioDurationSec?: number;
+  /** Independent measured video duration in seconds (optional, additive Phase 3.3). */
+  videoDurationSec?: number;
+  /** Monotonic optimistic concurrency revision for audio slot (Phase 3.5). */
+  audioMediaRevision?: number;
+  /** Monotonic optimistic concurrency revision for video slot (Phase 3.5). */
+  videoMediaRevision?: number;
   /** Coin unlock price (0 = free). Set once by creator on upload; editable anytime by Admin. */
   priceCoins: number;
   mediaRef: MediaRef;

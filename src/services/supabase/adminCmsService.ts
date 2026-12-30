@@ -24,6 +24,10 @@ import type {
   UserProfile,
 } from '../../types';
 import { fetchApiJson } from '../api/apiClient';
+import {
+  commitEpisodeMediaSelection,
+  StorageApiError,
+} from '../media/storageUploadClient';
 import { sanitizeSiteSettings } from '../siteSettings/siteSettingsPure';
 import {
   mapListeningHistoryRow,
@@ -68,8 +72,15 @@ export interface AdminAnalyticsFallbackContext {
 async function callAdminCmsApi<T = Record<string, unknown>>(
   action: string,
   payload: Record<string, unknown>
-): Promise<{ ok: boolean; unreachable: boolean; data: T | null; error?: string }> {
-  const res = await fetchApiJson<T & { error?: string }>('/api/admin/cms', {
+): Promise<{
+  ok: boolean;
+  status: number;
+  code?: string;
+  unreachable: boolean;
+  data: T | null;
+  error?: string;
+}> {
+  const res = await fetchApiJson<T & { error?: string; code?: string }>('/api/admin/cms', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ action, payload }),
@@ -77,6 +88,8 @@ async function callAdminCmsApi<T = Record<string, unknown>>(
 
   return {
     ok: res.ok,
+    status: res.status,
+    code: res.code,
     unreachable: res.unreachable,
     data: res.data,
     error: res.error,
@@ -566,11 +579,30 @@ export interface AdminEpisodeCmsInput {
   description?: string;
   descriptionHi?: string;
   durationSec: number;
+  audioDurationSec?: number | null;
+  videoDurationSec?: number | null;
   priceCoins: number;
   provider: 'demo' | 's3';
   mediaId: string;
   mediaType: 'audio' | 'video';
   videoObjectPath?: string;
+  isEnding?: boolean;
+  choicePoint?: Record<string, unknown> | null;
+  clearChoicePoint?: boolean;
+  expectedAudioRevision?: number | null;
+  expectedVideoRevision?: number | null;
+  expectedAudioPath?: string | null;
+  expectedVideoPath?: string | null;
+  updateAudioSlot?: boolean;
+  updateVideoSlot?: boolean;
+  updateChoicePoint?: boolean;
+  updateIsEnding?: boolean;
+  updateTitleHi?: boolean;
+  updateDescription?: boolean;
+  updateDescriptionHi?: boolean;
+  updateDurationSec?: boolean;
+  updatePriceStars?: boolean;
+  updateEpisodeNumber?: boolean;
 }
 
 export async function adminSaveEpisodeCms(
@@ -579,15 +611,61 @@ export async function adminSaveEpisodeCms(
   payload: AdminEpisodeCmsInput,
   isEdit: boolean
 ): Promise<{ id: string }> {
-  const apiRes = await callAdminCmsApi<{ ok?: boolean; id?: string }>(
+  const apiRes = await callAdminCmsApi<{
+    ok?: boolean;
+    id?: string;
+    mediaCommitted?: boolean;
+    code?: string;
+  }>(
     isEdit ? 'episode_update' : 'episode_create',
     payload as unknown as Record<string, unknown>
   );
   if (apiRes.ok && apiRes.data?.id) {
+    if (!apiRes.data.mediaCommitted) {
+      const audioCandidate =
+        payload.mediaType === 'audio' && payload.provider === 's3' ? payload.mediaId.trim() : null;
+      const videoCandidate =
+        payload.videoObjectPath?.trim() ||
+        (payload.mediaType === 'video' && payload.provider === 's3' ? payload.mediaId.trim() : null);
+      if (
+        (audioCandidate && audioCandidate.startsWith('Dhruv-Tales/')) ||
+        (videoCandidate && videoCandidate.startsWith('Dhruv-Tales/'))
+      ) {
+        await commitEpisodeMediaSelection({
+          storyId: payload.storyId.trim(),
+          episodeId: apiRes.data.id,
+          audioObjectPath: audioCandidate,
+          videoObjectPath: videoCandidate,
+          audioDurationSec: payload.audioDurationSec ?? null,
+          videoDurationSec: payload.videoDurationSec ?? null,
+          episodeDurationSec: payload.durationSec,
+          expectedAudioRevision: payload.expectedAudioRevision,
+          expectedVideoRevision: payload.expectedVideoRevision,
+          expectedAudioPath: payload.expectedAudioPath,
+          expectedVideoPath: payload.expectedVideoPath,
+        });
+      }
+    }
     return { id: apiRes.data.id };
   }
   if (!apiRes.unreachable) {
-    throw new Error(apiRes.error || 'Unable to save episode.');
+    throw new StorageApiError(
+      apiRes.error || 'Unable to save episode.',
+      apiRes.status || 500,
+      apiRes.code || apiRes.data?.code || 'save_failed'
+    );
+  }
+  const hasOcc =
+    typeof payload.expectedAudioRevision === 'number' ||
+    typeof payload.expectedVideoRevision === 'number' ||
+    payload.expectedAudioPath !== undefined ||
+    payload.expectedVideoPath !== undefined;
+  if (hasOcc || (isEdit && (payload.updateAudioSlot === true || payload.updateVideoSlot === true))) {
+    throw new StorageApiError(
+      'Unable to reach the atomic save server API. Please check your connection and retry so concurrent edits remain protected.',
+      503,
+      'atomic_api_unreachable'
+    );
   }
   if (!isSupabaseConfigured) {
     throw new Error('Supabase is not configured yet.');
@@ -626,25 +704,67 @@ export async function adminSaveEpisodeCms(
       ? mediaRef
       : null;
 
+  const audioDurationSec =
+    typeof payload.audioDurationSec === 'number' && Number.isFinite(payload.audioDurationSec) && payload.audioDurationSec > 0
+      ? Math.max(1, Math.min(86400, Math.round(payload.audioDurationSec)))
+      : null;
+  const videoDurationSec =
+    typeof payload.videoDurationSec === 'number' && Number.isFinite(payload.videoDurationSec) && payload.videoDurationSec > 0
+      ? Math.max(1, Math.min(86400, Math.round(payload.videoDurationSec)))
+      : null;
+  const isMissingDurationCol = (err: { message?: string } | null | undefined) => {
+    const lower = (err?.message ?? '').toLowerCase();
+    return (
+      (lower.includes('audio_duration_sec') || lower.includes('video_duration_sec')) &&
+      (lower.includes('does not exist') || lower.includes('schema cache') || lower.includes('pgrst204') || lower.includes('42703'))
+    );
+  };
+  const stripDurationCols = (row: Record<string, unknown>) => {
+    const copy = { ...row };
+    delete copy.audio_duration_sec;
+    delete copy.video_duration_sec;
+    return copy;
+  };
+
   if (isEdit) {
-    const { data, error } = await supabase
+    const updRow: Record<string, unknown> = {
+      title,
+      ...(payload.updateEpisodeNumber !== false ? { episode_number: episodeNumber } : {}),
+      ...(payload.updateTitleHi !== false ? { title_hi: titleHi } : {}),
+      ...(payload.updateDescription !== false ? { description } : {}),
+      ...(payload.updateDescriptionHi !== false ? { description_hi: descriptionHi } : {}),
+      ...(payload.updateDurationSec !== false ? { duration_sec: durationSec } : {}),
+      ...(payload.updateAudioSlot === true && audioDurationSec !== null
+        ? { audio_duration_sec: audioDurationSec }
+        : {}),
+      ...(payload.updateVideoSlot === true && videoDurationSec !== null
+        ? { video_duration_sec: videoDurationSec }
+        : {}),
+      ...(payload.updatePriceStars !== false ? { price_stars: priceStars } : {}),
+      ...(payload.updateAudioSlot === true ? { media_ref: mediaRef, audio_ref: audioRef } : {}),
+      ...(payload.updateVideoSlot === true ? { video_media_ref: videoMediaRef } : {}),
+      ...(payload.updateChoicePoint === true || payload.clearChoicePoint === true
+        ? { choice_point: payload.clearChoicePoint === true ? null : (payload.choicePoint ?? null) }
+        : {}),
+      ...(payload.updateIsEnding === true && typeof payload.isEnding === 'boolean'
+        ? { is_ending: payload.isEnding }
+        : {}),
+      updated_at: nowIso,
+    };
+    let { data, error } = await supabase
       .from('episodes')
-      .update({
-        episode_number: episodeNumber,
-        title,
-        title_hi: titleHi,
-        description,
-        description_hi: descriptionHi,
-        duration_sec: durationSec,
-        price_stars: priceStars,
-        media_ref: mediaRef,
-        audio_ref: audioRef,
-        video_media_ref: videoMediaRef,
-        updated_at: nowIso,
-      })
+      .update(updRow)
       .eq('id', id)
       .select('id')
       .maybeSingle();
+    if (error && isMissingDurationCol(error)) {
+      ({ data, error } = await supabase
+        .from('episodes')
+        .update(stripDurationCols(updRow))
+        .eq('id', id)
+        .select('id')
+        .maybeSingle());
+    }
     if (error) throw new Error(error.message);
     if (!data) {
       throw new Error('Could not update this episode — verify it exists and your account has Admin role.');
@@ -664,34 +784,62 @@ export async function adminSaveEpisodeCms(
     }
 
     const safeOwnerUid = toSafeUuid(payload.creatorOwnerUid) ?? toSafeUuid(actor.uid);
-    const { data, error } = await supabase
+    const insRow: Record<string, unknown> = {
+      id,
+      story_id: storyId,
+      creator_owner_uid: safeOwnerUid,
+      episode_number: episodeNumber,
+      title,
+      title_hi: titleHi,
+      description,
+      description_hi: descriptionHi,
+      duration_sec: durationSec,
+      ...(audioDurationSec !== null ? { audio_duration_sec: audioDurationSec } : {}),
+      ...(videoDurationSec !== null ? { video_duration_sec: videoDurationSec } : {}),
+      price_stars: priceStars,
+      media_ref: mediaRef,
+      audio_ref: audioRef,
+      video_media_ref: videoMediaRef,
+      is_ending: false,
+      is_deleted: false,
+      published_at: nowIso,
+      created_at: nowIso,
+      updated_at: nowIso,
+    };
+    let { data, error } = await supabase
       .from('episodes')
-      .insert({
-        id,
-        story_id: storyId,
-        creator_owner_uid: safeOwnerUid,
-        episode_number: episodeNumber,
-        title,
-        title_hi: titleHi,
-        description,
-        description_hi: descriptionHi,
-        duration_sec: durationSec,
-        price_stars: priceStars,
-        media_ref: mediaRef,
-        audio_ref: audioRef,
-        video_media_ref: videoMediaRef,
-        is_ending: false,
-        is_deleted: false,
-        published_at: nowIso,
-        created_at: nowIso,
-        updated_at: nowIso,
-      })
+      .insert(insRow)
       .select('id')
       .maybeSingle();
+    if (error && isMissingDurationCol(error)) {
+      ({ data, error } = await supabase
+        .from('episodes')
+        .insert(stripDurationCols(insRow))
+        .select('id')
+        .maybeSingle());
+    }
     if (error) throw new Error(error.message);
     if (!data) {
       throw new Error('Could not save episode — verify your account has Admin role in Supabase.');
     }
+  }
+
+  const audioCommitPath =
+    audioRef?.provider === 's3' && audioRef.id.startsWith('Dhruv-Tales/') ? audioRef.id : null;
+  const videoCommitPath =
+    videoMediaRef?.provider === 's3' && videoMediaRef.id.startsWith('Dhruv-Tales/')
+      ? videoMediaRef.id
+      : null;
+  if (audioCommitPath || videoCommitPath) {
+    await commitEpisodeMediaSelection({
+      storyId,
+      episodeId: id,
+      audioObjectPath: audioCommitPath,
+      videoObjectPath: videoCommitPath,
+      audioDurationSec,
+      videoDurationSec,
+      episodeDurationSec: durationSec,
+    });
   }
 
   // Keep parent story episode_count synced

@@ -15,6 +15,7 @@ import {
   ExternalLink,
   Film,
   GitBranch,
+  HardDrive,
   Layers,
   Loader2,
   Lock,
@@ -31,8 +32,16 @@ import {
 import { AutoResizeTextarea } from '../components/AutoResizeTextarea';
 import { CoverImageUploader } from '../components/CoverImageUploader';
 import { PortraitVideoFrame } from '../components/PortraitVideoFrame';
+import { CreatorMediaManager } from '../components/studio/CreatorMediaManager';
 import { StorageUploadButton } from '../components/studio/StorageUploadButton';
 import { StoryTrailerSection } from '../components/studio/StoryTrailerSection';
+import { applyEpisodeMediaVersionUpdate } from '../services/media/durationHelper';
+import {
+  commitEpisodeMediaSelection,
+  isStaleMediaConflictError,
+  saveEpisodeWithMediaAtomic,
+} from '../services/media/storageUploadClient';
+import { fetchEpisodeById } from '../services/supabase/catalogService';
 import { getStoryTrailer } from '../services/media/trailerStore';
 import {
   hasAnyUnavailableEpisodeMedia,
@@ -103,7 +112,7 @@ const COVER_THEMES: CoverTheme[] = [
   'drama-sepia',
 ];
 
-type StudioTab = 'stories' | 'trailer' | 'episodes' | 'analytics';
+type StudioTab = 'stories' | 'trailer' | 'episodes' | 'media' | 'analytics';
 
 interface StoryFormState {
   id?: string;
@@ -139,11 +148,23 @@ interface EpisodeFormState {
   choicePromptEn: string;
   choicePromptHi: string;
   choiceOptions: InteractiveChoiceOption[];
+  expectedAudioRevision?: number | null;
+  expectedVideoRevision?: number | null;
+  expectedAudioPath?: string | null;
+  expectedVideoPath?: string | null;
+  initialIsEnding?: boolean;
+  initialChoicePointJson?: string | null;
+  initialEpisodeNumber?: number;
+  initialTitleHi?: string;
+  initialDescription?: string;
+  initialDescriptionHi?: string;
+  initialDurationSec?: number;
+  initialPriceCoins?: number;
 }
 
 export const CreatorStudioPage: React.FC = () => {
   const { lang, t } = useLanguage();
-  const { playEpisode } = useAudioPlayer();
+  const { playEpisode, syncEpisodeMediaUpdate } = useAudioPlayer();
   const {
     profile,
     categories,
@@ -227,6 +248,9 @@ export const CreatorStudioPage: React.FC = () => {
   const [videoPathInput, setVideoPathInput] = useState('');
   const [videoProbe, setVideoProbe] = useState<SlotProbeState>({ status: 'idle' });
   const [durationDetected, setDurationDetected] = useState(false);
+  const [episodeSaveConflict, setEpisodeSaveConflict] = useState<string | null>(null);
+  const [episodeModalError, setEpisodeModalError] = useState<string | null>(null);
+  const [refreshingLatestEp, setRefreshingLatestEp] = useState(false);
   const audioProbeSeqRef = useRef(0);
   const videoProbeSeqRef = useRef(0);
 
@@ -625,6 +649,8 @@ export const CreatorStudioPage: React.FC = () => {
     setVideoDetectedDimensions(null);
     setStudioPreviewNaturalAspect(null);
     setDurationDetected(false);
+    setEpisodeSaveConflict(null);
+    setEpisodeModalError(null);
     setAudioProbe({ status: 'idle' });
     setVideoProbe({ status: 'idle' });
     const nextNum = selectedStoryEpisodes.length + 1;
@@ -669,6 +695,8 @@ export const CreatorStudioPage: React.FC = () => {
     const cp = ep.choicePoint;
     const existingAudio = ep.audioRef ?? ep.mediaRef;
     setDurationDetected(ep.durationSec > 1);
+    setEpisodeSaveConflict(null);
+    setEpisodeModalError(null);
     setEpisodeForm({
       id: ep.id,
       episodeNumber: ep.episodeNumber,
@@ -693,6 +721,24 @@ export const CreatorStudioPage: React.FC = () => {
               { id: `opt-${Date.now()}-1`, labelEn: '', labelHi: '', nextEpisodeId: '' },
               { id: `opt-${Date.now()}-2`, labelEn: '', labelHi: '', nextEpisodeId: '' },
             ],
+      expectedAudioRevision:
+        typeof ep.audioMediaRevision === 'number' && Number.isInteger(ep.audioMediaRevision) && ep.audioMediaRevision >= 0
+          ? ep.audioMediaRevision
+          : null,
+      expectedVideoRevision:
+        typeof ep.videoMediaRevision === 'number' && Number.isInteger(ep.videoMediaRevision) && ep.videoMediaRevision >= 0
+          ? ep.videoMediaRevision
+          : null,
+      expectedAudioPath: existingAudio?.provider === 's3' ? existingAudio.id : null,
+      expectedVideoPath: ep.videoMediaRef?.provider === 's3' ? ep.videoMediaRef.id : null,
+      initialIsEnding: Boolean(ep.isEnding),
+      initialChoicePointJson: cp ? JSON.stringify(cp) : null,
+      initialEpisodeNumber: ep.episodeNumber,
+      initialTitleHi: (ep.titleHi ?? '').trim(),
+      initialDescription: (ep.description ?? '').trim(),
+      initialDescriptionHi: (ep.descriptionHi ?? '').trim(),
+      initialDurationSec: ep.durationSec,
+      initialPriceCoins: ep.priceCoins ?? 0,
     });
     setAudioPathInput(existingAudio.provider === 's3' ? existingAudio.id : '');
     setVideoPathInput(ep.videoMediaRef?.provider === 's3' ? ep.videoMediaRef.id : '');
@@ -822,35 +868,230 @@ export const CreatorStudioPage: React.FC = () => {
 
     setBusy(true);
     setBanner(null);
+    setEpisodeSaveConflict(null);
+    setEpisodeModalError(null);
     try {
       const otherEpisodes = selectedStoryEpisodes.filter((ep) => ep.id !== episodeForm.id);
       const totalAfter = otherEpisodes.length + 1;
       const anyVideo = Boolean(resolvedVideoRef) || otherEpisodes.some((ep) => Boolean(ep.videoMediaRef));
       const anyChoice = Boolean(choicePointPayload) || otherEpisodes.some((ep) => Boolean(ep.choicePoint));
 
-      await saveCreatorEpisodeToFirestore(
-        {
-          id: episodeForm.id,
-          storyId: selectedStory.id,
+      const existingEp = episodeForm.id
+        ? selectedStoryEpisodes.find((ep) => ep.id === episodeForm.id) ?? null
+        : null;
+      const mode: 'create' | 'update' = episodeForm.id ? 'update' : 'create';
+      const targetEpisodeId =
+        episodeForm.id?.trim() || `ep-${selectedStory.id.slice(0, 24)}-${Date.now().toString(36)}`;
+      const audioCommitPath =
+        hasRealAudio && effectiveAudioRef.provider === 's3' && effectiveAudioRef.id.startsWith('Dhruv-Tales/')
+          ? effectiveAudioRef.id
+          : null;
+      const videoCommitPath =
+        hasRealVideo && resolvedVideoRef?.provider === 's3' && resolvedVideoRef.id.startsWith('Dhruv-Tales/')
+          ? resolvedVideoRef.id
+          : null;
+      const isReplacingAudioManaged =
+        Boolean(existingEp && audioCommitPath && existingEp.audioRef?.id !== audioCommitPath);
+      const isReplacingVideoManaged =
+        Boolean(existingEp && videoCommitPath && existingEp.videoMediaRef?.id !== videoCommitPath);
+      const updateAudioSlot =
+        mode === 'create' ||
+        effectiveAudioRef.id !== (episodeForm.expectedAudioPath ?? existingEp?.audioRef?.id ?? null);
+      const updateVideoSlot =
+        mode === 'create' ||
+        (resolvedVideoRef?.id ?? null) !==
+          (episodeForm.expectedVideoPath ?? existingEp?.videoMediaRef?.id ?? null);
+
+      if (mode === 'update' && updateAudioSlot && typeof episodeForm.expectedAudioRevision !== 'number') {
+        setEpisodeModalError('Unable to verify the current audio media revision. Click Refresh Latest before saving.');
+        setBusy(false);
+        return;
+      }
+      if (mode === 'update' && updateVideoSlot && typeof episodeForm.expectedVideoRevision !== 'number') {
+        setEpisodeModalError('Unable to verify the current video media revision. Click Refresh Latest before saving.');
+        setBusy(false);
+        return;
+      }
+
+      const currentChoicePointJson = choicePointPayload ? JSON.stringify(choicePointPayload) : null;
+      const updateIsEnding =
+        mode === 'create' || episodeForm.isEnding !== Boolean(episodeForm.initialIsEnding);
+      const updateChoicePoint =
+        mode === 'create'
+          ? Boolean(choicePointPayload)
+          : currentChoicePointJson !== (episodeForm.initialChoicePointJson ?? null);
+      const clearChoicePoint =
+        mode === 'update' && updateChoicePoint && choicePointPayload === null;
+
+      const updateEpisodeNumber =
+        mode === 'create' || episodeForm.episodeNumber !== episodeForm.initialEpisodeNumber;
+      const updateTitleHi =
+        mode === 'create' || episodeForm.titleHi.trim() !== (episodeForm.initialTitleHi ?? '');
+      const updateDescription =
+        mode === 'create' || episodeForm.description.trim() !== (episodeForm.initialDescription ?? '');
+      const updateDescriptionHi =
+        mode === 'create' || episodeForm.descriptionHi.trim() !== (episodeForm.initialDescriptionHi ?? '');
+      const updateDurationSec =
+        mode === 'create' || safeDurationSec !== episodeForm.initialDurationSec || updateAudioSlot || updateVideoSlot;
+      const updatePriceStars =
+        mode === 'create' || episodeForm.priceCoins !== episodeForm.initialPriceCoins;
+
+      let finalSavedEp: Episode;
+      const atomicRes = await saveEpisodeWithMediaAtomic({
+        mode,
+        storyId: selectedStory.id,
+        episodeId: targetEpisodeId,
+        episodeNumber: episodeForm.episodeNumber,
+        title: episodeForm.title,
+        titleHi: episodeForm.titleHi,
+        description: episodeForm.description,
+        descriptionHi: episodeForm.descriptionHi,
+        durationSec: safeDurationSec,
+        priceCoins: episodeForm.priceCoins,
+        isEnding: episodeForm.isEnding,
+        choicePoint: choicePointPayload as unknown as Record<string, unknown> | null,
+        ...(clearChoicePoint ? { clearChoicePoint: true } : {}),
+        audioRef: effectiveAudioRef,
+        videoMediaRef: resolvedVideoRef,
+        audioDurationSec: updateAudioSlot ? (audioProbe.durationSec ?? null) : null,
+        videoDurationSec: updateVideoSlot ? (videoProbe.durationSec ?? null) : null,
+        expectedAudioRevision:
+          mode === 'update' && updateAudioSlot ? (episodeForm.expectedAudioRevision ?? null) : null,
+        expectedVideoRevision:
+          mode === 'update' && updateVideoSlot ? (episodeForm.expectedVideoRevision ?? null) : null,
+        expectedAudioPath: mode === 'update' && updateAudioSlot ? (episodeForm.expectedAudioPath ?? null) : null,
+        expectedVideoPath: mode === 'update' && updateVideoSlot ? (episodeForm.expectedVideoPath ?? null) : null,
+        updateAudioSlot,
+        updateVideoSlot,
+        updateChoicePoint,
+        updateIsEnding,
+        updateEpisodeNumber,
+        updateTitleHi,
+        updateDescription,
+        updateDescriptionHi,
+        updateDurationSec,
+        updatePriceStars,
+      });
+
+      if (!atomicRes.skippedPreMigration) {
+        const nextAudioDur =
+          typeof atomicRes.audioDurationSec === 'number' && atomicRes.audioDurationSec > 0
+            ? atomicRes.audioDurationSec
+            : undefined;
+        const nextVideoDur =
+          typeof atomicRes.videoDurationSec === 'number' && atomicRes.videoDurationSec > 0
+            ? atomicRes.videoDurationSec
+            : undefined;
+        finalSavedEp = {
+          ...(existingEp ?? {
+            id: atomicRes.episodeId || targetEpisodeId,
+            storyId: selectedStory.id,
+            creatorOwnerUid: selectedStory.creatorOwnerUid || profile.uid,
+            priceCoins: episodeForm.priceCoins,
+            publishedAt: new Date().toISOString(),
+          }),
+          id: atomicRes.episodeId || targetEpisodeId,
           episodeNumber: episodeForm.episodeNumber,
-          title: episodeForm.title,
-          titleHi: episodeForm.titleHi,
+          title: episodeForm.title.trim(),
+          titleHi: episodeForm.titleHi.trim() || episodeForm.title.trim(),
           description: episodeForm.description,
           descriptionHi: episodeForm.descriptionHi,
-          durationSec: safeDurationSec,
-          priceCoins: episodeForm.priceCoins,
+          priceCoins: profile.role === 'admin' ? episodeForm.priceCoins : (existingEp?.priceCoins ?? episodeForm.priceCoins),
           isEnding: episodeForm.isEnding,
-          audioRef: effectiveAudioRef,
-          videoMediaRef: resolvedVideoRef,
-          choicePoint: choicePointPayload,
-        },
-        selectedStory.creatorOwnerUid || profile.uid,
-        totalAfter,
-        anyVideo,
-        anyChoice,
-        profile.role
-      );
+          choicePoint: choicePointPayload ?? undefined,
+          mediaRef: atomicRes.mediaRef ?? effectiveAudioRef,
+          audioRef: atomicRes.audioRef ?? effectiveAudioRef,
+          videoMediaRef: (atomicRes.videoMediaRef ?? resolvedVideoRef) ?? undefined,
+          durationSec: atomicRes.durationSec ?? safeDurationSec,
+          audioMediaRevision: atomicRes.audioMediaRevision ?? existingEp?.audioMediaRevision ?? 0,
+          videoMediaRevision: atomicRes.videoMediaRevision ?? existingEp?.videoMediaRevision ?? 0,
+        };
+        if (nextAudioDur !== undefined) finalSavedEp.audioDurationSec = nextAudioDur;
+        else delete finalSavedEp.audioDurationSec;
+        if (nextVideoDur !== undefined) finalSavedEp.videoDurationSec = nextVideoDur;
+        else delete finalSavedEp.videoDurationSec;
+      } else {
+        // Pre-migration fallback ONLY when save_episode_with_media_atomic RPC does not exist yet
+        const initialMetadataAudioRef =
+          isReplacingAudioManaged && existingEp?.audioRef ? existingEp.audioRef : effectiveAudioRef;
+        const initialMetadataVideoRef =
+          isReplacingVideoManaged ? (existingEp?.videoMediaRef ?? null) : resolvedVideoRef;
+        const savedEp = await saveCreatorEpisodeToFirestore(
+          {
+            id: episodeForm.id,
+            storyId: selectedStory.id,
+            episodeNumber: episodeForm.episodeNumber,
+            title: episodeForm.title,
+            titleHi: episodeForm.titleHi,
+            description: episodeForm.description,
+            descriptionHi: episodeForm.descriptionHi,
+            durationSec:
+              isReplacingAudioManaged || isReplacingVideoManaged
+                ? (existingEp?.durationSec ?? safeDurationSec)
+                : safeDurationSec,
+            audioDurationSec: isReplacingAudioManaged ? undefined : (audioProbe.durationSec ?? null),
+            videoDurationSec: isReplacingVideoManaged ? undefined : (videoProbe.durationSec ?? null),
+            priceCoins: episodeForm.priceCoins,
+            isEnding: episodeForm.isEnding,
+            audioRef: initialMetadataAudioRef,
+            videoMediaRef: initialMetadataVideoRef,
+            choicePoint: choicePointPayload,
+          },
+          selectedStory.creatorOwnerUid || profile.uid,
+          totalAfter,
+          anyVideo,
+          anyChoice,
+          profile.role
+        );
+        finalSavedEp = savedEp;
+        if (audioCommitPath || videoCommitPath) {
+          const commitRes = await commitEpisodeMediaSelection({
+            storyId: selectedStory.id,
+            episodeId: savedEp.id,
+            audioObjectPath: audioCommitPath,
+            videoObjectPath: videoCommitPath,
+            audioDurationSec: audioProbe.durationSec ?? null,
+            videoDurationSec: videoProbe.durationSec ?? null,
+            episodeDurationSec: safeDurationSec,
+          });
+          if (commitRes.skippedPreMigration && (isReplacingAudioManaged || isReplacingVideoManaged)) {
+            finalSavedEp = await saveCreatorEpisodeToFirestore(
+              {
+                id: savedEp.id,
+                storyId: selectedStory.id,
+                episodeNumber: episodeForm.episodeNumber,
+                title: episodeForm.title,
+                titleHi: episodeForm.titleHi,
+                description: episodeForm.description,
+                descriptionHi: episodeForm.descriptionHi,
+                durationSec: safeDurationSec,
+                audioDurationSec: audioProbe.durationSec ?? null,
+                videoDurationSec: videoProbe.durationSec ?? null,
+                priceCoins: episodeForm.priceCoins,
+                isEnding: episodeForm.isEnding,
+                audioRef: effectiveAudioRef,
+                videoMediaRef: resolvedVideoRef,
+                choicePoint: choicePointPayload,
+              },
+              selectedStory.creatorOwnerUid || profile.uid,
+              totalAfter,
+              anyVideo,
+              anyChoice,
+              profile.role
+            );
+          } else if (commitRes.ok && !commitRes.skippedPreMigration) {
+            finalSavedEp = {
+              ...savedEp,
+              mediaRef: effectiveAudioRef,
+              audioRef: effectiveAudioRef,
+              videoMediaRef: resolvedVideoRef ?? undefined,
+              durationSec: safeDurationSec,
+            };
+          }
+        }
+      }
 
+      syncEpisodeMediaUpdate(finalSavedEp);
       setEpisodeModalOpen(false);
       await refreshCatalog();
       await loadStudioData();
@@ -859,12 +1100,44 @@ export const CreatorStudioPage: React.FC = () => {
         text: `Saved Episode ${episodeForm.episodeNumber} ("${episodeForm.title}").`,
       });
     } catch (err) {
-      setBanner({
-        type: 'error',
-        text: getSafeErrorMessage(err, 'Unable to save episode.'),
-      });
+      if (isStaleMediaConflictError(err)) {
+        const conflictMsg =
+          err instanceof Error && err.message
+            ? err.message
+            : 'This episode was updated in another session. Refresh the latest version before saving your changes.';
+        setEpisodeSaveConflict(conflictMsg);
+        setEpisodeModalError(conflictMsg);
+      } else {
+        const msg = getSafeErrorMessage(err, 'Unable to save episode.');
+        setEpisodeModalError(msg);
+        setBanner({ type: 'error', text: msg });
+      }
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleRefreshLatestEpisode = async () => {
+    if (!episodeForm?.id) return;
+    setRefreshingLatestEp(true);
+    setEpisodeModalError(null);
+    try {
+      const latest = await fetchEpisodeById(episodeForm.id, { forceRefresh: true });
+      await loadStudioData();
+      if (!latest) {
+        setEpisodeModalError('Could not load the latest episode record. It may have been deleted.');
+        return;
+      }
+      openEditEpisode(latest);
+      setEpisodeSaveConflict(null);
+      setBanner({
+        type: 'success',
+        text: 'Refreshed latest episode version. Any previously uploaded staged files remain safely preserved in Media Manager.',
+      });
+    } catch (err) {
+      setEpisodeModalError(getSafeErrorMessage(err, 'Failed to refresh the latest episode version.'));
+    } finally {
+      setRefreshingLatestEp(false);
     }
   };
 
@@ -1268,6 +1541,11 @@ export const CreatorStudioPage: React.FC = () => {
               icon: Clapperboard,
             },
             { id: 'episodes', label: t('studio.tabEpisodes'), icon: Layers },
+            {
+              id: 'media',
+              label: lang === 'hi' ? 'मीडिया मैनेजर' : 'Media Manager',
+              icon: HardDrive,
+            },
             { id: 'analytics', label: t('studio.tabAnalytics'), icon: BarChart3 },
           ] as const
         ).map((tab) => {
@@ -1628,6 +1906,38 @@ export const CreatorStudioPage: React.FC = () => {
             </div>
           )}
         </section>
+      )}
+
+      {/* TAB: CREATOR MEDIA MANAGER & STORAGE USAGE */}
+      {activeTab === 'media' && (
+        <CreatorMediaManager
+          adminMode={isOwnerStudioView}
+          ownerUidFilter={isOwnerStudioView ? activeCreator?.ownerUid : undefined}
+          onVersionRestored={(res) => {
+            if (res.episodeId && (res.category === 'audio' || res.category === 'video')) {
+              const targetEp = studioEpisodes.find((ep) => ep.id === res.episodeId);
+              if (targetEp) {
+                const updatedEp = applyEpisodeMediaVersionUpdate(targetEp, {
+                  category: res.category,
+                  objectPath: res.objectPath,
+                  durationSec: res.durationMeasured === false ? null : (res.durationSec ?? null),
+                  audioMediaRevision: res.audioMediaRevision,
+                  videoMediaRevision: res.videoMediaRevision,
+                });
+                setStudioEpisodes((prev) =>
+                  prev.map((ep) => (ep.id === updatedEp.id ? updatedEp : ep))
+                );
+                syncEpisodeMediaUpdate(updatedEp);
+              }
+            }
+            void refreshCatalog();
+            void loadStudioData();
+          }}
+          onStorageChanged={() => {
+            void refreshCatalog();
+            void loadStudioData();
+          }}
+        />
       )}
 
       {/* TAB 3: PER-STORY ANALYTICS */}
@@ -2225,6 +2535,11 @@ export const CreatorStudioPage: React.FC = () => {
                       episodeNumber={episodeForm.episodeNumber}
                       category="audio"
                       purpose="episode"
+                      stageOnly={Boolean(
+                        episodeForm.id &&
+                          !isPlaceholderMediaRef(episodeForm.audioRef) &&
+                          !isMediaRefUnavailable(episodeForm.audioRef)
+                      )}
                       compact
                       label={
                         episodeForm.id && !isPlaceholderMediaRef(episodeForm.audioRef)
@@ -2236,13 +2551,24 @@ export const CreatorStudioPage: React.FC = () => {
                       testId="studio-upload-audio-storage-btn"
                       onUploaded={(res) => {
                         setAudioPathInput(res.objectPath);
+                        const probedDur = res.durationSec && res.durationSec > 0 ? res.durationSec : undefined;
+                        if (probedDur) setDurationDetected(true);
                         setEpisodeForm((prev) =>
-                          prev ? { ...prev, audioRef: res.mediaRef } : prev
+                          prev
+                            ? {
+                                ...prev,
+                                audioRef: res.mediaRef,
+                                ...(probedDur ? { durationSec: probedDur } : {}),
+                              }
+                            : prev
                         );
                         setAudioProbe({
                           status: 'verified',
-                          fileName: res.objectPath,
-                          message: `Uploaded & verified (${res.detectedFormat || 'audio'}): ${res.objectPath}`,
+                          fileName: res.originalFileName || res.objectPath,
+                          durationSec: probedDur,
+                          message: res.staged
+                            ? `Staged (${res.detectedFormat || 'audio'})${probedDur ? ` · ${formatRealDuration(probedDur)}` : ''} — click Save Episode to activate`
+                            : `Uploaded & verified (${res.detectedFormat || 'audio'})${probedDur ? ` · ${formatRealDuration(probedDur)}` : ''}`,
                         });
                       }}
                     />
@@ -2358,6 +2684,12 @@ export const CreatorStudioPage: React.FC = () => {
                       episodeNumber={episodeForm.episodeNumber}
                       category="video"
                       purpose="episode"
+                      stageOnly={Boolean(
+                        episodeForm.id &&
+                          episodeForm.videoMediaRef &&
+                          !isPlaceholderMediaRef(episodeForm.videoMediaRef) &&
+                          !isMediaRefUnavailable(episodeForm.videoMediaRef)
+                      )}
                       compact
                       label={
                         episodeForm.videoMediaRef ? 'Replace Video' : 'Upload MP4/WebM'
@@ -2365,13 +2697,24 @@ export const CreatorStudioPage: React.FC = () => {
                       testId="studio-upload-video-storage-btn"
                       onUploaded={(res) => {
                         setVideoPathInput(res.objectPath);
+                        const probedDur = res.durationSec && res.durationSec > 0 ? res.durationSec : undefined;
+                        if (probedDur) setDurationDetected(true);
                         setEpisodeForm((prev) =>
-                          prev ? { ...prev, videoMediaRef: res.mediaRef } : prev
+                          prev
+                            ? {
+                                ...prev,
+                                videoMediaRef: res.mediaRef,
+                                ...(probedDur && !audioProbe.durationSec ? { durationSec: probedDur } : {}),
+                              }
+                            : prev
                         );
                         setVideoProbe({
                           status: 'verified',
-                          fileName: res.objectPath,
-                          message: `Uploaded & verified (${res.detectedFormat || 'video'}): ${res.objectPath}`,
+                          fileName: res.originalFileName || res.objectPath,
+                          durationSec: probedDur,
+                          message: res.staged
+                            ? `Staged (${res.detectedFormat || 'video'})${probedDur ? ` · ${formatRealDuration(probedDur)}` : ''} — click Save Episode to activate`
+                            : `Uploaded & verified (${res.detectedFormat || 'video'})${probedDur ? ` · ${formatRealDuration(probedDur)}` : ''}`,
                         });
                       }}
                     />
@@ -2803,6 +3146,42 @@ export const CreatorStudioPage: React.FC = () => {
                 </div>
               )}
             </div>
+
+            {episodeSaveConflict && (
+              <div
+                role="alert"
+                data-testid="studio-stale-conflict-banner"
+                className="rounded-xl bg-amber-500/12 border border-amber-400/40 px-4 py-3 text-xs text-amber-100 flex flex-wrap items-center justify-between gap-3"
+              >
+                <div className="flex items-start gap-2 min-w-0 flex-1">
+                  <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" aria-hidden="true" />
+                  <span>{episodeSaveConflict}</span>
+                </div>
+                <button
+                  type="button"
+                  disabled={refreshingLatestEp}
+                  onClick={() => void handleRefreshLatestEpisode()}
+                  className="min-h-[34px] px-3 rounded-lg bg-[#E5A93C] text-[#0B0B0E] text-xs font-semibold hover:bg-[#F3C669] disabled:opacity-50 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                >
+                  {refreshingLatestEp ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                  )}
+                  Refresh Latest
+                </button>
+              </div>
+            )}
+
+            {episodeModalError && !episodeSaveConflict && (
+              <div
+                role="alert"
+                className="rounded-xl bg-rose-950/40 border border-rose-500/35 px-4 py-3 text-xs text-rose-200 flex items-start gap-2"
+              >
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                <span>{episodeModalError}</span>
+              </div>
+            )}
 
             <div className="flex items-center justify-end gap-2.5 pt-2">
               <button

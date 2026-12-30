@@ -302,6 +302,18 @@ export function mapEpisodeRow(row: DbRow): Episode {
     description: typeof row.description === 'string' ? row.description : '',
     descriptionHi: typeof row.description_hi === 'string' ? row.description_hi : '',
     durationSec: typeof row.duration_sec === 'number' ? row.duration_sec : 180,
+    ...(typeof row.audio_duration_sec === 'number' && row.audio_duration_sec > 0
+      ? { audioDurationSec: row.audio_duration_sec }
+      : {}),
+    ...(typeof row.video_duration_sec === 'number' && row.video_duration_sec > 0
+      ? { videoDurationSec: row.video_duration_sec }
+      : {}),
+    ...(typeof row.audio_media_revision === 'number' && Number.isFinite(row.audio_media_revision)
+      ? { audioMediaRevision: Math.max(0, Math.floor(row.audio_media_revision)) }
+      : {}),
+    ...(typeof row.video_media_revision === 'number' && Number.isFinite(row.video_media_revision)
+      ? { videoMediaRevision: Math.max(0, Math.floor(row.video_media_revision)) }
+      : {}),
     priceCoins: rawPrice,
     mediaRef,
     ...(audioRef ? { audioRef } : {}),

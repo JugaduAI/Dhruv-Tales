@@ -21,8 +21,22 @@ import {
   canAccessEpisode,
   resolveEffectiveEpisodePrice,
 } from '../episodeAccess.js';
+import {
+  parseStrictNonNegativeRevision,
+  resolveEpisodeOptionalFieldUpdates,
+} from '../adminCmsCore.js';
 import { validateRangeHeader } from '../mediaProxySecurity.js';
 import { PRIVATE_PROXY_CACHE_CONTROL } from './cdnSigner.js';
+import { purgeGcoreCdnPaths } from './cdnPurge.js';
+import {
+  classifySlotKind,
+  computeStorageUsageBreakdown,
+  detectStorageInconsistencies,
+  formatFriendlyMediaLabel,
+  isEligibleForManualDeletion,
+  isEligibleForRestore,
+  mapStatusLabel,
+} from './mediaManagerPure.js';
 import {
   extractFileExtension,
   generateVersionedObjectPath,
@@ -53,27 +67,47 @@ import {
 } from './storageConfig.js';
 import {
   deleteMedia,
+  deleteMediaAllVersions,
   fetchMediaRange,
   formatStorageHttpError,
   generateSignedUrl,
   generateUploadUrl,
+  getMediaMetadata,
   migrateMedia,
   parseContentRangeTotalSize,
   readBoundedPrefixBytes,
   StorageServiceError,
 } from './storageService.js';
 import {
+  beginMediaDeletionRpc,
+  commitEpisodeMediaSelectionRpc,
   confirmStorageObjectAtomic,
+  finalizeMediaDeletionRpc,
   getActiveObjectsForSlotPrefix,
+  getMediaDeletionOperationById,
+  getStorageObjectById,
+  getStorageObjectStatusByPath,
+  getStorageReconciliationIssuesRpc,
+  getStorageUsageSummaryRpc,
   incrementDailyStorageUsage,
   listExistingVersionsForSlotPrefix,
+  listManagedStorageObjects,
+  listManagedStorageObjectsPageRpc,
+  listMediaAuditLogs,
+  listMediaDeletionOperations,
   listRecentMigrationRuns,
   listSupersededStorageObjects,
   loadMeasuredStorageUsage,
+  loadMediaLookupContext,
   loadStorageLimitsFromDb,
+  manuallyReconcileStorageObjectRpc,
+  reconcileStorageAssociationsRpc,
   recordMigrationRunInDb,
   recordStorageObjectInDb,
+  restoreStorageObjectVersionRpc,
+  saveEpisodeWithMediaAtomicRpc,
   saveStorageLimitsToDb,
+  updateStorageObjectDurationRpc,
   type SupabaseRestTarget,
 } from './storageTelemetryDb.js';
 import { evaluateStorageUsage } from './usageTracker.js';
@@ -891,18 +925,31 @@ export async function handleStorageApiRequest(
 
       const issuedAtIso = new Date(issuedAtMs).toISOString();
       const syncMediaRef = body.syncMediaRef === true;
+      const stageOnly = body.stageOnly === true && !syncMediaRef;
+
+      // Authoritative owner MUST come from the parent story (never attribute
+      // an Admin upload for a creator story to the Admin's own UID).
+      const storyOwnerUid =
+        typeof ownership.story?.creator_owner_uid === 'string' && ownership.story.creator_owner_uid.trim()
+          ? ownership.story.creator_owner_uid.trim()
+          : authRes.user.uid;
 
       // 2. Execute atomic, slot-serialized PostgreSQL RPC transaction.
-      //    Handles idempotency (already_active / stale_superseded), advisory
-      //    locking across concurrent confirmations (including first upload),
-      //    recheck of active versions under lock, insert + supersede in a single
-      //    transaction, optional atomic episode media_ref sync, and full rollback
-      //    on any error. Never deletes Backblaze B2 objects on failure.
+      const rawDurationSec =
+        typeof body.durationSec === 'number' && Number.isFinite(body.durationSec) && body.durationSec > 0
+          ? Math.max(1, Math.min(86400, Math.round(body.durationSec)))
+          : null;
+      const rawOriginalFileName =
+        typeof body.originalFileName === 'string' && body.originalFileName.trim()
+          ? body.originalFileName.trim().replace(/^.*[\\/]/, '').slice(0, 200)
+          : null;
+
       const commitRes = await confirmStorageObjectAtomic(supa, {
         objectPath,
         storyId,
         episodeId,
-        ownerUid: authRes.user.uid,
+        ownerUid: storyOwnerUid,
+        uploadedByUid: authRes.user.uid,
         provider: storageConfig.provider,
         category,
         mimeType,
@@ -912,6 +959,9 @@ export async function handleStorageApiRequest(
         slotPrefix,
         issuedAtIso,
         syncMediaRef,
+        stageOnly,
+        ...(rawDurationSec !== null ? { durationSec: rawDurationSec } : {}),
+        ...(rawOriginalFileName ? { originalFileName: rawOriginalFileName } : {}),
       });
 
       if (!commitRes.ok) {
@@ -1012,6 +1062,8 @@ export async function handleStorageApiRequest(
         {
           ok: true,
           idempotent: commitRes.idempotent,
+          status: commitRes.status,
+          staged: commitRes.outcome === 'staged',
           mediaRef: {
             provider: 's3',
             id: objectPath,
@@ -1023,6 +1075,8 @@ export async function handleStorageApiRequest(
           etag,
           version: commitRes.version,
           mediaRefSynced: commitRes.mediaRefSynced,
+          ownerUid: storyOwnerUid,
+          uploadedByUid: authRes.user.uid,
           ...(parsedPath?.assetId ? { assetId: parsedPath.assetId } : {}),
           detectedFormat: magic.detected,
         },
@@ -1052,21 +1106,70 @@ export async function handleStorageApiRequest(
         return jsonResp({ code: 'invalid_object_path', error: 'Valid relative objectPath required.' }, 400, cors);
       }
 
+      // Unified managed-media protection for BOTH Admins and Creators.
+      // Never allow legacy /api/storage/delete to remove active, managed,
+      // or referenced media versions bypassing Media Manager safety checks.
+      const rows = await supaGetJson<Array<{ id?: string; story_id?: string; owner_uid?: string; status?: string }>>(
+        supa,
+        `storage_objects?object_path=eq.${encodeURIComponent(objectPath)}&select=id,story_id,owner_uid,status&limit=5`
+      );
+      const matchedRow = rows?.[0];
+
       if (!authRes.user.isAdmin) {
-        const rows = await supaGetJson<Array<{ owner_uid?: string }>>(
-          supa,
-          `storage_objects?object_path=eq.${encodeURIComponent(objectPath)}&select=owner_uid`
-        );
-        if (!rows?.[0] || rows[0].owner_uid !== authRes.user.uid) {
+        if (!matchedRow?.story_id) {
           return jsonResp({ code: 'forbidden', error: 'You can only delete your own uploaded media.' }, 403, cors);
         }
+        const ownership = await verifyStoryOwnership(supa, matchedRow.story_id, authRes.user);
+        if (!ownership.allowed) {
+          return jsonResp({ code: 'forbidden', error: 'You can only delete media belonging to stories you currently own.' }, 403, cors);
+        }
+      }
+
+      if (rows && rows.some((r) =>
+        r.status === 'active' ||
+        r.status === 'superseded' ||
+        r.status === 'staged' ||
+        r.status === 'pending_delete' ||
+        r.status === 'delete_failed'
+      )) {
+        return jsonResp(
+          {
+            code: 'use_media_manager_delete',
+            error:
+              'Managed media versions must be deleted by database ID through Media Manager (/api/storage/delete-archived) so active and referenced files remain protected.',
+          },
+          409,
+          cors
+        );
+      }
+
+      // Extra safety guard even for unregistered paths: refuse if any episode or story references it
+      const [epRefs, stRefs] = await Promise.all([
+        supaGetJson<Array<{ id?: string }>>(
+          supa,
+          `episodes?or=(media_ref->>id.eq.${encodeURIComponent(objectPath)},audio_ref->>id.eq.${encodeURIComponent(objectPath)},video_media_ref->>id.eq.${encodeURIComponent(objectPath)})&select=id&limit=1`
+        ),
+        supaGetJson<Array<{ id?: string }>>(
+          supa,
+          `stories?or=(cover_url.eq.${encodeURIComponent(objectPath)},backdrop_url.eq.${encodeURIComponent(objectPath)})&select=id&limit=1`
+        ),
+      ]);
+      if ((epRefs && epRefs.length > 0) || (stRefs && stRefs.length > 0)) {
+        return jsonResp(
+          {
+            code: 'object_referenced',
+            error: 'This file is still referenced by an episode or story and cannot be deleted.',
+          },
+          409,
+          cors
+        );
       }
 
       await deleteMedia({ objectPath, config: storageConfig, env });
       await recordStorageObjectInDb(supa, {
         objectPath,
-        storyId: 'deleted',
-        ownerUid: authRes.user.uid,
+        storyId: matchedRow?.story_id || 'deleted',
+        ownerUid: matchedRow?.owner_uid || authRes.user.uid,
         provider: storageConfig.provider,
         category: inferCategoryFromObjectPath(objectPath),
         mimeType: inferMimeFromObjectPath(objectPath),
@@ -1193,6 +1296,19 @@ export async function handleStorageApiRequest(
       if (!s3Ref || !isValidRelativeObjectPath(s3Ref.id)) {
         return jsonResp(
           { code: 'file_not_found', error: `No ${requestedFormat} object path is attached to this episode.` },
+          404,
+          cors
+        );
+      }
+
+      // Block new playback authorization if the underlying object was deleted or is deleting
+      const objStatus = await getStorageObjectStatusByPath(supa, s3Ref.id);
+      if (objStatus === 'deleted' || objStatus === 'pending_delete') {
+        return jsonResp(
+          {
+            code: 'media_deleted',
+            error: 'This media file has been removed and is no longer available for playback.',
+          },
           404,
           cors
         );
@@ -1536,6 +1652,1534 @@ export async function handleStorageApiRequest(
       });
 
       return jsonResp({ ok: true, result }, 200, cors);
+    }
+
+    // =========================================================================
+    // Phase 3.3 — Creator Media Manager, Version History, Restore, Safe Delete
+    // =========================================================================
+
+    // 9. GET /api/storage/media-manager (Owning Creator sees own; Admin sees all/filtered)
+    if (action === 'media-manager') {
+      if (request.method !== 'GET') {
+        return jsonResp({ code: 'method_not_allowed', error: 'Use GET /api/storage/media-manager.' }, 405, cors);
+      }
+      if (!supa) return jsonResp({ code: 'server_not_configured', error: 'Supabase not configured.' }, 503, cors);
+      const authRes = await verifyBearerUser(request, supa);
+      if (authRes.error) return jsonResp({ code: authRes.error.code, error: authRes.error.message }, authRes.error.status, cors);
+      if (!authRes.user || !authRes.user.isCreator) {
+        return jsonResp({ code: 'forbidden', error: 'Creator or Admin access required.' }, 403, cors);
+      }
+
+      const scopeOwnerUid = authRes.user.isAdmin
+        ? (url.searchParams.get('ownerUid')?.trim() || undefined)
+        : authRes.user.uid;
+      const storyIdFilter = url.searchParams.get('storyId')?.trim() || undefined;
+      const episodeIdFilter = url.searchParams.get('episodeId')?.trim() || undefined;
+      const categoryFilter = url.searchParams.get('category')?.trim().toLowerCase() || '';
+      const statusFilter = url.searchParams.get('status')?.trim().toLowerCase() || '';
+      const search = (url.searchParams.get('search') ?? '').trim().toLowerCase();
+      const sortBy = (url.searchParams.get('sort') ?? 'newest').trim().toLowerCase();
+      const page = Math.max(1, Number(url.searchParams.get('page') ?? '1') || 1);
+      const pageSize = Math.min(100, Math.max(5, Number(url.searchParams.get('pageSize') ?? '25') || 25));
+
+      // Prefer true PostgreSQL-level paginated RPC (scales far beyond 1,500 rows)
+      const pageRpc = await listManagedStorageObjectsPageRpc(supa, {
+        ownerUid: scopeOwnerUid ?? null,
+        storyId: storyIdFilter ?? null,
+        episodeId: episodeIdFilter ?? null,
+        category: categoryFilter && categoryFilter !== 'all' ? categoryFilter : null,
+        status: statusFilter && statusFilter !== 'all' ? statusFilter : null,
+        search: search || null,
+        sort: sortBy,
+        page,
+        pageSize,
+      });
+
+      if (pageRpc.ok) {
+        const rawItems = Array.isArray(pageRpc.data.items)
+          ? (pageRpc.data.items as Array<Record<string, unknown>>)
+          : [];
+        const rawStories = Array.isArray(pageRpc.data.stories)
+          ? (pageRpc.data.stories as Array<Record<string, unknown>>)
+          : [];
+        const pagination =
+          pageRpc.data.pagination && typeof pageRpc.data.pagination === 'object'
+            ? (pageRpc.data.pagination as Record<string, unknown>)
+            : { page, pageSize, totalItems: rawItems.length, totalPages: 1 };
+
+        const items = rawItems.map((r) => {
+          const objectPath = String(r.objectPath ?? '');
+          const category = String(r.category ?? 'audio');
+          const version = Math.max(1, Number(r.version ?? 1) || 1);
+          const episodeId = typeof r.episodeId === 'string' && r.episodeId ? r.episodeId : null;
+          const episodeNumber = typeof r.episodeNumber === 'number' ? r.episodeNumber : null;
+          const status = String(r.status ?? 'active');
+          const isReferenced = r.isReferenced === true;
+          const needsReconciliation = r.needsReconciliation === true;
+          const slotKind = classifySlotKind(objectPath);
+          const friendlyName = formatFriendlyMediaLabel({
+            originalFileName: typeof r.originalFileName === 'string' ? r.originalFileName : null,
+            category,
+            version,
+            episodeNumber,
+            objectPath,
+            slotKind,
+          });
+          return {
+            id: String(r.id ?? ''),
+            storyId: String(r.storyId ?? ''),
+            storyTitle: String(r.storyTitle ?? 'Untitled Story'),
+            storyTitleHi: String(r.storyTitleHi ?? r.storyTitle ?? ''),
+            episodeId,
+            episodeNumber,
+            episodeTitle: typeof r.episodeTitle === 'string' ? r.episodeTitle : null,
+            episodeTitleHi: typeof r.episodeTitleHi === 'string' ? r.episodeTitleHi : null,
+            ownerUid: typeof r.ownerUid === 'string' ? r.ownerUid : null,
+            uploadedByUid: typeof r.uploadedByUid === 'string' ? r.uploadedByUid : null,
+            ownerLabel: String(r.ownerLabel ?? 'Creator'),
+            category,
+            slotKind,
+            mimeType: String(r.mimeType ?? 'application/octet-stream'),
+            friendlyName,
+            version,
+            sizeBytes: typeof r.sizeBytes === 'number' && Number.isFinite(r.sizeBytes) ? r.sizeBytes : null,
+            durationSec: typeof r.durationSec === 'number' && r.durationSec > 0 ? Math.round(r.durationSec) : null,
+            status,
+            statusLabel: mapStatusLabel(status),
+            isReferenced,
+            needsReconciliation,
+            reconciliationNote: typeof r.reconciliationNote === 'string' ? r.reconciliationNote : null,
+            canPreview:
+              status !== 'deleted' &&
+              status !== 'pending_delete' &&
+              (category === 'audio' || category === 'video' || category === 'thumbnail'),
+            canRestore: isEligibleForRestore(status, {
+              category,
+              slotKind,
+              episodeId,
+              needsReconciliation,
+            }),
+            canDelete: isEligibleForManualDeletion(status) && !isReferenced,
+            deletionError: typeof r.deletionError === 'string' ? r.deletionError : null,
+            deletionAttempts: Math.max(0, Number(r.deletionAttempts ?? 0) || 0),
+            createdAt: String(r.createdAt ?? ''),
+            updatedAt: String(r.updatedAt ?? ''),
+            lastRestoredAt: typeof r.lastRestoredAt === 'string' ? r.lastRestoredAt : null,
+          };
+        });
+
+        return jsonResp(
+          {
+            ok: true,
+            scope: authRes.user.isAdmin && !scopeOwnerUid ? 'platform' : 'creator',
+            phase33ColumnsAvailable: true,
+            stories: rawStories,
+            items,
+            pagination,
+            permanentRetentionNotice:
+              'Retained active, archived, and pending-save versions are kept safely until you manually delete an unused version.',
+          },
+          200,
+          cors
+        );
+      }
+
+      if (pageRpc.code !== 'migration_missing') {
+        return jsonResp(
+          { ok: false, code: 'media_list_failed', error: pageRpc.error },
+          pageRpc.status >= 400 ? pageRpc.status : 503,
+          cors
+        );
+      }
+
+      // Pre-migration fallback ONLY when Phase 3.3 SQL RPC is not installed yet
+      const [objRes, lookup] = await Promise.all([
+        listManagedStorageObjects(supa, {
+          ownerUid: scopeOwnerUid,
+          storyId: storyIdFilter,
+          episodeId: episodeIdFilter,
+          includeDeleted: false,
+          limit: 1500,
+        }),
+        loadMediaLookupContext(supa, scopeOwnerUid),
+      ]);
+
+      if (!objRes.ok) {
+        return jsonResp(
+          { ok: false, code: 'media_list_failed', error: objRes.error },
+          objRes.status && objRes.status >= 400 ? objRes.status : 503,
+          cors
+        );
+      }
+
+      const storyMap = new Map(lookup.stories.map((s) => [s.id, s]));
+      const epMap = new Map(lookup.episodes.map((e) => [e.id, e]));
+
+      const referencedPaths = new Set<string>();
+      for (const ep of lookup.episodes) {
+        if (ep.audioRefId) referencedPaths.add(ep.audioRefId);
+        if (ep.videoRefId) referencedPaths.add(ep.videoRefId);
+        if (ep.mediaRefId) referencedPaths.add(ep.mediaRefId);
+      }
+      for (const st of lookup.stories) {
+        if (st.coverUrl) referencedPaths.add(st.coverUrl);
+      }
+
+      const items = objRes.rows
+        .filter((row) => {
+          if (categoryFilter && categoryFilter !== 'all' && row.category !== categoryFilter) return false;
+          if (statusFilter && statusFilter !== 'all') {
+            if (statusFilter === 'archived' && row.status !== 'superseded') return false;
+            else if (
+              statusFilter === 'unassigned' &&
+              !(row.episodeId === null && (row.status === 'staged' || row.status === 'superseded' || row.status === 'delete_failed'))
+            )
+              return false;
+            else if (statusFilter !== 'archived' && statusFilter !== 'unassigned' && row.status !== statusFilter)
+              return false;
+          }
+          if (search) {
+            const st = storyMap.get(row.storyId);
+            const ep = row.episodeId ? epMap.get(row.episodeId) : undefined;
+            const label = formatFriendlyMediaLabel({
+              originalFileName: row.originalFileName,
+              category: row.category,
+              version: row.version,
+              episodeNumber: ep?.episodeNumber ?? null,
+              objectPath: row.objectPath,
+            });
+            const hay = `${label} ${st?.title ?? ''} ${st?.titleHi ?? ''} ${ep?.title ?? ''} ${ep?.titleHi ?? ''} v${row.version} ${row.category}`.toLowerCase();
+            if (!hay.includes(search)) return false;
+          }
+          return true;
+        })
+        .map((row) => {
+          const st = storyMap.get(row.storyId);
+          const ep = row.episodeId ? epMap.get(row.episodeId) : undefined;
+          const slotKind = classifySlotKind(row.objectPath);
+          const isReferenced = referencedPaths.has(row.objectPath);
+          const needsReconciliation = row.needsReconciliation === true;
+          const friendlyName = formatFriendlyMediaLabel({
+            originalFileName: row.originalFileName,
+            category: row.category,
+            version: row.version,
+            episodeNumber: ep?.episodeNumber ?? null,
+            objectPath: row.objectPath,
+            slotKind,
+          });
+          return {
+            id: row.id,
+            storyId: row.storyId,
+            storyTitle: st?.title ?? 'Untitled Story',
+            storyTitleHi: st?.titleHi ?? st?.title ?? '',
+            episodeId: row.episodeId,
+            episodeNumber: ep?.episodeNumber ?? null,
+            episodeTitle: ep?.title ?? null,
+            episodeTitleHi: ep?.titleHi ?? null,
+            ownerUid: row.ownerUid,
+            uploadedByUid: row.uploadedByUid ?? null,
+            ownerLabel: row.ownerUid ? lookup.ownerLabels[row.ownerUid] ?? 'Creator' : 'Creator',
+            category: row.category,
+            slotKind,
+            mimeType: row.mimeType,
+            friendlyName,
+            version: row.version,
+            sizeBytes: row.sizeBytes,
+            durationSec: row.durationSec,
+            status: row.status,
+            statusLabel: mapStatusLabel(row.status),
+            isReferenced,
+            needsReconciliation,
+            reconciliationNote: row.reconciliationNote ?? null,
+            canPreview: row.status !== 'deleted' && row.status !== 'pending_delete' && (row.category === 'audio' || row.category === 'video' || row.category === 'thumbnail'),
+            canRestore: isEligibleForRestore(row.status, {
+              category: row.category,
+              slotKind,
+              episodeId: row.episodeId,
+              needsReconciliation,
+            }),
+            canDelete: isEligibleForManualDeletion(row.status) && !isReferenced,
+            deletionError: row.deletionError,
+            deletionAttempts: row.deletionAttempts,
+            createdAt: row.createdAt,
+            updatedAt: row.updatedAt,
+            lastRestoredAt: row.lastRestoredAt,
+          };
+        });
+
+      items.sort((a, b) => {
+        if (sortBy === 'oldest') return (Date.parse(a.createdAt) || 0) - (Date.parse(b.createdAt) || 0);
+        if (sortBy === 'version') return b.version - a.version || (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0);
+        if (sortBy === 'size') return (b.sizeBytes ?? -1) - (a.sizeBytes ?? -1);
+        return (Date.parse(b.updatedAt || b.createdAt) || 0) - (Date.parse(a.updatedAt || a.createdAt) || 0);
+      });
+
+      const totalItems = items.length;
+      const start = (page - 1) * pageSize;
+      const pagedItems = items.slice(start, start + pageSize);
+
+      const storySummaries = lookup.stories
+        .filter((s) => !s.isDeleted || objRes.rows.some((r) => r.storyId === s.id))
+        .map((s) => {
+          const storyRows = objRes.rows.filter((r) => r.storyId === s.id);
+          const storyEps = lookup.episodes
+            .filter((e) => e.storyId === s.id && !e.isDeleted)
+            .sort((a, b) => a.episodeNumber - b.episodeNumber)
+            .map((e) => {
+              const epRows = storyRows.filter((r) => r.episodeId === e.id);
+              return {
+                id: e.id,
+                episodeNumber: e.episodeNumber,
+                title: e.title,
+                titleHi: e.titleHi,
+                durationSec: e.durationSec,
+                audioDurationSec: e.audioDurationSec,
+                videoDurationSec: e.videoDurationSec,
+                audioCount: epRows.filter((r) => r.category === 'audio').length,
+                videoCount: epRows.filter((r) => r.category === 'video').length,
+                archivedCount: epRows.filter((r) => r.status === 'superseded').length,
+                totalBytes: epRows.reduce((sum, r) => sum + (r.sizeBytes && r.sizeBytes > 0 ? r.sizeBytes : 0), 0),
+              };
+            });
+          return {
+            id: s.id,
+            title: s.title,
+            titleHi: s.titleHi,
+            ownerUid: s.ownerUid,
+            ownerLabel: s.ownerUid ? lookup.ownerLabels[s.ownerUid] ?? 'Creator' : 'Creator',
+            episodeCount: storyEps.length,
+            fileCount: storyRows.length,
+            archivedCount: storyRows.filter((r) => r.status === 'superseded').length,
+            totalBytes: storyRows.reduce((sum, r) => sum + (r.sizeBytes && r.sizeBytes > 0 ? r.sizeBytes : 0), 0),
+            episodes: storyEps,
+          };
+        })
+        .sort((a, b) => b.fileCount - a.fileCount || a.title.localeCompare(b.title));
+
+      return jsonResp(
+        {
+          ok: true,
+          scope: authRes.user.isAdmin && !scopeOwnerUid ? 'platform' : 'creator',
+          phase33ColumnsAvailable: objRes.phase33ColumnsAvailable,
+          stories: storySummaries,
+          items: pagedItems,
+          pagination: {
+            page,
+            pageSize,
+            totalItems,
+            totalPages: Math.max(1, Math.ceil(totalItems / pageSize)),
+          },
+          permanentRetentionNotice:
+            'Retained active, archived, and pending-save versions are kept safely until you manually delete an unused version.',
+        },
+        200,
+        cors
+      );
+    }
+
+    // 10. GET /api/storage/storage-usage (Creator sees ONLY actual measured usage — ZERO quotas!)
+    if (action === 'storage-usage') {
+      if (request.method !== 'GET') {
+        return jsonResp({ code: 'method_not_allowed', error: 'Use GET /api/storage/storage-usage.' }, 405, cors);
+      }
+      if (!supa) return jsonResp({ code: 'server_not_configured', error: 'Supabase not configured.' }, 503, cors);
+      const authRes = await verifyBearerUser(request, supa);
+      if (authRes.error) return jsonResp({ code: authRes.error.code, error: authRes.error.message }, authRes.error.status, cors);
+      if (!authRes.user || !authRes.user.isCreator) {
+        return jsonResp({ code: 'forbidden', error: 'Creator or Admin access required.' }, 403, cors);
+      }
+
+      const scopeOwnerUid = authRes.user.isAdmin
+        ? (url.searchParams.get('ownerUid')?.trim() || authRes.user.uid)
+        : authRes.user.uid;
+
+      const [summaryRpc, opsRes] = await Promise.all([
+        getStorageUsageSummaryRpc(supa, scopeOwnerUid),
+        listMediaDeletionOperations(supa, { ownerUid: scopeOwnerUid, limit: 50 }),
+      ]);
+
+      if (summaryRpc.ok) {
+        const s = summaryRpc.summary;
+        // Strictly NO quota, limit, remaining, percent, or upgrade fields returned to creators!
+        return jsonResp(
+          {
+            ok: true,
+            phase33ColumnsAvailable: true,
+            usage: {
+              activeAudioBytes: Number(s.activeAudioBytes ?? 0) || 0,
+              activeVideoBytes: Number(s.activeVideoBytes ?? 0) || 0,
+              archivedAudioBytes: Number(s.archivedAudioBytes ?? 0) || 0,
+              archivedVideoBytes: Number(s.archivedVideoBytes ?? 0) || 0,
+              stagedBytes: Number(s.stagedBytes ?? 0) || 0,
+              otherMediaBytes: Number(s.otherMediaBytes ?? 0) || 0,
+              totalUsedBytes: Number(s.totalUsedBytes ?? 0) || 0,
+              reclaimableArchivedBytes: Number(s.reclaimableArchivedBytes ?? 0) || 0,
+              pendingDeletionBytes: Number(s.pendingDeletionBytes ?? 0) || 0,
+              activeFileCount: Number(s.activeFileCount ?? 0) || 0,
+              archivedFileCount: Number(s.archivedFileCount ?? 0) || 0,
+              stagedFileCount: Number(s.stagedFileCount ?? 0) || 0,
+              pendingDeletionCount: Number(s.pendingDeletionCount ?? 0) || 0,
+              deletedExcludedCount: Number(s.deletedExcludedCount ?? 0) || 0,
+              missingSizeCount: Number(s.missingSizeCount ?? 0) || 0,
+              needsReconciliationCount: Number(s.needsReconciliationCount ?? 0) || 0,
+              distinctObjectCount: Number(s.distinctObjectCount ?? 0) || 0,
+              byStory: Array.isArray(s.byStory) ? s.byStory : [],
+              byEpisode: Array.isArray(s.byEpisode) ? s.byEpisode : [],
+            },
+            pendingOrFailedOperations: opsRes.ok
+              ? opsRes.operations.filter((op) => op.status === 'failed' || op.status === 'pending' || op.status === 'storage_deleted')
+              : [],
+          },
+          200,
+          cors
+        );
+      }
+
+      if (summaryRpc.code !== 'migration_missing') {
+        return jsonResp({ ok: false, code: 'usage_lookup_failed', error: summaryRpc.error }, 503, cors);
+      }
+
+      const [objRes, lookup] = await Promise.all([
+        listManagedStorageObjects(supa, { ownerUid: scopeOwnerUid, includeDeleted: true, limit: 2000 }),
+        loadMediaLookupContext(supa, scopeOwnerUid),
+      ]);
+
+      if (!objRes.ok) {
+        return jsonResp({ ok: false, code: 'usage_lookup_failed', error: objRes.error }, 503, cors);
+      }
+
+      const storyNames: Record<string, string> = {};
+      for (const s of lookup.stories) storyNames[s.id] = s.title;
+      const episodeMeta: Record<string, { title: string; episodeNumber: number }> = {};
+      for (const e of lookup.episodes) episodeMeta[e.id] = { title: e.title, episodeNumber: e.episodeNumber };
+
+      const breakdown = computeStorageUsageBreakdown(objRes.rows, {
+        storyNames,
+        episodeMeta,
+        ownerLabels: lookup.ownerLabels,
+      });
+
+      return jsonResp(
+        {
+          ok: true,
+          phase33ColumnsAvailable: objRes.phase33ColumnsAvailable,
+          usage: {
+            activeAudioBytes: breakdown.activeAudioBytes,
+            activeVideoBytes: breakdown.activeVideoBytes,
+            archivedAudioBytes: breakdown.archivedAudioBytes,
+            archivedVideoBytes: breakdown.archivedVideoBytes,
+            stagedBytes: breakdown.stagedBytes ?? 0,
+            otherMediaBytes: breakdown.otherMediaBytes,
+            totalUsedBytes: breakdown.totalUsedBytes,
+            reclaimableArchivedBytes: breakdown.reclaimableArchivedBytes,
+            pendingDeletionBytes: breakdown.pendingDeletionBytes,
+            activeFileCount: breakdown.activeFileCount,
+            archivedFileCount: breakdown.archivedFileCount,
+            stagedFileCount: breakdown.stagedFileCount ?? 0,
+            pendingDeletionCount: breakdown.pendingDeletionCount,
+            deletedExcludedCount: breakdown.deletedExcludedCount,
+            missingSizeCount: breakdown.missingSizeCount,
+            needsReconciliationCount: breakdown.needsReconciliationCount ?? 0,
+            distinctObjectCount: breakdown.distinctObjectCount,
+            byStory: breakdown.byStory,
+            byEpisode: breakdown.byEpisode,
+          },
+          pendingOrFailedOperations: opsRes.ok
+            ? opsRes.operations.filter((op) => op.status === 'failed' || op.status === 'pending' || op.status === 'storage_deleted')
+            : [],
+        },
+        200,
+        cors
+      );
+    }
+
+    // 11. POST /api/storage/archived-preview-url (Owning Creator / Admin ONLY; zero side effects!)
+    if (action === 'archived-preview-url') {
+      if (request.method !== 'POST') {
+        return jsonResp({ code: 'method_not_allowed', error: 'Use POST /api/storage/archived-preview-url.' }, 405, cors);
+      }
+      if (!supa) return jsonResp({ code: 'server_not_configured', error: 'Supabase not configured.' }, 503, cors);
+      if (!storageConfig.configured && !cdnConfig.signingConfigured) {
+        return jsonResp({ code: 'storage_not_configured', error: 'Storage is not configured.' }, 503, cors);
+      }
+
+      const authRes = await verifyBearerUser(request, supa);
+      if (authRes.error) return jsonResp({ code: authRes.error.code, error: authRes.error.message }, authRes.error.status, cors);
+      if (!authRes.user || !authRes.user.isCreator) {
+        return jsonResp({ code: 'forbidden', error: 'Creator or Admin access required.' }, 403, cors);
+      }
+
+      const body = await readJsonBody(request);
+      const storageObjectId = typeof body.storageObjectId === 'string' ? body.storageObjectId.trim() : '';
+      if (!isValidUuid(storageObjectId)) {
+        return jsonResp({ code: 'invalid_request', error: 'Valid storageObjectId UUID is required.' }, 400, cors);
+      }
+
+      const objLookup = await getStorageObjectById(supa, storageObjectId);
+      if (!objLookup.ok) {
+        return jsonResp({ code: 'lookup_failed', error: objLookup.error }, 503, cors);
+      }
+      const obj = objLookup.row;
+      if (!obj) {
+        return jsonResp({ code: 'not_found', error: 'Media version not found.' }, 404, cors);
+      }
+
+      if (!authRes.user.isAdmin) {
+        const ownership = await verifyStoryOwnership(supa, obj.storyId, authRes.user);
+        if (!ownership.allowed) {
+          return jsonResp({ code: 'forbidden', error: 'You can only preview media belonging to stories you currently own.' }, 403, cors);
+        }
+      }
+
+      if (obj.status === 'deleted' || obj.status === 'pending_delete') {
+        return jsonResp({ code: 'media_deleted', error: 'This version has been removed and cannot be previewed.' }, 404, cors);
+      }
+
+      if (!isValidRelativeObjectPath(obj.objectPath)) {
+        return jsonResp({ code: 'invalid_object_path', error: 'Stored object path is invalid.' }, 400, cors);
+      }
+
+      // Short-lived private preview URL (120s). Does NOT touch plays, history, unlocks, balance, or earnings.
+      if (cdnConfig.signingConfigured) {
+        const signed = await generateSignedUrl({
+          objectPath: obj.objectPath,
+          ttlSec: 120,
+          config: storageConfig,
+          cdnConfig,
+          env,
+        });
+        return jsonResp(
+          {
+            ok: true,
+            url: signed.url,
+            expiresAt: signed.expiresAt,
+            delivery: 'cdn_signed',
+            category: obj.category,
+            mimeType: obj.mimeType || inferMimeFromObjectPath(obj.objectPath),
+            version: obj.version,
+            durationSec: obj.durationSec,
+            isArchivedPreview: obj.status !== 'active',
+          },
+          200,
+          cors
+        );
+      }
+
+      const proxyTok = await mintProxyStreamToken(
+        {
+          episodeId: obj.episodeId || 'archived-preview',
+          objectPath: obj.objectPath,
+          uid: authRes.user.uid,
+          format: obj.category === 'video' ? 'video' : 'audio',
+        },
+        env,
+        120
+      );
+      if (!proxyTok) {
+        return jsonResp({ code: 'server_not_configured', error: 'MEDIA_SIGNING_SECRET is required.' }, 503, cors);
+      }
+      return jsonResp(
+        {
+          ok: true,
+          url: `/api/storage/stream?token=${encodeURIComponent(proxyTok.token)}`,
+          expiresAt: proxyTok.expiresAt,
+          delivery: 'authenticated_proxy_stream',
+          category: obj.category,
+          mimeType: obj.mimeType || inferMimeFromObjectPath(obj.objectPath),
+          version: obj.version,
+          durationSec: obj.durationSec,
+          isArchivedPreview: obj.status !== 'active',
+        },
+        200,
+        cors
+      );
+    }
+
+    // 12. POST /api/storage/restore-version (Atomic RPC with slot lock & B2 existence verification)
+    if (action === 'restore-version') {
+      if (request.method !== 'POST') {
+        return jsonResp({ code: 'method_not_allowed', error: 'Use POST /api/storage/restore-version.' }, 405, cors);
+      }
+      if (!supa || !storageConfig.configured) {
+        return jsonResp({ code: 'storage_not_configured', error: 'Storage is not configured.' }, 503, cors);
+      }
+
+      const authRes = await verifyBearerUser(request, supa);
+      if (authRes.error) return jsonResp({ code: authRes.error.code, error: authRes.error.message }, authRes.error.status, cors);
+      if (!authRes.user || !authRes.user.isCreator) {
+        return jsonResp({ code: 'forbidden', error: 'Creator or Admin access required.' }, 403, cors);
+      }
+
+      const body = await readJsonBody(request);
+      const storageObjectId = typeof body.storageObjectId === 'string' ? body.storageObjectId.trim() : '';
+      if (!isValidUuid(storageObjectId)) {
+        return jsonResp({ code: 'invalid_request', error: 'Valid storageObjectId UUID is required.' }, 400, cors);
+      }
+
+      const expectedRevRes = parseStrictNonNegativeRevision(body.expectedRevision, 'Expected media revision');
+      if (!expectedRevRes.valid) {
+        return jsonResp({ code: expectedRevRes.code, error: expectedRevRes.error }, 400, cors);
+      }
+      if (!expectedRevRes.present) {
+        return jsonResp(
+          {
+            code: 'missing_expected_revision',
+            error: 'Expected media revision is required to restore a version safely.',
+          },
+          400,
+          cors
+        );
+      }
+      const expectedActivePath =
+        typeof body.expectedActivePath === 'string' ? body.expectedActivePath.trim() : null;
+
+      // Resolve object strictly from DB (never trust raw client paths)
+      const objLookup = await getStorageObjectById(supa, storageObjectId);
+      if (!objLookup.ok) {
+        return jsonResp({ code: 'lookup_failed', error: objLookup.error }, 503, cors);
+      }
+      const obj = objLookup.row;
+      if (!obj) {
+        return jsonResp({ code: 'not_found', error: 'Media version record not found.' }, 404, cors);
+      }
+
+      if (!authRes.user.isAdmin) {
+        const ownership = await verifyStoryOwnership(supa, obj.storyId, authRes.user);
+        if (!ownership.allowed) {
+          return jsonResp({ code: 'forbidden', error: 'You can only restore media versions for stories you currently own.' }, 403, cors);
+        }
+      }
+
+      if (obj.status !== 'superseded') {
+        return jsonResp(
+          {
+            code: obj.status === 'active' ? 'already_active' : 'object_not_restorable',
+            error:
+              obj.status === 'active'
+                ? 'This version is already active.'
+                : `Only archived versions can be restored (current status: ${mapStatusLabel(obj.status)}).`,
+          },
+          409,
+          cors
+        );
+      }
+
+      const slotKind = classifySlotKind(obj.objectPath);
+      if (obj.category !== 'audio' && obj.category !== 'video' || slotKind !== 'episode') {
+        return jsonResp(
+          {
+            code: 'restore_not_supported',
+            error: 'Restore is currently supported for episode audio and video versions only.',
+          },
+          409,
+          cors
+        );
+      }
+
+      if (obj.needsReconciliation) {
+        return jsonResp(
+          {
+            code: 'needs_reconciliation',
+            error: 'This file has an unresolved or ambiguous episode link and cannot be restored until reconciled.',
+          },
+          409,
+          cors
+        );
+      }
+
+      if (!obj.episodeId) {
+        return jsonResp(
+          {
+            code: 'missing_episode_link',
+            error: 'This file is not linked to an episode record and cannot be restored.',
+          },
+          409,
+          cors
+        );
+      }
+
+      // Verify the physical B2 object still exists and is non-empty before modifying active DB state
+      let meta;
+      try {
+        meta = await getMediaMetadata({ objectPath: obj.objectPath, config: storageConfig, env });
+      } catch (err) {
+        return jsonResp(
+          {
+            code: 'storage_verify_failed',
+            retryable: true,
+            error:
+              err instanceof Error
+                ? `Could not verify archived file in storage before restoring: ${err.message}`
+                : 'Could not verify archived file in storage before restoring.',
+          },
+          503,
+          cors
+        );
+      }
+
+      if (!meta.exists || meta.sizeBytes <= 0) {
+        return jsonResp(
+          {
+            code: 'b2_object_missing',
+            error: 'This archived file is missing or empty in Backblaze B2 and cannot be restored.',
+          },
+          404,
+          cors
+        );
+      }
+
+      const rpcRes = await restoreStorageObjectVersionRpc(supa, {
+        storageObjectId,
+        actorUid: authRes.user.uid,
+        actorEmail: authRes.user.email ?? '',
+        actorIsAdmin: authRes.user.isAdmin,
+        expectedRevision: expectedRevRes.value,
+        expectedActivePath,
+      });
+
+      if (!rpcRes.ok) {
+        return jsonResp({ ok: false, code: rpcRes.code, error: rpcRes.error }, rpcRes.status, cors);
+      }
+
+      if (rpcRes.data.idempotent !== true && rpcRes.data.episodeUpdated !== true) {
+        return jsonResp(
+          {
+            ok: false,
+            code: 'episode_update_failed',
+            error: 'Restore could not update the episode media reference. No changes were applied.',
+          },
+          409,
+          cors
+        );
+      }
+
+      return jsonResp(
+        {
+          ok: true,
+          ...rpcRes.data,
+          invalidateCaches: true,
+        },
+        200,
+        cors
+      );
+    }
+
+    // 13. POST /api/storage/delete-archived (Single or bulk permanent versioned B2 deletion)
+    if (action === 'delete-archived') {
+      if (request.method !== 'POST') {
+        return jsonResp({ code: 'method_not_allowed', error: 'Use POST /api/storage/delete-archived.' }, 405, cors);
+      }
+      if (!supa || !storageConfig.configured) {
+        return jsonResp({ code: 'storage_not_configured', error: 'Storage is not configured.' }, 503, cors);
+      }
+
+      const authRes = await verifyBearerUser(request, supa);
+      if (authRes.error) return jsonResp({ code: authRes.error.code, error: authRes.error.message }, authRes.error.status, cors);
+      if (!authRes.user || !authRes.user.isCreator) {
+        return jsonResp({ code: 'forbidden', error: 'Creator or Admin access required.' }, 403, cors);
+      }
+
+      const body = await readJsonBody(request);
+      if (body.confirmPermanent !== true) {
+        return jsonResp(
+          {
+            code: 'confirmation_required',
+            error: 'Explicit permanent deletion confirmation is required.',
+          },
+          400,
+          cors
+        );
+      }
+
+      const rawIds = Array.isArray(body.storageObjectIds)
+        ? body.storageObjectIds
+        : typeof body.storageObjectId === 'string'
+          ? [body.storageObjectId]
+          : [];
+      const uniqueIds = Array.from(
+        new Set(rawIds.filter((x): x is string => typeof x === 'string' && isValidUuid(x.trim())).map((x) => x.trim()))
+      ).slice(0, 25);
+
+      if (uniqueIds.length === 0) {
+        return jsonResp(
+          { code: 'invalid_request', error: 'Provide at least one valid storageObjectId UUID.' },
+          400,
+          cors
+        );
+      }
+
+      const results: Array<Record<string, unknown>> = [];
+      let succeededCount = 0;
+      let failedCount = 0;
+      let skippedCount = 0;
+      let freedBytes = 0;
+
+      for (const storageObjectId of uniqueIds) {
+        const beginRes = await beginMediaDeletionRpc(supa, {
+          storageObjectId,
+          actorUid: authRes.user.uid,
+          actorIsAdmin: authRes.user.isAdmin,
+        });
+
+        if (!beginRes.ok) {
+          failedCount += 1;
+          results.push({
+            storageObjectId,
+            ok: false,
+            code: beginRes.code,
+            error: beginRes.error,
+          });
+          continue;
+        }
+
+        if (beginRes.data.alreadyDeleted === true) {
+          skippedCount += 1;
+          results.push({
+            storageObjectId,
+            ok: true,
+            alreadyDeleted: true,
+            status: 'deleted',
+          });
+          continue;
+        }
+
+        const operationId = String(beginRes.data.operationId ?? '');
+        const objectPath = String(beginRes.data.objectPath ?? '');
+        const sizeBytes = Number(beginRes.data.sizeBytes ?? 0) || 0;
+        const alreadyStorageDeleted = beginRes.data.alreadyStorageDeleted === true;
+
+        let versionsFound = 0;
+        let versionsDeleted = 0;
+        let deleteMarkersRemoved = 0;
+
+        if (!alreadyStorageDeleted) {
+          const b2Res = await deleteMediaAllVersions({
+            objectPath,
+            config: storageConfig,
+            env,
+          });
+          versionsFound = b2Res.versionsFound;
+          versionsDeleted = b2Res.versionsDeleted;
+          deleteMarkersRemoved = b2Res.deleteMarkersRemoved;
+
+          if (!b2Res.ok || !b2Res.verifiedRemoved) {
+            const errMsg = [b2Res.error || 'Backblaze deletion failed.', b2Res.missingPermissionHint]
+              .filter(Boolean)
+              .join(' ');
+            await finalizeMediaDeletionRpc(supa, {
+              operationId,
+              outcome: 'failed',
+              actorUid: authRes.user.uid,
+              actorEmail: authRes.user.email ?? '',
+              versionsFound,
+              versionsDeleted,
+              deleteMarkersRemoved,
+              b2VerifiedRemoved: false,
+              cdnPurgeStatus: 'skipped',
+              errorMessage: errMsg,
+            });
+            failedCount += 1;
+            results.push({
+              storageObjectId,
+              operationId,
+              ok: false,
+              code: 'b2_delete_failed',
+              error: errMsg,
+              missingPermissionHint: b2Res.missingPermissionHint,
+              retryable: true,
+            });
+            continue;
+          }
+
+          // Persist intermediate durable checkpoint once B2 physical removal is verified.
+          // Always check checkpoint write outcome — never swallow failures!
+          const checkpointRes = await finalizeMediaDeletionRpc(supa, {
+            operationId,
+            outcome: 'storage_deleted',
+            actorUid: authRes.user.uid,
+            actorEmail: authRes.user.email ?? '',
+            versionsFound,
+            versionsDeleted,
+            deleteMarkersRemoved,
+            b2VerifiedRemoved: true,
+            cdnPurgeStatus: 'pending',
+          });
+          if (!checkpointRes.ok) {
+            failedCount += 1;
+            results.push({
+              storageObjectId,
+              operationId,
+              ok: false,
+              code: 'db_checkpoint_failed',
+              recoverable: true,
+              retryable: true,
+              error:
+                'Physical file was removed from Backblaze B2, but recording the checkpoint failed. Click Retry to safely complete the database update.',
+            });
+            continue;
+          }
+        }
+
+        // Targeted Gcore CDN purge (never purges entire resource; honest if unconfigured)
+        const purgeRes = await purgeGcoreCdnPaths([objectPath], env);
+
+        const finalRes = await finalizeMediaDeletionRpc(supa, {
+          operationId,
+          outcome: 'completed',
+          actorUid: authRes.user.uid,
+          actorEmail: authRes.user.email ?? '',
+          versionsFound,
+          versionsDeleted,
+          deleteMarkersRemoved,
+          b2VerifiedRemoved: true,
+          cdnPurgeStatus: purgeRes.status,
+          isRecovery: alreadyStorageDeleted,
+        });
+
+        if (!finalRes.ok) {
+          failedCount += 1;
+          results.push({
+            storageObjectId,
+            operationId,
+            ok: false,
+            code: 'db_finalize_failed',
+            recoverable: true,
+            retryable: true,
+            cdnPurgeStatus: purgeRes.status,
+            error:
+              'Physical file was removed from Backblaze B2, but finalizing the database record failed. Click Retry to safely complete the database update.',
+          });
+          continue;
+        }
+
+        succeededCount += 1;
+        freedBytes += sizeBytes;
+        results.push({
+          storageObjectId,
+          operationId,
+          ok: true,
+          status: 'deleted',
+          freedBytes: sizeBytes,
+          versionsFound,
+          versionsDeleted,
+          deleteMarkersRemoved,
+          b2VerifiedRemoved: true,
+          cdnPurgeStatus: purgeRes.status,
+          cdnPurgeMessage: purgeRes.message,
+        });
+      }
+
+      return jsonResp(
+        {
+          ok: failedCount === 0,
+          totalRequested: uniqueIds.length,
+          succeededCount,
+          failedCount,
+          skippedCount,
+          freedBytes,
+          results,
+        },
+        failedCount > 0 && succeededCount === 0 ? 502 : 200,
+        cors
+      );
+    }
+
+    // 14. POST /api/storage/retry-deletion (Continues an explicitly authorized failed/pending op ONLY)
+    if (action === 'retry-deletion') {
+      if (request.method !== 'POST') {
+        return jsonResp({ code: 'method_not_allowed', error: 'Use POST /api/storage/retry-deletion.' }, 405, cors);
+      }
+      if (!supa || !storageConfig.configured) {
+        return jsonResp({ code: 'storage_not_configured', error: 'Storage is not configured.' }, 503, cors);
+      }
+
+      const authRes = await verifyBearerUser(request, supa);
+      if (authRes.error) return jsonResp({ code: authRes.error.code, error: authRes.error.message }, authRes.error.status, cors);
+      if (!authRes.user || !authRes.user.isCreator) {
+        return jsonResp({ code: 'forbidden', error: 'Creator or Admin access required.' }, 403, cors);
+      }
+
+      const body = await readJsonBody(request);
+      const operationId = typeof body.operationId === 'string' ? body.operationId.trim() : '';
+      if (!isValidUuid(operationId)) {
+        return jsonResp({ code: 'invalid_request', error: 'Valid operationId UUID is required.' }, 400, cors);
+      }
+
+      const opLookup = await getMediaDeletionOperationById(supa, operationId);
+      if (!opLookup.ok) return jsonResp({ code: 'lookup_failed', error: opLookup.error }, 503, cors);
+      const op = opLookup.operation;
+      if (!op) return jsonResp({ code: 'not_found', error: 'Deletion operation not found.' }, 404, cors);
+
+      if (!authRes.user.isAdmin) {
+        const ownership = await verifyStoryOwnership(supa, op.storyId, authRes.user);
+        if (!ownership.allowed) {
+          return jsonResp({ code: 'forbidden', error: 'Not authorized to retry this deletion operation.' }, 403, cors);
+        }
+      }
+
+      if (op.status === 'completed') {
+        return jsonResp({ ok: true, idempotent: true, operationId: op.id, status: 'completed' }, 200, cors);
+      }
+
+      if (!op.storageObjectId) {
+        return jsonResp({ code: 'object_missing', error: 'Deletion operation is no longer linked to a storage record.' }, 409, cors);
+      }
+
+      // If B2 deletion was already verified, only finalize DB + CDN purge (idempotent recovery!)
+      if (op.status === 'storage_deleted' || op.b2VerifiedRemoved) {
+        const purgeRes = await purgeGcoreCdnPaths([op.objectPath], env);
+        const fin = await finalizeMediaDeletionRpc(supa, {
+          operationId: op.id,
+          outcome: 'completed',
+          actorUid: authRes.user.uid,
+          actorEmail: authRes.user.email ?? '',
+          versionsFound: op.versionsFound,
+          versionsDeleted: op.versionsDeleted,
+          deleteMarkersRemoved: op.deleteMarkersRemoved,
+          b2VerifiedRemoved: true,
+          cdnPurgeStatus: purgeRes.status,
+          isRecovery: true,
+        });
+        if (!fin.ok) return jsonResp({ ok: false, code: fin.code, error: fin.error }, fin.status, cors);
+        return jsonResp(
+          {
+            ok: true,
+            recovered: true,
+            operationId: op.id,
+            status: 'completed',
+            cdnPurgeStatus: purgeRes.status,
+            cdnPurgeMessage: purgeRes.message,
+          },
+          200,
+          cors
+        );
+      }
+
+      const beginRes = await beginMediaDeletionRpc(supa, {
+        storageObjectId: op.storageObjectId,
+        actorUid: authRes.user.uid,
+        actorIsAdmin: authRes.user.isAdmin,
+        retryOperationId: op.id,
+      });
+      if (!beginRes.ok) {
+        return jsonResp({ ok: false, code: beginRes.code, error: beginRes.error }, beginRes.status, cors);
+      }
+
+      const b2Res = await deleteMediaAllVersions({
+        objectPath: op.objectPath,
+        config: storageConfig,
+        env,
+      });
+
+      if (!b2Res.ok || !b2Res.verifiedRemoved) {
+        const errMsg = [b2Res.error || 'Backblaze deletion retry failed.', b2Res.missingPermissionHint]
+          .filter(Boolean)
+          .join(' ');
+        await finalizeMediaDeletionRpc(supa, {
+          operationId: op.id,
+          outcome: 'failed',
+          actorUid: authRes.user.uid,
+          actorEmail: authRes.user.email ?? '',
+          versionsFound: b2Res.versionsFound,
+          versionsDeleted: b2Res.versionsDeleted,
+          deleteMarkersRemoved: b2Res.deleteMarkersRemoved,
+          b2VerifiedRemoved: false,
+          cdnPurgeStatus: 'skipped',
+          errorMessage: errMsg,
+        });
+        return jsonResp(
+          {
+            ok: false,
+            code: 'b2_delete_failed',
+            operationId: op.id,
+            error: errMsg,
+            missingPermissionHint: b2Res.missingPermissionHint,
+          },
+          502,
+          cors
+        );
+      }
+
+      const checkpointRes = await finalizeMediaDeletionRpc(supa, {
+        operationId: op.id,
+        outcome: 'storage_deleted',
+        actorUid: authRes.user.uid,
+        actorEmail: authRes.user.email ?? '',
+        versionsFound: b2Res.versionsFound,
+        versionsDeleted: b2Res.versionsDeleted,
+        deleteMarkersRemoved: b2Res.deleteMarkersRemoved,
+        b2VerifiedRemoved: true,
+        cdnPurgeStatus: 'pending',
+      });
+      if (!checkpointRes.ok) {
+        return jsonResp(
+          {
+            ok: false,
+            code: 'db_checkpoint_failed',
+            recoverable: true,
+            retryable: true,
+            operationId: op.id,
+            error:
+              'Physical file was removed from Backblaze B2, but recording the checkpoint failed. Retry to finalize safely.',
+          },
+          503,
+          cors
+        );
+      }
+
+      const purgeRes = await purgeGcoreCdnPaths([op.objectPath], env);
+      const fin = await finalizeMediaDeletionRpc(supa, {
+        operationId: op.id,
+        outcome: 'completed',
+        actorUid: authRes.user.uid,
+        actorEmail: authRes.user.email ?? '',
+        versionsFound: b2Res.versionsFound,
+        versionsDeleted: b2Res.versionsDeleted,
+        deleteMarkersRemoved: b2Res.deleteMarkersRemoved,
+        b2VerifiedRemoved: true,
+        cdnPurgeStatus: purgeRes.status,
+        isRecovery: true,
+      });
+
+      if (!fin.ok) {
+        return jsonResp({ ok: false, code: fin.code, recoverable: true, error: fin.error }, fin.status, cors);
+      }
+
+      return jsonResp(
+        {
+          ok: true,
+          recovered: true,
+          operationId: op.id,
+          status: 'completed',
+          versionsFound: b2Res.versionsFound,
+          versionsDeleted: b2Res.versionsDeleted,
+          deleteMarkersRemoved: b2Res.deleteMarkersRemoved,
+          cdnPurgeStatus: purgeRes.status,
+          cdnPurgeMessage: purgeRes.message,
+        },
+        200,
+        cors
+      );
+    }
+
+    // 15. GET /api/storage/admin-media-analytics (Admin ONLY — platform/creator/story/ops/audit/reconciliation)
+    if (action === 'admin-media-analytics') {
+      if (request.method !== 'GET') {
+        return jsonResp({ code: 'method_not_allowed', error: 'Use GET /api/storage/admin-media-analytics.' }, 405, cors);
+      }
+      if (!supa) return jsonResp({ code: 'server_not_configured', error: 'Supabase not configured.' }, 503, cors);
+      const authRes = await verifyBearerUser(request, supa);
+      if (authRes.error) return jsonResp({ code: authRes.error.code, error: authRes.error.message }, authRes.error.status, cors);
+      if (!authRes.user?.isAdmin) return jsonResp({ code: 'forbidden', error: 'Admin access required.' }, 403, cors);
+
+      const [summaryRpc, issuesRpc, opsRes, auditHistory] = await Promise.all([
+        getStorageUsageSummaryRpc(supa, null),
+        getStorageReconciliationIssuesRpc(supa),
+        listMediaDeletionOperations(supa, { limit: 150 }),
+        listMediaAuditLogs(supa, 100),
+      ]);
+
+      if (summaryRpc.ok) {
+        return jsonResp(
+          {
+            ok: true,
+            phase33ColumnsAvailable: true,
+            usage: summaryRpc.summary,
+            deletionOperations: opsRes.ok ? opsRes.operations : [],
+            deletionOpsTableMissing: !opsRes.ok && Boolean(opsRes.missingTable),
+            auditHistory,
+            inconsistencies: issuesRpc.ok ? issuesRpc.issues : [],
+          },
+          200,
+          cors
+        );
+      }
+
+      if (summaryRpc.code !== 'migration_missing') {
+        return jsonResp({ ok: false, code: 'analytics_failed', error: summaryRpc.error }, 503, cors);
+      }
+
+      const [objRes, lookup] = await Promise.all([
+        listManagedStorageObjects(supa, { includeDeleted: true, limit: 2000 }),
+        loadMediaLookupContext(supa),
+      ]);
+
+      if (!objRes.ok) {
+        return jsonResp({ ok: false, code: 'analytics_failed', error: objRes.error }, 503, cors);
+      }
+
+      const storyNames: Record<string, string> = {};
+      for (const s of lookup.stories) storyNames[s.id] = s.title;
+      const episodeMeta: Record<string, { title: string; episodeNumber: number }> = {};
+      for (const e of lookup.episodes) episodeMeta[e.id] = { title: e.title, episodeNumber: e.episodeNumber };
+
+      const usage = computeStorageUsageBreakdown(objRes.rows, {
+        storyNames,
+        episodeMeta,
+        ownerLabels: lookup.ownerLabels,
+      });
+
+      const episodeReferencedPaths: Array<{ storyId: string; episodeId: string; objectPath: string }> = [];
+      for (const ep of lookup.episodes) {
+        for (const p of [ep.audioRefId, ep.videoRefId, ep.mediaRefId]) {
+          if (p && p.startsWith('Dhruv-Tales/')) {
+            episodeReferencedPaths.push({ storyId: ep.storyId, episodeId: ep.id, objectPath: p });
+          }
+        }
+      }
+
+      const inconsistencies = detectStorageInconsistencies(objRes.rows, {
+        episodeReferencedPaths,
+      });
+
+      return jsonResp(
+        {
+          ok: true,
+          phase33ColumnsAvailable: objRes.phase33ColumnsAvailable,
+          usage,
+          deletionOperations: opsRes.ok ? opsRes.operations : [],
+          deletionOpsTableMissing: !opsRes.ok && Boolean(opsRes.missingTable),
+          auditHistory,
+          inconsistencies,
+        },
+        200,
+        cors
+      );
+    }
+
+    // 16. POST /api/storage/commit-episode-media (Atomic save-time linking & staged activation)
+    if (action === 'commit-episode-media') {
+      if (request.method !== 'POST') {
+        return jsonResp({ code: 'method_not_allowed', error: 'Use POST /api/storage/commit-episode-media.' }, 405, cors);
+      }
+      if (!supa) return jsonResp({ code: 'server_not_configured', error: 'Supabase not configured.' }, 503, cors);
+      const authRes = await verifyBearerUser(request, supa);
+      if (authRes.error) return jsonResp({ code: authRes.error.code, error: authRes.error.message }, authRes.error.status, cors);
+      if (!authRes.user || !authRes.user.isCreator) {
+        return jsonResp({ code: 'forbidden', error: 'Creator or Admin access required.' }, 403, cors);
+      }
+
+      const body = await readJsonBody(request);
+      const storyId = typeof body.storyId === 'string' ? body.storyId.trim() : '';
+      const episodeId = typeof body.episodeId === 'string' ? body.episodeId.trim() : '';
+      if (!isValidId(storyId) || !isValidId(episodeId)) {
+        return jsonResp({ code: 'invalid_request', error: 'Valid storyId and episodeId are required.' }, 400, cors);
+      }
+
+      const ownership = await verifyStoryOwnership(supa, storyId, authRes.user);
+      if (!ownership.exists) {
+        return jsonResp({ code: 'not_found', error: 'Parent story not found.' }, 404, cors);
+      }
+      if (!ownership.allowed) {
+        return jsonResp({ code: 'forbidden', error: 'You can only update media for stories you currently own.' }, 403, cors);
+      }
+
+      let audioObjectPath =
+        typeof body.audioObjectPath === 'string' && body.audioObjectPath.trim()
+          ? body.audioObjectPath.trim()
+          : null;
+      let videoObjectPath =
+        typeof body.videoObjectPath === 'string' && body.videoObjectPath.trim()
+          ? body.videoObjectPath.trim()
+          : null;
+
+      if (!audioObjectPath && typeof body.audioStorageObjectId === 'string' && body.audioStorageObjectId.trim()) {
+        const audioId = body.audioStorageObjectId.trim();
+        if (!isValidUuid(audioId)) {
+          return jsonResp({ code: 'invalid_request', error: 'Invalid audioStorageObjectId.' }, 400, cors);
+        }
+        const lookup = await getStorageObjectById(supa, audioId);
+        if (!lookup.ok) return jsonResp({ code: 'lookup_failed', error: lookup.error }, 503, cors);
+        if (!lookup.row || lookup.row.storyId !== storyId || lookup.row.category !== 'audio') {
+          return jsonResp({ code: 'not_found', error: 'Audio media record not found in this story.' }, 404, cors);
+        }
+        audioObjectPath = lookup.row.objectPath;
+      }
+
+      if (!videoObjectPath && typeof body.videoStorageObjectId === 'string' && body.videoStorageObjectId.trim()) {
+        const videoId = body.videoStorageObjectId.trim();
+        if (!isValidUuid(videoId)) {
+          return jsonResp({ code: 'invalid_request', error: 'Invalid videoStorageObjectId.' }, 400, cors);
+        }
+        const lookup = await getStorageObjectById(supa, videoId);
+        if (!lookup.ok) return jsonResp({ code: 'lookup_failed', error: lookup.error }, 503, cors);
+        if (!lookup.row || lookup.row.storyId !== storyId || lookup.row.category !== 'video') {
+          return jsonResp({ code: 'not_found', error: 'Video media record not found in this story.' }, 404, cors);
+        }
+        videoObjectPath = lookup.row.objectPath;
+      }
+
+      if (audioObjectPath && !isValidRelativeObjectPath(audioObjectPath)) {
+        return jsonResp({ code: 'invalid_object_path', error: 'Invalid audio object path.' }, 400, cors);
+      }
+      if (videoObjectPath && !isValidRelativeObjectPath(videoObjectPath)) {
+        return jsonResp({ code: 'invalid_object_path', error: 'Invalid video object path.' }, 400, cors);
+      }
+
+      const expectedAudioRevRes = parseStrictNonNegativeRevision(
+        body.expectedAudioRevision,
+        'Expected audio revision'
+      );
+      if (!expectedAudioRevRes.valid) {
+        return jsonResp({ code: expectedAudioRevRes.code, error: expectedAudioRevRes.error }, 400, cors);
+      }
+      const expectedVideoRevRes = parseStrictNonNegativeRevision(
+        body.expectedVideoRevision,
+        'Expected video revision'
+      );
+      if (!expectedVideoRevRes.valid) {
+        return jsonResp({ code: expectedVideoRevRes.code, error: expectedVideoRevRes.error }, 400, cors);
+      }
+
+      const commitRes = await commitEpisodeMediaSelectionRpc(supa, {
+        storyId,
+        episodeId,
+        actorUid: authRes.user.uid,
+        actorEmail: authRes.user.email ?? '',
+        actorIsAdmin: authRes.user.isAdmin,
+        audioObjectPath,
+        videoObjectPath,
+        audioDurationSec: typeof body.audioDurationSec === 'number' ? body.audioDurationSec : null,
+        videoDurationSec: typeof body.videoDurationSec === 'number' ? body.videoDurationSec : null,
+        episodeDurationSec: typeof body.episodeDurationSec === 'number' ? body.episodeDurationSec : null,
+        expectedAudioRevision: expectedAudioRevRes.value,
+        expectedVideoRevision: expectedVideoRevRes.value,
+        expectedAudioPath:
+          typeof body.expectedAudioPath === 'string' ? body.expectedAudioPath : null,
+        expectedVideoPath:
+          typeof body.expectedVideoPath === 'string' ? body.expectedVideoPath : null,
+      });
+
+      if (!commitRes.ok) {
+        return jsonResp({ ok: false, code: commitRes.code, error: commitRes.error }, commitRes.status, cors);
+      }
+
+      return jsonResp({ ok: true, ...commitRes.data }, 200, cors);
+    }
+
+    // 16b. POST /api/storage/save-episode-atomic (Single-transaction episode create/update + media commit + OCC)
+    if (action === 'save-episode-atomic') {
+      if (request.method !== 'POST') {
+        return jsonResp({ code: 'method_not_allowed', error: 'Use POST /api/storage/save-episode-atomic.' }, 405, cors);
+      }
+      if (!supa) return jsonResp({ code: 'server_not_configured', error: 'Supabase not configured.' }, 503, cors);
+      const authRes = await verifyBearerUser(request, supa);
+      if (authRes.error) return jsonResp({ code: authRes.error.code, error: authRes.error.message }, authRes.error.status, cors);
+      if (!authRes.user || !authRes.user.isCreator) {
+        return jsonResp({ code: 'forbidden', error: 'Creator or Admin access required.' }, 403, cors);
+      }
+
+      const body = await readJsonBody(request);
+      const mode = body.mode === 'create' ? 'create' : body.mode === 'update' ? 'update' : null;
+      const storyId = typeof body.storyId === 'string' ? body.storyId.trim() : '';
+      const episodeId = typeof body.episodeId === 'string' ? body.episodeId.trim() : '';
+      const title = typeof body.title === 'string' ? body.title.trim().slice(0, 160) : '';
+      if (!mode || !isValidId(storyId) || !isValidId(episodeId) || !title) {
+        return jsonResp(
+          { code: 'invalid_request', error: 'Valid mode, storyId, episodeId, and title are required.' },
+          400,
+          cors
+        );
+      }
+
+      const ownership = await verifyStoryOwnership(supa, storyId, authRes.user);
+      if (!ownership.exists) {
+        return jsonResp({ code: 'not_found', error: 'Parent story not found.' }, 404, cors);
+      }
+      if (!ownership.allowed) {
+        return jsonResp({ code: 'forbidden', error: 'You can only save episodes for stories you currently own.' }, 403, cors);
+      }
+
+      const sanitizeRefInput = (raw: unknown): Record<string, unknown> | null => {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+        const r = raw as Record<string, unknown>;
+        const provider = r.provider === 's3' ? 's3' : r.provider === 'demo' ? 'demo' : null;
+        const idVal = typeof r.id === 'string' ? r.id.trim().slice(0, 360) : '';
+        const typeVal = r.type === 'video' ? 'video' : r.type === 'audio' ? 'audio' : null;
+        if (!provider || !idVal || !typeVal) return null;
+        if (provider === 's3' && idVal.startsWith('Dhruv-Tales/') && !isValidRelativeObjectPath(idVal)) {
+          throw new StorageServiceError('Invalid media object path.', 'invalid_object_path', 400);
+        }
+        return { provider, id: idVal, type: typeVal };
+      };
+
+      const audioRef = sanitizeRefInput(body.audioRef);
+      const videoRef = sanitizeRefInput(body.videoMediaRef ?? body.videoRef);
+      const fieldUpdates = resolveEpisodeOptionalFieldUpdates(body, mode === 'update');
+
+      const expectedAudioRevRes = parseStrictNonNegativeRevision(
+        body.expectedAudioRevision,
+        'Expected audio revision'
+      );
+      if (!expectedAudioRevRes.valid) {
+        return jsonResp({ code: expectedAudioRevRes.code, error: expectedAudioRevRes.error }, 400, cors);
+      }
+      const expectedVideoRevRes = parseStrictNonNegativeRevision(
+        body.expectedVideoRevision,
+        'Expected video revision'
+      );
+      if (!expectedVideoRevRes.valid) {
+        return jsonResp({ code: expectedVideoRevRes.code, error: expectedVideoRevRes.error }, 400, cors);
+      }
+
+      if (mode === 'update' && fieldUpdates.updateAudioSlot && !expectedAudioRevRes.present) {
+        return jsonResp(
+          {
+            code: 'missing_expected_revision',
+            error: 'Expected audio revision is required when modifying episode audio.',
+          },
+          400,
+          cors
+        );
+      }
+      if (mode === 'update' && fieldUpdates.updateVideoSlot && !expectedVideoRevRes.present) {
+        return jsonResp(
+          {
+            code: 'missing_expected_revision',
+            error: 'Expected video revision is required when modifying episode video.',
+          },
+          400,
+          cors
+        );
+      }
+
+      const saveRes = await saveEpisodeWithMediaAtomicRpc(supa, {
+        mode,
+        storyId,
+        episodeId,
+        actorUid: authRes.user.uid,
+        actorEmail: authRes.user.email ?? '',
+        actorIsAdmin: authRes.user.isAdmin,
+        episodeNumber: Math.max(1, Math.min(500, Math.floor(Number(body.episodeNumber) || 1))),
+        title,
+        titleHi:
+          typeof body.titleHi === 'string' && body.titleHi.trim()
+            ? body.titleHi.trim().slice(0, 160)
+            : title,
+        description: typeof body.description === 'string' ? body.description.trim().slice(0, 600) : '',
+        descriptionHi:
+          typeof body.descriptionHi === 'string' && body.descriptionHi.trim()
+            ? body.descriptionHi.trim().slice(0, 600)
+            : typeof body.description === 'string'
+              ? body.description.trim().slice(0, 600)
+              : '',
+        durationSec: Math.max(1, Math.min(86400, Math.round(Number(body.durationSec) || 180))),
+        priceStars: Math.max(0, Math.min(100_000, Math.floor(Number(body.priceCoins ?? body.priceStars) || 0))),
+        isEnding: fieldUpdates.isEnding,
+        choicePoint: fieldUpdates.choicePoint,
+        audioRef,
+        videoRef,
+        audioDurationSec: typeof body.audioDurationSec === 'number' ? body.audioDurationSec : null,
+        videoDurationSec: typeof body.videoDurationSec === 'number' ? body.videoDurationSec : null,
+        expectedAudioRevision: expectedAudioRevRes.value,
+        expectedVideoRevision: expectedVideoRevRes.value,
+        expectedAudioPath:
+          typeof body.expectedAudioPath === 'string' ? body.expectedAudioPath : null,
+        expectedVideoPath:
+          typeof body.expectedVideoPath === 'string' ? body.expectedVideoPath : null,
+        updateAudioSlot: fieldUpdates.updateAudioSlot,
+        updateVideoSlot: fieldUpdates.updateVideoSlot,
+        updateChoicePoint: fieldUpdates.updateChoicePoint,
+        updateIsEnding: fieldUpdates.updateIsEnding,
+        updateTitleHi: fieldUpdates.updateTitleHi,
+        updateDescription: fieldUpdates.updateDescription,
+        updateDescriptionHi: fieldUpdates.updateDescriptionHi,
+        updateDurationSec: fieldUpdates.updateDurationSec,
+        updatePriceStars: fieldUpdates.updatePriceStars,
+        updateEpisodeNumber: fieldUpdates.updateEpisodeNumber,
+      });
+
+      if (!saveRes.ok) {
+        return jsonResp({ ok: false, code: saveRes.code, error: saveRes.error }, saveRes.status, cors);
+      }
+
+      return jsonResp({ ok: true, ...saveRes.data }, 200, cors);
+    }
+
+    // 17. POST /api/storage/reconcile-media (Admin ONLY — safe idempotent association repair)
+    if (action === 'reconcile-media') {
+      if (request.method !== 'POST') {
+        return jsonResp({ code: 'method_not_allowed', error: 'Use POST /api/storage/reconcile-media.' }, 405, cors);
+      }
+      if (!supa) return jsonResp({ code: 'server_not_configured', error: 'Supabase not configured.' }, 503, cors);
+      const authRes = await verifyBearerUser(request, supa);
+      if (authRes.error) return jsonResp({ code: authRes.error.code, error: authRes.error.message }, authRes.error.status, cors);
+      if (!authRes.user?.isAdmin) {
+        return jsonResp({ code: 'forbidden', error: 'Admin access required.' }, 403, cors);
+      }
+      const res = await reconcileStorageAssociationsRpc(supa);
+      if (!res.ok) return jsonResp({ ok: false, code: res.code, error: res.error }, res.status, cors);
+      return jsonResp({ ok: true, ...res.data }, 200, cors);
+    }
+
+    // 18. POST /api/storage/manual-reconcile-media (Admin ONLY — explicit manual episode link without auto-activation)
+    if (action === 'manual-reconcile-media') {
+      if (request.method !== 'POST') {
+        return jsonResp({ code: 'method_not_allowed', error: 'Use POST /api/storage/manual-reconcile-media.' }, 405, cors);
+      }
+      if (!supa) return jsonResp({ code: 'server_not_configured', error: 'Supabase not configured.' }, 503, cors);
+      const authRes = await verifyBearerUser(request, supa);
+      if (authRes.error) return jsonResp({ code: authRes.error.code, error: authRes.error.message }, authRes.error.status, cors);
+      if (!authRes.user?.isAdmin) {
+        return jsonResp({ code: 'forbidden', error: 'Admin access required.' }, 403, cors);
+      }
+      const body = await readJsonBody(request);
+      const storageObjectId = typeof body.storageObjectId === 'string' ? body.storageObjectId.trim() : '';
+      const episodeId = typeof body.episodeId === 'string' ? body.episodeId.trim() : '';
+      const slot = body.slot === 'audio' || body.slot === 'video' ? body.slot : null;
+      if (!isValidUuid(storageObjectId) || !isValidId(episodeId) || !slot) {
+        return jsonResp(
+          { code: 'invalid_request', error: 'Valid storageObjectId UUID, episodeId, and slot (audio/video) are required.' },
+          400,
+          cors
+        );
+      }
+      const recRes = await manuallyReconcileStorageObjectRpc(supa, {
+        storageObjectId,
+        episodeId,
+        slot,
+        actorUid: authRes.user.uid,
+        actorEmail: authRes.user.email ?? '',
+        actorIsAdmin: true,
+      });
+      if (!recRes.ok) {
+        return jsonResp({ ok: false, code: recRes.code, error: recRes.error }, recRes.status, cors);
+      }
+      return jsonResp({ ok: true, ...recRes.data }, 200, cors);
+    }
+
+    // 19. POST /api/storage/record-object-duration (Persist verified media duration metadata)
+    if (action === 'record-object-duration') {
+      if (request.method !== 'POST') {
+        return jsonResp({ code: 'method_not_allowed', error: 'Use POST /api/storage/record-object-duration.' }, 405, cors);
+      }
+      if (!supa) return jsonResp({ code: 'server_not_configured', error: 'Supabase not configured.' }, 503, cors);
+      const authRes = await verifyBearerUser(request, supa);
+      if (authRes.error) return jsonResp({ code: authRes.error.code, error: authRes.error.message }, authRes.error.status, cors);
+      if (!authRes.user || !authRes.user.isCreator) {
+        return jsonResp({ code: 'forbidden', error: 'Creator or Admin access required.' }, 403, cors);
+      }
+      const body = await readJsonBody(request);
+      const storageObjectId = typeof body.storageObjectId === 'string' ? body.storageObjectId.trim() : '';
+      const durationSec = Number(body.durationSec);
+      if (!isValidUuid(storageObjectId) || !Number.isFinite(durationSec) || durationSec <= 0 || durationSec > 86400) {
+        return jsonResp(
+          { code: 'invalid_request', error: 'Valid storageObjectId UUID and durationSec (1..86400) are required.' },
+          400,
+          cors
+        );
+      }
+      const durRes = await updateStorageObjectDurationRpc(supa, {
+        storageObjectId,
+        durationSec,
+        actorUid: authRes.user.uid,
+        actorIsAdmin: authRes.user.isAdmin,
+        force: Boolean(body.force),
+      });
+      if (!durRes.ok) {
+        return jsonResp({ ok: false, code: durRes.code, error: durRes.error }, durRes.status, cors);
+      }
+      return jsonResp({ ok: true, ...durRes.data }, 200, cors);
     }
 
     return jsonResp({ code: 'not_found', error: `Storage action "${action}" not found.` }, 404, cors);

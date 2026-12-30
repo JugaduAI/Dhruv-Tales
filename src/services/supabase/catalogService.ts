@@ -84,8 +84,50 @@ export const CREATOR_COLUMNS =
 export const STORY_COLUMNS =
   'id,folder_id,slug,title,title_hi,synopsis,synopsis_hi,genre_id,language,creator_id,creator_owner_uid,creator_name,cover_url,backdrop_url,cover_theme,rating,rating_count,total_plays,episode_count,is_trending,is_editors_pick,is_popular,is_featured,visibility,format,is_interactive,price_override_coins,is_deleted,deleted_at,deleted_by_uid,published_at,created_at,updated_at';
 
-export const EPISODE_COLUMNS =
+export const EPISODE_COLUMNS_LEGACY =
   'id,story_id,creator_owner_uid,episode_number,title,title_hi,description,description_hi,duration_sec,price_stars,is_paid,media_ref,audio_ref,video_media_ref,choice_point,is_ending,is_deleted,soft_delete_tag,deleted_at,deleted_by_uid,published_at,created_at,updated_at';
+
+export const EPISODE_COLUMNS =
+  'id,story_id,creator_owner_uid,episode_number,title,title_hi,description,description_hi,duration_sec,audio_duration_sec,video_duration_sec,audio_media_revision,video_media_revision,price_stars,is_paid,media_ref,audio_ref,video_media_ref,choice_point,is_ending,is_deleted,soft_delete_tag,deleted_at,deleted_by_uid,published_at,created_at,updated_at';
+
+let episodeDurationColsSupported: boolean | null = null;
+
+export function getActiveEpisodeColumns(): string {
+  return episodeDurationColsSupported === false ? EPISODE_COLUMNS_LEGACY : EPISODE_COLUMNS;
+}
+
+export function isMissingEpisodeDurationColumnError(err: { message?: string; code?: string } | null | undefined): boolean {
+  if (!err) return false;
+  const hay = `${err.code ?? ''} ${err.message ?? ''}`.toLowerCase();
+  return (
+    (hay.includes('audio_duration_sec') ||
+      hay.includes('video_duration_sec') ||
+      hay.includes('audio_media_revision') ||
+      hay.includes('video_media_revision')) &&
+    (hay.includes('does not exist') || hay.includes('schema cache') || hay.includes('pgrst204') || hay.includes('42703'))
+  );
+}
+
+export interface EpisodeFallbackResult {
+  data: unknown;
+  count?: number | null;
+  error: { message?: string; code?: string } | null;
+}
+
+export async function runWithEpisodeColumnsFallback(
+  runner: (columns: string) => PromiseLike<EpisodeFallbackResult>
+): Promise<EpisodeFallbackResult> {
+  const firstCols = getActiveEpisodeColumns();
+  const res = await runner(firstCols);
+  if (res.error && firstCols === EPISODE_COLUMNS && isMissingEpisodeDurationColumnError(res.error)) {
+    episodeDurationColsSupported = false;
+    return runner(EPISODE_COLUMNS_LEGACY);
+  }
+  if (!res.error && firstCols === EPISODE_COLUMNS) {
+    episodeDurationColsSupported = true;
+  }
+  return res;
+}
 
 function sanitizeCatalogErrorMessage(rawMessage?: string | null): string {
   const lower = (rawMessage ?? '').toLowerCase();
@@ -407,19 +449,21 @@ export async function fetchEpisodesPage(params: {
     cacheKey,
     CACHE_TTLS.EPISODE_META_MS,
     async () => {
-      let query = supabase
-        .from('episodes')
-        .select(EPISODE_COLUMNS, { count: 'exact' })
-        .eq('story_id', cleanStoryId);
+      const { data, error, count } = await runWithEpisodeColumnsFallback(async (cols) => {
+        let query = supabase
+          .from('episodes')
+          .select(cols, { count: 'exact' })
+          .eq('story_id', cleanStoryId);
 
-      if (!params.includeDeleted) {
-        query = query.eq('is_deleted', false);
-      }
+        if (!params.includeDeleted) {
+          query = query.eq('is_deleted', false);
+        }
 
-      const { data, error, count } = await query
-        .order('episode_number', { ascending: true })
-        .order('id', { ascending: true })
-        .range(from, to);
+        return query
+          .order('episode_number', { ascending: true })
+          .order('id', { ascending: true })
+          .range(from, to);
+      });
 
       if (error) {
         return {
@@ -432,7 +476,7 @@ export async function fetchEpisodesPage(params: {
         };
       }
 
-      const episodes = ((data ?? []) as DbRow[]).map(mapEpisodeRow);
+      const episodes = (Array.isArray(data) ? (data as DbRow[]) : []).map(mapEpisodeRow);
       if (!params.includeDeleted) {
         for (const ep of episodes) {
           cacheEpisodeRecord(ep);
@@ -516,12 +560,14 @@ export async function fetchEpisodeById(
   return loadEpisodeByIdWithCache(
     cleanId,
     async () => {
-      const { data, error } = await supabase
-        .from('episodes')
-        .select(EPISODE_COLUMNS)
-        .eq('id', cleanId)
-        .eq('is_deleted', false)
-        .maybeSingle();
+      const { data, error } = await runWithEpisodeColumnsFallback((cols) =>
+        supabase
+          .from('episodes')
+          .select(cols)
+          .eq('id', cleanId)
+          .eq('is_deleted', false)
+          .maybeSingle()
+      );
       if (error || !data) return null;
       return mapEpisodeRow(data as DbRow);
     },
@@ -547,13 +593,15 @@ export async function fetchEpisodeByNumber(
     key,
     CACHE_TTLS.EPISODE_META_MS,
     async () => {
-      const { data, error } = await supabase
-        .from('episodes')
-        .select(EPISODE_COLUMNS)
-        .eq('story_id', cleanStoryId)
-        .eq('episode_number', normalizedNum)
-        .eq('is_deleted', false)
-        .maybeSingle();
+      const { data, error } = await runWithEpisodeColumnsFallback((cols) =>
+        supabase
+          .from('episodes')
+          .select(cols)
+          .eq('story_id', cleanStoryId)
+          .eq('episode_number', normalizedNum)
+          .eq('is_deleted', false)
+          .maybeSingle()
+      );
       if (error || !data) return null;
       const ep = mapEpisodeRow(data as DbRow);
       if (!ep.isDeleted) {
@@ -588,18 +636,20 @@ export async function fetchNearestEpisode(
     cacheKey,
     CACHE_TTLS.EPISODE_META_MS,
     async () => {
-      const base = supabase
-        .from('episodes')
-        .select(EPISODE_COLUMNS)
-        .eq('story_id', cleanStoryId)
-        .eq('is_deleted', false);
+      const { data, error } = await runWithEpisodeColumnsFallback((cols) => {
+        const base = supabase
+          .from('episodes')
+          .select(cols)
+          .eq('story_id', cleanStoryId)
+          .eq('is_deleted', false);
 
-      const query =
-        direction === 'next'
-          ? base.gt('episode_number', normalizedFrom).order('episode_number', { ascending: true })
-          : base.lt('episode_number', normalizedFrom).order('episode_number', { ascending: false });
+        const query =
+          direction === 'next'
+            ? base.gt('episode_number', normalizedFrom).order('episode_number', { ascending: true })
+            : base.lt('episode_number', normalizedFrom).order('episode_number', { ascending: false });
 
-      const { data, error } = await query.order('id', { ascending: true }).limit(1).maybeSingle();
+        return query.order('id', { ascending: true }).limit(1).maybeSingle();
+      });
       if (error || !data) return null;
       const ep = mapEpisodeRow(data as DbRow);
       cacheEpisodeRecord(ep);
@@ -826,11 +876,13 @@ export async function fetchEpisodesByIds(
   return fetchEpisodesByIdsWithCache(
     ids,
     async (chunk) => {
-      const { data, error } = await supabase
-        .from('episodes')
-        .select(EPISODE_COLUMNS)
-        .in('id', chunk)
-        .eq('is_deleted', false);
+      const { data, error } = await runWithEpisodeColumnsFallback((cols) =>
+        supabase
+          .from('episodes')
+          .select(cols)
+          .in('id', chunk)
+          .eq('is_deleted', false)
+      );
       if (error || !data) return [];
       return (data as DbRow[]).map(mapEpisodeRow);
     },
@@ -1008,13 +1060,18 @@ export async function fetchCatalog(options?: {
         const epPromise = includeEpisodes
           ? fetchAllPagedRows(
               (from, to) =>
-                supabase
-                  .from('episodes')
-                  .select(EPISODE_COLUMNS)
-                  .eq('is_deleted', false)
-                  .order('episode_number', { ascending: true })
-                  .order('id', { ascending: true })
-                  .range(from, to),
+                runWithEpisodeColumnsFallback((cols) =>
+                  supabase
+                    .from('episodes')
+                    .select(cols)
+                    .eq('is_deleted', false)
+                    .order('episode_number', { ascending: true })
+                    .order('id', { ascending: true })
+                    .range(from, to)
+                ).then((res) => ({
+                  data: Array.isArray(res.data) ? res.data : null,
+                  error: res.error,
+                })),
               1000
             )
           : Promise.resolve({ data: [] as DbRow[], error: null });

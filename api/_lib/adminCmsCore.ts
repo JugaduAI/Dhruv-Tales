@@ -200,6 +200,155 @@ export function sanitizeStoryPayload(
   };
 }
 
+export type StrictRevisionParseResult =
+  | { present: false; valid: true; value: null }
+  | { present: true; valid: true; value: number }
+  | { present: true; valid: false; code: 'invalid_expected_revision'; error: string };
+
+/**
+ * Strictly validates an expected media revision precondition.
+ * - Omitted / undefined / null -> { present: false, valid: true, value: null }
+ * - Integer >= 0 (including 0) -> { present: true, valid: true, value }
+ * - Negative, float, NaN, Infinity, string, boolean, object -> invalid (never silently bypassed!)
+ */
+export function parseStrictNonNegativeRevision(raw: unknown, label = 'Expected media revision'): StrictRevisionParseResult {
+  if (raw === undefined || raw === null) {
+    return { present: false, valid: true, value: null };
+  }
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || !Number.isSafeInteger(raw) || raw < 0) {
+    return {
+      present: true,
+      valid: false,
+      code: 'invalid_expected_revision',
+      error: `${label} must be a non-negative integer.`,
+    };
+  }
+  return { present: true, valid: true, value: raw };
+}
+
+export interface EpisodeOptionalFieldUpdates {
+  updateChoicePoint: boolean;
+  choicePoint: Record<string, unknown> | null;
+  updateIsEnding: boolean;
+  isEnding: boolean;
+  updateTitleHi: boolean;
+  updateDescription: boolean;
+  updateDescriptionHi: boolean;
+  updateDurationSec: boolean;
+  updatePriceStars: boolean;
+  updateEpisodeNumber: boolean;
+  updateAudioSlot: boolean;
+  updateVideoSlot: boolean;
+}
+
+/**
+ * Resolves explicit PATCH-style update intent for optional episode fields.
+ * Omitted properties ALWAYS preserve their current database value on edit.
+ * Clearing `choicePoint` requires intentional `updateChoicePoint: true` or `clearChoicePoint: true`
+ * (an accidental `choicePoint: null` without explicit intent NEVER wipes interactive choices).
+ */
+export function resolveEpisodeOptionalFieldUpdates(
+  payload: Record<string, unknown>,
+  isEdit: boolean
+): EpisodeOptionalFieldUpdates {
+  const has = (k: string) => Object.prototype.hasOwnProperty.call(payload, k);
+  const rawCp = payload.choicePoint;
+  const isValidCpObj = Boolean(rawCp && typeof rawCp === 'object' && !Array.isArray(rawCp));
+
+  let updateChoicePoint: boolean;
+  let choicePoint: Record<string, unknown> | null;
+  if (!isEdit) {
+    updateChoicePoint = isValidCpObj;
+    choicePoint = isValidCpObj ? (rawCp as Record<string, unknown>) : null;
+  } else if (typeof payload.updateChoicePoint === 'boolean') {
+    updateChoicePoint = payload.updateChoicePoint;
+    choicePoint = updateChoicePoint && isValidCpObj ? (rawCp as Record<string, unknown>) : null;
+  } else if (payload.clearChoicePoint === true) {
+    updateChoicePoint = true;
+    choicePoint = null;
+  } else if (has('choicePoint') && isValidCpObj) {
+    updateChoicePoint = true;
+    choicePoint = rawCp as Record<string, unknown>;
+  } else {
+    updateChoicePoint = false;
+    choicePoint = null;
+  }
+
+  let updateIsEnding: boolean;
+  let isEnding: boolean;
+  if (!isEdit) {
+    updateIsEnding = true;
+    isEnding = Boolean(payload.isEnding);
+  } else if (typeof payload.updateIsEnding === 'boolean') {
+    updateIsEnding = payload.updateIsEnding;
+    isEnding = Boolean(payload.isEnding);
+  } else if (has('isEnding') && typeof payload.isEnding === 'boolean') {
+    updateIsEnding = true;
+    isEnding = payload.isEnding;
+  } else {
+    updateIsEnding = false;
+    isEnding = false;
+  }
+
+  const updateTitleHi = !isEdit
+    ? true
+    : typeof payload.updateTitleHi === 'boolean'
+      ? payload.updateTitleHi
+      : has('titleHi') && payload.titleHi !== undefined;
+  const updateDescription = !isEdit
+    ? true
+    : typeof payload.updateDescription === 'boolean'
+      ? payload.updateDescription
+      : has('description') && payload.description !== undefined;
+  const updateDescriptionHi = !isEdit
+    ? true
+    : typeof payload.updateDescriptionHi === 'boolean'
+      ? payload.updateDescriptionHi
+      : has('descriptionHi') && payload.descriptionHi !== undefined;
+  const updateDurationSec = !isEdit
+    ? true
+    : typeof payload.updateDurationSec === 'boolean'
+      ? payload.updateDurationSec
+      : has('durationSec') && payload.durationSec !== undefined;
+  const updatePriceStars = !isEdit
+    ? true
+    : typeof payload.updatePriceStars === 'boolean'
+      ? payload.updatePriceStars
+      : (has('priceCoins') && payload.priceCoins !== undefined) ||
+        (has('priceStars') && payload.priceStars !== undefined);
+  const updateEpisodeNumber = !isEdit
+    ? true
+    : typeof payload.updateEpisodeNumber === 'boolean'
+      ? payload.updateEpisodeNumber
+      : has('episodeNumber') && payload.episodeNumber !== undefined;
+
+  const updateAudioSlot = !isEdit
+    ? typeof payload.updateAudioSlot === 'boolean'
+      ? payload.updateAudioSlot
+      : true
+    : payload.updateAudioSlot === true;
+  const updateVideoSlot = !isEdit
+    ? typeof payload.updateVideoSlot === 'boolean'
+      ? payload.updateVideoSlot
+      : true
+    : payload.updateVideoSlot === true;
+
+  return {
+    updateChoicePoint,
+    choicePoint,
+    updateIsEnding,
+    isEnding,
+    updateTitleHi,
+    updateDescription,
+    updateDescriptionHi,
+    updateDurationSec,
+    updatePriceStars,
+    updateEpisodeNumber,
+    updateAudioSlot,
+    updateVideoSlot,
+  };
+}
+
 export function sanitizeEpisodePayload(
   payload: Record<string, unknown>,
   opts: { isEdit: boolean; actorUid: string; storyOwnerUid?: string | null; nowIso: string }
@@ -211,6 +360,7 @@ export function sanitizeEpisodePayload(
       episodeNumber: number;
       title: string;
       priceStars: number;
+      fieldUpdates: EpisodeOptionalFieldUpdates;
       row: Record<string, unknown>;
     }
   | { ok: false; code: string; error: string } {
@@ -227,9 +377,13 @@ export function sanitizeEpisodePayload(
     return { ok: false, code: 'invalid_id', error: 'Invalid episode ID.' };
   }
 
+  const fieldUpdates = resolveEpisodeOptionalFieldUpdates(payload, opts.isEdit);
   const episodeNumber = Math.max(1, Math.min(500, Math.floor(Number(payload.episodeNumber) || 1)));
   const durationSec = Math.max(10, Math.min(86400, Math.floor(Number(payload.durationSec) || 180)));
-  const priceStars = Math.max(0, Math.min(100_000, Math.floor(Number(payload.priceCoins) || 0)));
+  const priceStars = Math.max(
+    0,
+    Math.min(100_000, Math.floor(Number(payload.priceCoins ?? payload.priceStars) || 0))
+  );
   const description = String(payload.description ?? '').trim().slice(0, 600);
   const descriptionHi = (String(payload.descriptionHi ?? '').trim() || description).slice(0, 600);
   const provider = payload.provider === 's3' ? 's3' : 'demo';
@@ -245,6 +399,21 @@ export function sanitizeEpisodePayload(
       ? mediaRef
       : null;
 
+  const rawAudioDur = Number(payload.audioDurationSec);
+  const rawVideoDur = Number(payload.videoDurationSec);
+  const audioDurationSec =
+    Number.isFinite(rawAudioDur) && rawAudioDur > 0
+      ? Math.max(1, Math.min(86400, Math.round(rawAudioDur)))
+      : fieldUpdates.updateAudioSlot && mediaType === 'audio' && provider === 's3'
+        ? durationSec
+        : null;
+  const videoDurationSec =
+    Number.isFinite(rawVideoDur) && rawVideoDur > 0
+      ? Math.max(1, Math.min(86400, Math.round(rawVideoDur)))
+      : fieldUpdates.updateVideoSlot && videoMediaRef && mediaType === 'video' && provider === 's3'
+        ? durationSec
+        : null;
+
   if (opts.isEdit) {
     return {
       ok: true,
@@ -253,17 +422,27 @@ export function sanitizeEpisodePayload(
       episodeNumber,
       title,
       priceStars,
+      fieldUpdates,
       row: {
-        episode_number: episodeNumber,
         title,
-        title_hi: titleHi,
-        description,
-        description_hi: descriptionHi,
-        duration_sec: durationSec,
-        price_stars: priceStars,
-        media_ref: mediaRef,
-        ...(mediaType === 'audio' ? { audio_ref: mediaRef } : {}),
-        ...(videoMediaRef ? { video_media_ref: videoMediaRef } : {}),
+        ...(fieldUpdates.updateEpisodeNumber ? { episode_number: episodeNumber } : {}),
+        ...(fieldUpdates.updateTitleHi ? { title_hi: titleHi } : {}),
+        ...(fieldUpdates.updateDescription ? { description } : {}),
+        ...(fieldUpdates.updateDescriptionHi ? { description_hi: descriptionHi } : {}),
+        ...(fieldUpdates.updateDurationSec ? { duration_sec: durationSec } : {}),
+        ...(fieldUpdates.updateAudioSlot && audioDurationSec !== null
+          ? { audio_duration_sec: audioDurationSec }
+          : {}),
+        ...(fieldUpdates.updateVideoSlot && videoDurationSec !== null
+          ? { video_duration_sec: videoDurationSec }
+          : {}),
+        ...(fieldUpdates.updatePriceStars ? { price_stars: priceStars } : {}),
+        ...(fieldUpdates.updateAudioSlot && mediaType === 'audio'
+          ? { audio_ref: mediaRef, media_ref: mediaRef }
+          : {}),
+        ...(fieldUpdates.updateVideoSlot ? { video_media_ref: videoMediaRef } : {}),
+        ...(fieldUpdates.updateChoicePoint ? { choice_point: fieldUpdates.choicePoint } : {}),
+        ...(fieldUpdates.updateIsEnding ? { is_ending: fieldUpdates.isEnding } : {}),
       },
     };
   }
@@ -281,6 +460,7 @@ export function sanitizeEpisodePayload(
     episodeNumber,
     title,
     priceStars,
+    fieldUpdates,
     row: {
       id,
       story_id: storyId,
@@ -291,6 +471,8 @@ export function sanitizeEpisodePayload(
       description,
       description_hi: descriptionHi,
       duration_sec: durationSec,
+      ...(audioDurationSec !== null ? { audio_duration_sec: audioDurationSec } : {}),
+      ...(videoDurationSec !== null ? { video_duration_sec: videoDurationSec } : {}),
       price_stars: priceStars,
       media_ref: mediaRef,
       audio_ref: mediaType === 'audio' ? mediaRef : null,

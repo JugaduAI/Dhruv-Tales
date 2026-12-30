@@ -1,9 +1,11 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import type { User } from '@supabase/supabase-js';
 import { AlertTriangle, Loader2, Save, X } from 'lucide-react';
 import { AutoResizeTextarea } from '../AutoResizeTextarea';
 import { CoverImageUploader } from '../CoverImageUploader';
 import { StorageUploadButton } from '../studio/StorageUploadButton';
+import { isStaleMediaConflictError } from '../../services/media/storageUploadClient';
+import { fetchEpisodeById } from '../../services/supabase/catalogService';
 import { isMediaRefUnavailable } from '../../utils/mediaAvailability';
 import type {
   Category,
@@ -450,9 +452,173 @@ export const AdminEpisodeEditorModal: React.FC<EpisodeModalProps> = ({
       ? episode.videoMediaRef.id
       : ''
   );
+  const [audioDurationSec, setAudioDurationSec] = useState<number | null>(
+    typeof episode?.audioDurationSec === 'number' && episode.audioDurationSec > 0
+      ? episode.audioDurationSec
+      : null
+  );
+  const [videoDurationSec, setVideoDurationSec] = useState<number | null>(
+    typeof episode?.videoDurationSec === 'number' && episode.videoDurationSec > 0
+      ? episode.videoDurationSec
+      : null
+  );
+  const resolveAudioSlotPath = (ep: Episode | null | undefined): string | null =>
+    ep?.audioRef?.provider === 's3'
+      ? ep.audioRef.id
+      : ep?.mediaRef?.provider === 's3' && ep.mediaRef.type === 'audio'
+        ? ep.mediaRef.id
+        : null;
+  const resolveVideoSlotPath = (ep: Episode | null | undefined): string | null =>
+    ep?.videoMediaRef?.provider === 's3' ? ep.videoMediaRef.id : null;
+
+  const [stagedReplacement, setStagedReplacement] = useState(false);
+  const [expectedAudioRevision, setExpectedAudioRevision] = useState<number | null>(
+    typeof episode?.audioMediaRevision === 'number' && Number.isInteger(episode.audioMediaRevision) && episode.audioMediaRevision >= 0
+      ? episode.audioMediaRevision
+      : null
+  );
+  const [expectedVideoRevision, setExpectedVideoRevision] = useState<number | null>(
+    typeof episode?.videoMediaRevision === 'number' && Number.isInteger(episode.videoMediaRevision) && episode.videoMediaRevision >= 0
+      ? episode.videoMediaRevision
+      : null
+  );
+  const [expectedAudioPath, setExpectedAudioPath] = useState<string | null>(
+    resolveAudioSlotPath(episode)
+  );
+  const [expectedVideoPath, setExpectedVideoPath] = useState<string | null>(
+    resolveVideoSlotPath(episode)
+  );
+  const [initialProvider, setInitialProvider] = useState<'demo' | 's3'>(
+    episode?.mediaRef?.provider === 'demo' ? 'demo' : 's3'
+  );
+  const [initialSnapshot, setInitialSnapshot] = useState(() => ({
+    episodeNumber: episode?.episodeNumber ?? 1,
+    titleHi: (episode?.titleHi ?? '').trim(),
+    description: (episode?.description ?? '').trim(),
+    descriptionHi: (episode?.descriptionHi ?? '').trim(),
+    durationSec: episode?.durationSec ?? 180,
+    priceCoins: episode?.priceCoins ?? 0,
+  }));
+  const [loadingRevision, setLoadingRevision] = useState(
+    isEdit &&
+      (typeof episode?.audioMediaRevision !== 'number' ||
+        typeof episode?.videoMediaRevision !== 'number')
+  );
+  const [conflictMessage, setConflictMessage] = useState<string | null>(null);
+  const [refreshingLatest, setRefreshingLatest] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const { translatingTarget, scheduleTranslation } = useBilingualAutoTranslate(500);
+
+  useEffect(() => {
+    if (!isEdit || !episode?.id) return;
+    if (expectedAudioRevision !== null && expectedVideoRevision !== null) {
+      setLoadingRevision(false);
+      return;
+    }
+    let cancelled = false;
+    setLoadingRevision(true);
+    void fetchEpisodeById(episode.id, { forceRefresh: true })
+      .then((latest) => {
+        if (cancelled || !latest) return;
+        const nextAudioRev =
+          typeof latest.audioMediaRevision === 'number' &&
+          Number.isInteger(latest.audioMediaRevision) &&
+          latest.audioMediaRevision >= 0
+            ? latest.audioMediaRevision
+            : null;
+        const nextVideoRev =
+          typeof latest.videoMediaRevision === 'number' &&
+          Number.isInteger(latest.videoMediaRevision) &&
+          latest.videoMediaRevision >= 0
+            ? latest.videoMediaRevision
+            : null;
+        setExpectedAudioRevision(nextAudioRev);
+        setExpectedVideoRevision(nextVideoRev);
+        setExpectedAudioPath(resolveAudioSlotPath(latest));
+        setExpectedVideoPath(resolveVideoSlotPath(latest));
+        setInitialProvider(latest.mediaRef?.provider === 'demo' ? 'demo' : 's3');
+      })
+      .catch(() => {
+        // Keep null revisions so managed media updates fail safely instead of fabricating 0.
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingRevision(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isEdit, episode?.id, expectedAudioRevision, expectedVideoRevision]);
+
+  const handleRefreshLatest = async () => {
+    if (!episode?.id) return;
+    setRefreshingLatest(true);
+    setError(null);
+    try {
+      const latest = await fetchEpisodeById(episode.id, { forceRefresh: true });
+      if (!latest) {
+        setError('Could not load the latest episode record. It may have been deleted.');
+        return;
+      }
+      setEpisodeNumber(String(latest.episodeNumber));
+      setTitle(latest.title);
+      setTitleHi(latest.titleHi);
+      setDescription(latest.description ?? '');
+      setDescriptionHi(latest.descriptionHi ?? '');
+      setDurationSec(String(latest.durationSec));
+      setPriceCoins(String(latest.priceCoins ?? 0));
+      const latestProvider = latest.mediaRef?.provider === 'demo' ? 'demo' : 's3';
+      setProvider(latestProvider);
+      setInitialProvider(latestProvider);
+      setMediaId(latest.mediaRef && !isMediaRefUnavailable(latest.mediaRef) ? latest.mediaRef.id : '');
+      setMediaType(latest.mediaRef?.type === 'video' ? 'video' : 'audio');
+      setVideoObjectPath(
+        latest.videoMediaRef?.provider === 's3' && !isMediaRefUnavailable(latest.videoMediaRef)
+          ? latest.videoMediaRef.id
+          : ''
+      );
+      setAudioDurationSec(
+        typeof latest.audioDurationSec === 'number' && latest.audioDurationSec > 0
+          ? latest.audioDurationSec
+          : null
+      );
+      setVideoDurationSec(
+        typeof latest.videoDurationSec === 'number' && latest.videoDurationSec > 0
+          ? latest.videoDurationSec
+          : null
+      );
+      setExpectedAudioRevision(
+        typeof latest.audioMediaRevision === 'number' &&
+          Number.isInteger(latest.audioMediaRevision) &&
+          latest.audioMediaRevision >= 0
+          ? latest.audioMediaRevision
+          : null
+      );
+      setExpectedVideoRevision(
+        typeof latest.videoMediaRevision === 'number' &&
+          Number.isInteger(latest.videoMediaRevision) &&
+          latest.videoMediaRevision >= 0
+          ? latest.videoMediaRevision
+          : null
+      );
+      setExpectedAudioPath(resolveAudioSlotPath(latest));
+      setExpectedVideoPath(resolveVideoSlotPath(latest));
+      setInitialSnapshot({
+        episodeNumber: latest.episodeNumber,
+        titleHi: (latest.titleHi ?? '').trim(),
+        description: (latest.description ?? '').trim(),
+        descriptionHi: (latest.descriptionHi ?? '').trim(),
+        durationSec: latest.durationSec,
+        priceCoins: latest.priceCoins ?? 0,
+      });
+      setStagedReplacement(false);
+      setConflictMessage(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to refresh latest episode.');
+    } finally {
+      setRefreshingLatest(false);
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -469,8 +635,45 @@ export const AdminEpisodeEditorModal: React.FC<EpisodeModalProps> = ({
     }
     setSaving(true);
     setError(null);
+    setConflictMessage(null);
     try {
       const parentStory = stories.find((s) => s.id === storyId);
+      const nextAudioPath = mediaType === 'audio' && provider === 's3' ? mediaId.trim() : null;
+      const nextVideoPath =
+        videoObjectPath.trim() || (mediaType === 'video' && provider === 's3' ? mediaId.trim() : null);
+      const normalizedEpNum = Math.max(1, Math.floor(Number(episodeNumber) || 1));
+      const normalizedTitleHi = titleHi.trim();
+      const normalizedDesc = description.trim();
+      const normalizedDescHi = descriptionHi.trim();
+      const normalizedDur = Math.max(10, Math.floor(Number(durationSec) || 180));
+      const normalizedPrice = Math.max(0, Math.floor(Number(priceCoins) || 0));
+
+      const updateAudioSlot = !isEdit
+        ? nextAudioPath !== null || (mediaType === 'audio' && provider === 'demo')
+        : (nextAudioPath !== null && nextAudioPath !== expectedAudioPath) ||
+          (mediaType === 'audio' && provider === 'demo' && initialProvider !== 'demo');
+      const updateVideoSlot = !isEdit
+        ? nextVideoPath !== null
+        : nextVideoPath !== expectedVideoPath;
+
+      if (isEdit && updateAudioSlot && expectedAudioRevision === null) {
+        setError('Unable to verify the current audio media revision. Click Refresh Latest before saving.');
+        setSaving(false);
+        return;
+      }
+      if (isEdit && updateVideoSlot && expectedVideoRevision === null) {
+        setError('Unable to verify the current video media revision. Click Refresh Latest before saving.');
+        setSaving(false);
+        return;
+      }
+
+      const updateEpisodeNumber = !isEdit || normalizedEpNum !== initialSnapshot.episodeNumber;
+      const updateTitleHi = !isEdit || normalizedTitleHi !== initialSnapshot.titleHi;
+      const updateDescription = !isEdit || normalizedDesc !== initialSnapshot.description;
+      const updateDescriptionHi = !isEdit || normalizedDescHi !== initialSnapshot.descriptionHi;
+      const updateDurationSec = !isEdit || normalizedDur !== initialSnapshot.durationSec;
+      const updatePriceStars = !isEdit || normalizedPrice !== initialSnapshot.priceCoins;
+
       await adminSaveEpisodeCms(
         firebaseUser,
         actor,
@@ -478,24 +681,58 @@ export const AdminEpisodeEditorModal: React.FC<EpisodeModalProps> = ({
           id: episode?.id,
           storyId,
           creatorOwnerUid: parentStory?.creatorOwnerUid ?? actor.uid,
-          episodeNumber: Math.max(1, Math.floor(Number(episodeNumber) || 1)),
+          episodeNumber: normalizedEpNum,
           title: effectiveTitle,
-          titleHi: titleHi.trim() || effectiveTitle,
-          description: description.trim() || descriptionHi.trim(),
-          descriptionHi: descriptionHi.trim() || description.trim(),
-          durationSec: Math.max(10, Math.floor(Number(durationSec) || 180)),
-          priceCoins: Math.max(0, Math.floor(Number(priceCoins) || 0)),
+          titleHi: normalizedTitleHi || effectiveTitle,
+          description: normalizedDesc || normalizedDescHi,
+          descriptionHi: normalizedDescHi || normalizedDesc,
+          durationSec: normalizedDur,
+          audioDurationSec: updateAudioSlot ? audioDurationSec : null,
+          videoDurationSec: updateVideoSlot ? videoDurationSec : null,
+          priceCoins: normalizedPrice,
           provider,
           mediaId: mediaId.trim(),
           mediaType,
           videoObjectPath,
+          ...(isEdit
+            ? {
+                ...(updateAudioSlot
+                  ? {
+                      expectedAudioRevision: expectedAudioRevision ?? undefined,
+                      expectedAudioPath,
+                    }
+                  : {}),
+                ...(updateVideoSlot
+                  ? {
+                      expectedVideoRevision: expectedVideoRevision ?? undefined,
+                      expectedVideoPath,
+                    }
+                  : {}),
+                updateAudioSlot,
+                updateVideoSlot,
+                updateEpisodeNumber,
+                updateTitleHi,
+                updateDescription,
+                updateDescriptionHi,
+                updateDurationSec,
+                updatePriceStars,
+              }
+            : {}),
         },
         isEdit
       );
       await onSaved();
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to save episode.');
+      if (isStaleMediaConflictError(err)) {
+        const msg =
+          err instanceof Error && err.message
+            ? err.message
+            : 'This episode was updated in another session. Refresh the latest version before saving your changes.';
+        setConflictMessage(msg);
+      } else {
+        setError(err instanceof Error ? err.message : 'Unable to save episode.');
+      }
     } finally {
       setSaving(false);
     }
@@ -647,6 +884,7 @@ export const AdminEpisodeEditorModal: React.FC<EpisodeModalProps> = ({
                 episodeNumber={Math.max(1, Math.floor(Number(episodeNumber) || 1))}
                 category={mediaType}
                 purpose="episode"
+                stageOnly={Boolean(episode?.id && !initialAudioUnavailable && mediaId.trim())}
                 compact
                 label={
                   initialAudioUnavailable || mediaId.trim()
@@ -661,6 +899,12 @@ export const AdminEpisodeEditorModal: React.FC<EpisodeModalProps> = ({
                 onUploaded={(res) => {
                   setProvider('s3');
                   setMediaId(res.objectPath);
+                  if (res.staged) setStagedReplacement(true);
+                  if (res.durationSec && res.durationSec > 0) {
+                    setDurationSec(String(res.durationSec));
+                    if (mediaType === 'video') setVideoDurationSec(res.durationSec);
+                    else setAudioDurationSec(res.durationSec);
+                  }
                 }}
               />
             </div>
@@ -688,11 +932,19 @@ export const AdminEpisodeEditorModal: React.FC<EpisodeModalProps> = ({
                 episodeNumber={Math.max(1, Math.floor(Number(episodeNumber) || 1))}
                 category="video"
                 purpose="episode"
+                stageOnly={Boolean(episode?.id && !initialVideoUnavailable && videoObjectPath.trim())}
                 compact
                 label={initialVideoUnavailable || videoObjectPath.trim() ? 'Replace Video' : 'Upload Video'}
                 testId="admin-ep-upload-video-btn"
                 onUploaded={(res) => {
                   setVideoObjectPath(res.objectPath);
+                  if (res.staged) setStagedReplacement(true);
+                  if (res.durationSec && res.durationSec > 0) {
+                    setVideoDurationSec(res.durationSec);
+                    if (mediaType === 'video') {
+                      setDurationSec(String(res.durationSec));
+                    }
+                  }
                 }}
               />
             </div>
@@ -702,6 +954,11 @@ export const AdminEpisodeEditorModal: React.FC<EpisodeModalProps> = ({
               placeholder="Dhruv-Tales/admin_12345678901/story_abcd/ep-1/video/ep-1-v1.mp4 (leave blank if audio-only)"
               className="w-full min-h-[38px] px-3 rounded-lg bg-[#141418] border border-white/12 text-[#F5F3EE]"
             />
+            {stagedReplacement && (
+              <p className="text-[11px] text-amber-300">
+                Replacement file staged — click Save to activate. Cancelling leaves the current active media untouched while preserving the uploaded file in Media Manager.
+              </p>
+            )}
           </div>
         </div>
 
@@ -750,7 +1007,25 @@ export const AdminEpisodeEditorModal: React.FC<EpisodeModalProps> = ({
           </label>
         </div>
 
-        {error && <p className="text-xs text-[#F5C2B4]">{error}</p>}
+        {conflictMessage && (
+          <div
+            role="alert"
+            data-testid="admin-stale-conflict-banner"
+            className="rounded-xl bg-amber-500/12 border border-amber-400/40 px-3.5 py-2.5 text-xs text-amber-100 flex flex-wrap items-center justify-between gap-2"
+          >
+            <span className="flex-1 min-w-[200px]">{conflictMessage}</span>
+            <button
+              type="button"
+              disabled={refreshingLatest}
+              onClick={() => void handleRefreshLatest()}
+              className="min-h-[32px] px-3 rounded-lg bg-[#E5A93C] text-[#0B0B0E] text-xs font-semibold hover:bg-[#F3C669] disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              {refreshingLatest ? 'Refreshing…' : 'Refresh Latest'}
+            </button>
+          </div>
+        )}
+
+        {error && !conflictMessage && <p className="text-xs text-[#F5C2B4]">{error}</p>}
 
         <div className="flex justify-end gap-2 pt-2">
           <button
@@ -762,11 +1037,11 @@ export const AdminEpisodeEditorModal: React.FC<EpisodeModalProps> = ({
           </button>
           <button
             type="submit"
-            disabled={saving}
+            disabled={saving || loadingRevision}
             className="min-h-[40px] px-4 rounded-xl bg-[#E5A93C] text-[#0B0B0E] text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-60"
           >
             <Save className="w-3.5 h-3.5" />
-            {saving ? 'Saving...' : isEdit ? 'Save Episode' : 'Create Episode'}
+            {saving ? 'Saving...' : loadingRevision ? 'Loading...' : isEdit ? 'Save Episode' : 'Create Episode'}
           </button>
         </div>
       </form>

@@ -29,7 +29,6 @@ import {
   isValidUserCode,
   parseStructuredStoragePath,
 } from '../../utils/identityRules';
-import { deleteStorageObjectByPath } from '../media/storageUploadClient';
 import { DEFAULT_CATEGORIES } from './defaultCategories';
 import {
   mapAuditLogRow,
@@ -49,6 +48,7 @@ import {
   CATEGORY_COLUMNS,
   CREATOR_COLUMNS,
   EPISODE_COLUMNS,
+  runWithEpisodeColumnsFallback,
   STORY_COLUMNS,
 } from './catalogService';
 import { invalidateCatalogCaches } from '../cache/appCache';
@@ -365,13 +365,15 @@ export async function fetchAdminEpisodesForStory(
   if (!isSupabaseConfigured || !storyId) {
     return { items: [], totalCount: 0, page, pageSize, hasMore: false };
   }
-  const { data, error, count } = await supabase
-    .from('episodes')
-    .select(EPISODE_COLUMNS, { count: 'exact' })
-    .eq('story_id', storyId)
-    .order('episode_number', { ascending: true })
-    .order('id', { ascending: true })
-    .range(from, to);
+  const { data, error, count } = await runWithEpisodeColumnsFallback((cols) =>
+    supabase
+      .from('episodes')
+      .select(cols, { count: 'exact' })
+      .eq('story_id', storyId)
+      .order('episode_number', { ascending: true })
+      .order('id', { ascending: true })
+      .range(from, to)
+  );
   if (error) throw new Error(error.message);
   const items = ((data ?? []) as DbRow[]).map(mapEpisodeRow);
   const totalCount = typeof count === 'number' ? count : items.length;
@@ -475,11 +477,13 @@ export async function fetchAdminDashboardBundle(options?: {
       .order('updated_at', { ascending: false })
       .limit(200),
     includeEpisodes
-      ? supabase
-          .from('episodes')
-          .select(EPISODE_COLUMNS)
-          .order('episode_number', { ascending: true })
-          .limit(500)
+      ? runWithEpisodeColumnsFallback((cols) =>
+          supabase
+            .from('episodes')
+            .select(cols)
+            .order('episode_number', { ascending: true })
+            .limit(500)
+        )
       : Promise.resolve({ data: [] as DbRow[], error: null }),
     supabase
       .from('creators')
@@ -927,16 +931,14 @@ export async function adminDeleteEpisode(
 ): Promise<AuditLogEntry> {
   requireConfigured();
 
-  // Best-effort cleanup of linked Backblaze B2 objects when Admin permanently deletes an episode
-  const pathsToDelete = new Set<string>();
+  // Preserve stored media files on episode deletion so retained versions can be
+  // reviewed and manually removed safely via Media Manager (never bypass protections).
+  const retainedPaths = new Set<string>();
   for (const ref of [episode.mediaRef, episode.audioRef, episode.videoMediaRef]) {
     if (ref?.provider === 's3' && ref.id && parseStructuredStoragePath(ref.id)) {
-      pathsToDelete.add(ref.id.trim());
+      retainedPaths.add(ref.id.trim());
     }
   }
-  await Promise.allSettled(
-    Array.from(pathsToDelete).map((p) => deleteStorageObjectByPath(p))
-  );
 
   const { error } = await supabase.from('episodes').delete().eq('id', episode.id);
   if (error) throw new Error(error.message);
@@ -947,7 +949,9 @@ export async function adminDeleteEpisode(
     'episodes',
     episode.id,
     `Permanently deleted Episode ${episode.episodeNumber} "${episode.title}"${
-      pathsToDelete.size > 0 ? ` and removed ${pathsToDelete.size} B2 file(s)` : ''
+      retainedPaths.size > 0
+        ? ` (${retainedPaths.size} stored media file(s) retained for manual review in Media Manager)`
+        : ''
     }`
   );
 }

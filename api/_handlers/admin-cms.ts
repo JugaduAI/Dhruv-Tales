@@ -4,6 +4,7 @@ import {
   canActorRunCmsAction,
   CMS_UUID_REGEX,
   isValidCmsRecordId,
+  parseStrictNonNegativeRevision,
   RESET_TABLE_MAP,
   sanitizeCreatorPayload,
   sanitizeEpisodePayload,
@@ -305,14 +306,213 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
           return;
         }
 
+        const fieldUpdates = parsed.fieldUpdates;
+        const expectedAudioRevRes = parseStrictNonNegativeRevision(
+          payload.expectedAudioRevision,
+          'Expected audio revision'
+        );
+        if (!expectedAudioRevRes.valid) {
+          res.status(400).json({ code: expectedAudioRevRes.code, error: expectedAudioRevRes.error });
+          return;
+        }
+        const expectedVideoRevRes = parseStrictNonNegativeRevision(
+          payload.expectedVideoRevision,
+          'Expected video revision'
+        );
+        if (!expectedVideoRevRes.valid) {
+          res.status(400).json({ code: expectedVideoRevRes.code, error: expectedVideoRevRes.error });
+          return;
+        }
+        if (isEdit && fieldUpdates.updateAudioSlot && !expectedAudioRevRes.present) {
+          res.status(400).json({
+            code: 'missing_expected_revision',
+            error: 'Expected audio revision is required when modifying episode audio.',
+          });
+          return;
+        }
+        if (isEdit && fieldUpdates.updateVideoSlot && !expectedVideoRevRes.present) {
+          res.status(400).json({
+            code: 'missing_expected_revision',
+            error: 'Expected video revision is required when modifying episode video.',
+          });
+          return;
+        }
+
+        const audioRefObj = fieldUpdates.updateAudioSlot
+          ? ((parsed.row.audio_ref as { provider?: string; id?: string; type?: string } | null | undefined) ?? null)
+          : null;
+        const videoRefObj = fieldUpdates.updateVideoSlot
+          ? ((parsed.row.video_media_ref as { provider?: string; id?: string; type?: string } | null | undefined) ?? null)
+          : null;
+        const hasManagedAudio =
+          audioRefObj?.provider === 's3' && typeof audioRefObj.id === 'string' && audioRefObj.id.startsWith('Dhruv-Tales/');
+        const hasManagedVideo =
+          videoRefObj?.provider === 's3' && typeof videoRefObj.id === 'string' && videoRefObj.id.startsWith('Dhruv-Tales/');
+        const hasExpectedOcc =
+          expectedAudioRevRes.present ||
+          expectedVideoRevRes.present ||
+          typeof payload.expectedAudioPath === 'string' ||
+          typeof payload.expectedVideoPath === 'string';
+
+        const rpcPayload = {
+          p_mode: isEdit ? 'update' : 'create',
+          p_story_id: parsed.storyId,
+          p_episode_id: parsed.id,
+          p_actor_uid: actorUid,
+          p_actor_email: actorEmail,
+          p_actor_is_admin: true,
+          p_episode_number: parsed.episodeNumber,
+          p_title: parsed.title,
+          p_title_hi: String(parsed.row.title_hi ?? parsed.title),
+          p_description: String(parsed.row.description ?? ''),
+          p_description_hi: String(parsed.row.description_hi ?? parsed.row.description ?? ''),
+          p_duration_sec:
+            typeof parsed.row.duration_sec === 'number' ? parsed.row.duration_sec : 180,
+          p_price_stars: parsed.priceStars,
+          p_is_ending: fieldUpdates.isEnding,
+          p_choice_point: fieldUpdates.choicePoint,
+          p_audio_ref: audioRefObj,
+          p_video_ref: videoRefObj,
+          p_audio_duration_sec:
+            fieldUpdates.updateAudioSlot && typeof parsed.row.audio_duration_sec === 'number'
+              ? parsed.row.audio_duration_sec
+              : null,
+          p_video_duration_sec:
+            fieldUpdates.updateVideoSlot && typeof parsed.row.video_duration_sec === 'number'
+              ? parsed.row.video_duration_sec
+              : null,
+          p_expected_audio_revision: expectedAudioRevRes.value,
+          p_expected_video_revision: expectedVideoRevRes.value,
+          p_expected_audio_path:
+            typeof payload.expectedAudioPath === 'string' ? payload.expectedAudioPath.trim() : null,
+          p_expected_video_path:
+            typeof payload.expectedVideoPath === 'string' ? payload.expectedVideoPath.trim() : null,
+          p_update_audio_slot: fieldUpdates.updateAudioSlot,
+          p_update_video_slot: fieldUpdates.updateVideoSlot,
+          p_update_choice_point: fieldUpdates.updateChoicePoint,
+          p_update_is_ending: fieldUpdates.updateIsEnding,
+          p_update_title_hi: fieldUpdates.updateTitleHi,
+          p_update_description: fieldUpdates.updateDescription,
+          p_update_description_hi: fieldUpdates.updateDescriptionHi,
+          p_update_duration_sec: fieldUpdates.updateDurationSec,
+          p_update_price_stars: fieldUpdates.updatePriceStars,
+          p_update_episode_number: fieldUpdates.updateEpisodeNumber,
+        };
+
+        const { data: atomicData, error: atomicErr } = await supabase.rpc(
+          'save_episode_with_media_atomic',
+          rpcPayload
+        );
+
+        if (!atomicErr && atomicData && typeof atomicData === 'object') {
+          const d = atomicData as Record<string, unknown>;
+          res.status(200).json({
+            ok: true,
+            id: typeof d.episodeId === 'string' ? d.episodeId : parsed.id,
+            mediaCommitted: true,
+            audioMediaRevision: d.audioMediaRevision,
+            videoMediaRevision: d.videoMediaRevision,
+            audioDurationSec: d.audioDurationSec ?? null,
+            videoDurationSec: d.videoDurationSec ?? null,
+            durationSec: d.durationSec,
+            episodeCount: d.episodeCount,
+          });
+          return;
+        }
+
+        if (atomicErr) {
+          const rawMsg = atomicErr.message ?? '';
+          const msgLower = `${atomicErr.code ?? ''} ${rawMsg}`.toLowerCase();
+          const isMissingAtomicRpc =
+            msgLower.includes('pgrst202') ||
+            msgLower.includes('42883') ||
+            msgLower.includes('could not find the function') ||
+            (msgLower.includes('save_episode_with_media_atomic') && msgLower.includes('does not exist'));
+
+          if (!isMissingAtomicRpc) {
+            if (rawMsg.startsWith('DT_CONFLICT:')) {
+              const parts = rawMsg.split(':');
+              res.status(409).json({
+                code: parts[1] || 'conflict',
+                error: parts.slice(2).join(':').trim() || 'Conflict saving episode media.',
+              });
+              return;
+            }
+            if (rawMsg.startsWith('DT_FORBIDDEN:')) {
+              const parts = rawMsg.split(':');
+              res.status(403).json({
+                code: parts[1] || 'forbidden',
+                error: parts.slice(2).join(':').trim() || 'Not authorized to save this episode.',
+              });
+              return;
+            }
+            if (rawMsg.startsWith('DT_NOT_FOUND:')) {
+              const parts = rawMsg.split(':');
+              res.status(404).json({
+                code: parts[1] || 'not_found',
+                error: parts.slice(2).join(':').trim() || 'Target story, episode, or media not found.',
+              });
+              return;
+            }
+            if (rawMsg.startsWith('DT_INVALID:')) {
+              const parts = rawMsg.split(':');
+              res.status(400).json({
+                code: parts[1] || 'invalid_request',
+                error: parts.slice(2).join(':').trim() || 'Invalid episode save payload.',
+              });
+              return;
+            }
+            console.error('[admin/cms] save_episode_with_media_atomic failed:', atomicErr.message);
+            res.status(503).json({
+              code: 'atomic_save_failed',
+              error: 'Unable to save episode and media safely. No changes were applied.',
+            });
+            return;
+          }
+
+          // Pre-migration fallback ONLY when save_episode_with_media_atomic does not exist yet
+          if (hasExpectedOcc && (hasManagedAudio || hasManagedVideo)) {
+            res.status(503).json({
+              code: 'migration_missing',
+              error: 'Database migration for atomic episode saving is not installed yet. Existing media was preserved.',
+            });
+            return;
+          }
+        }
+
+        const stripOptionalDurations = (r: Record<string, unknown>) => {
+          const copy = { ...r };
+          delete copy.audio_duration_sec;
+          delete copy.video_duration_sec;
+          return copy;
+        };
+        const isMissingDurationColumnErr = (msg: string | undefined) => {
+          const lower = (msg ?? '').toLowerCase();
+          return (
+            lower.includes('audio_duration_sec') ||
+            lower.includes('video_duration_sec')
+          ) && (lower.includes('does not exist') || lower.includes('schema cache') || lower.includes('pgrst204') || lower.includes('42703'));
+        };
+
         if (isEdit) {
-          const { error: updErr } = await supabase
+          let { error: updErr } = await supabase
             .from('episodes')
             .update(parsed.row)
             .eq('id', parsed.id);
+          if (updErr && isMissingDurationColumnErr(updErr.message)) {
+            ({ error: updErr } = await supabase
+              .from('episodes')
+              .update(stripOptionalDurations(parsed.row))
+              .eq('id', parsed.id));
+          }
           if (updErr) throw new Error(updErr.message);
         } else {
-          const { error: insErr } = await supabase.from('episodes').insert(parsed.row);
+          let { error: insErr } = await supabase.from('episodes').insert(parsed.row);
+          if (insErr && isMissingDurationColumnErr(insErr.message)) {
+            ({ error: insErr } = await supabase
+              .from('episodes')
+              .insert(stripOptionalDurations(parsed.row)));
+          }
           if (insErr) throw new Error(insErr.message);
           await syncStoryEpisodeCount(supabase, parsed.storyId, nowIso);
         }
@@ -325,7 +525,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
           targetId: parsed.id,
           summary: `${isEdit ? 'Updated' : 'Created'} Episode ${parsed.episodeNumber} "${parsed.title}" (${parsed.priceStars} stars)`,
         });
-        res.status(200).json({ ok: true, id: parsed.id });
+        res.status(200).json({ ok: true, id: parsed.id, mediaCommitted: false });
         return;
       }
 
