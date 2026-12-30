@@ -84,7 +84,6 @@ export function probeMediaUrlDurationSec(
     const el = document.createElement(category === 'video' ? 'video' : 'audio');
     el.preload = 'metadata';
     el.muted = true;
-    el.crossOrigin = 'anonymous';
 
     const onAbort = () => {
       finish({ ok: false, reason: 'aborted', message: 'Duration probe cancelled.' });
