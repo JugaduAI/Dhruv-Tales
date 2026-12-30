@@ -32,7 +32,10 @@ import {
   selectPrimaryPlaybackRef,
   type MediaPlaybackResolution,
 } from '../services/media';
-import { resolveInitialPlaybackDurationSec } from '../services/media/durationHelper';
+import {
+  clampPlaybackPosition,
+  resolveInitialPlaybackDurationSec,
+} from '../services/media/durationHelper';
 import {
   isMediaRefUnavailable,
   MEDIA_UNAVAILABLE_MESSAGE,
@@ -473,7 +476,13 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
         episodeId: episode.id,
         episodeNumber: episode.episodeNumber,
         positionSec: posSec,
-        durationSec: durSec > 0 ? durSec : episode.durationSec,
+        durationSec:
+          durSec > 0
+            ? durSec
+            : resolveInitialPlaybackDurationSec({
+                episode,
+                format: activeFormatRef.current === 'video' ? 'video' : 'audio',
+              }),
         completed,
       });
 
@@ -845,7 +854,11 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
           pos,
           playbackRateRef.current,
           shouldPlay,
-          durationRef.current || episode.durationSec,
+          durationRef.current ||
+            resolveInitialPlaybackDurationSec({
+              episode,
+              format,
+            }),
           true
         );
         return true;
@@ -1254,7 +1267,13 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
       });
 
       // Mark current episode completed as the user advances to the chosen branch
-      persistProgress(durationRef.current || episode.durationSec, durationRef.current || episode.durationSec, true);
+      const branchDur =
+        durationRef.current ||
+        resolveInitialPlaybackDurationSec({
+          episode,
+          format: activeFormatRef.current === 'video' ? 'video' : 'audio',
+        });
+      persistProgress(branchDur, branchDur, true);
       setActiveChoicePoint(null);
 
       let nextEp = episodes.find(
@@ -1448,7 +1467,7 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
         if (typeof formatDur === 'number' && formatDur > 0) {
           setDuration(formatDur);
           durationRef.current = formatDur;
-          setCurrentTime((prev) => (prev > formatDur ? formatDur : prev));
+          setCurrentTime((prev) => clampPlaybackPosition(prev, formatDur));
           const activeEl = getActiveMediaElement();
           if (activeEl && Number.isFinite(activeEl.currentTime) && activeEl.currentTime > formatDur) {
             try {
@@ -1457,10 +1476,10 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
               // ignore seek errors while media reloads
             }
           }
-        } else if (nextDur > 1) {
+        } else if (nextDur > 0) {
           setDuration(nextDur);
           durationRef.current = nextDur;
-          setCurrentTime((prev) => (prev > nextDur ? nextDur : prev));
+          setCurrentTime((prev) => clampPlaybackPosition(prev, nextDur));
           const activeEl = getActiveMediaElement();
           if (activeEl && Number.isFinite(activeEl.currentTime) && activeEl.currentTime > nextDur) {
             try {
@@ -1470,8 +1489,8 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
             }
           }
         } else {
-          // Restored historical version has unmeasured duration — clear stale duration
-          // and wait for authoritative loadedmetadata from the media stream.
+          // Restored historical version or unmeasured format has no verified duration —
+          // clear stale duration and wait for authoritative loadedmetadata.
           setDuration(0);
           durationRef.current = 0;
           setCurrentTime(0);
@@ -1498,9 +1517,15 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
   const bindMediaListeners = useCallback(
     (el: HTMLMediaElement, format: PlaybackFormat) => {
       const isCurrentFormat = () => activeFormatRef.current === format;
+      const isCurrentSourceUrl = () => {
+        const expectedUrl = mediaResolutionRef.current?.url;
+        const currentAttrSrc = el.getAttribute('src');
+        if (!expectedUrl || !currentAttrSrc) return true;
+        return currentAttrSrc === expectedUrl;
+      };
 
       const onLoadedMetadata = () => {
-        if (!isCurrentFormat()) return;
+        if (!isCurrentFormat() || !isCurrentSourceUrl()) return;
         errorRefreshAttemptsRef.current = 0;
         if (lastLoadStartMsRef.current !== null) {
           const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -1514,7 +1539,7 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
           );
           lastLoadStartMsRef.current = null;
         }
-        if (Number.isFinite(el.duration) && el.duration > 0) {
+        if (Number.isFinite(el.duration) && el.duration > 0 && el.duration <= 86400) {
           setDuration(el.duration);
           durationRef.current = el.duration;
         }
@@ -1522,28 +1547,31 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
       };
 
       const onDurationChange = () => {
-        if (!isCurrentFormat()) return;
-        if (Number.isFinite(el.duration) && el.duration > 0) {
+        if (!isCurrentFormat() || !isCurrentSourceUrl()) return;
+        if (Number.isFinite(el.duration) && el.duration > 0 && el.duration <= 86400) {
           setDuration(el.duration);
           durationRef.current = el.duration;
         }
       };
 
       const onCanPlay = () => {
-        if (!isCurrentFormat()) return;
+        if (!isCurrentFormat() || !isCurrentSourceUrl()) return;
         setIsLoadingMedia(false);
         applyPendingHandoff(el, format);
       };
 
       const onWaiting = () => {
-        if (!isCurrentFormat()) return;
+        if (!isCurrentFormat() || !isCurrentSourceUrl()) return;
         setIsLoadingMedia(true);
       };
 
       const onTimeUpdate = () => {
-        if (!isCurrentFormat()) return;
-        const t = el.currentTime;
-        const d = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : durationRef.current;
+        if (!isCurrentFormat() || !isCurrentSourceUrl()) return;
+        const d =
+          Number.isFinite(el.duration) && el.duration > 0 && el.duration <= 86400
+            ? el.duration
+            : durationRef.current;
+        const t = clampPlaybackPosition(el.currentTime, d);
         setCurrentTime(t);
 
         // Hybrid sync: coordinator saves local every ~5s and syncs Supabase every ~30s

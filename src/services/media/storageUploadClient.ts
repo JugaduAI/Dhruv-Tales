@@ -1,4 +1,5 @@
 import { fetchApiJson } from '../api/apiClient';
+import { runWithReadRetry } from './durationProbe';
 import type { MediaRef } from '../../types';
 
 export type StorageUploadCategory = 'audio' | 'video' | 'thumbnail';
@@ -158,6 +159,12 @@ export interface AdminStorageUsageResponse {
     };
   };
   hasDatabaseTelemetry: boolean;
+  telemetryStatus?: {
+    limitsOk: boolean;
+    usageOk: boolean;
+    migrationsOk: boolean;
+    supersededOk: boolean;
+  };
   recentMigrations: Array<Record<string, unknown>>;
   supersededObjects?: Array<{
     objectPath: string;
@@ -677,13 +684,22 @@ export async function saveEpisodeWithMediaAtomic(
 }
 
 export async function getAdminStorageUsage(): Promise<AdminStorageUsageResponse> {
-  const res = await fetchApiJson<AdminStorageUsageResponse>('/api/storage/admin-usage', {
-    method: 'GET',
-  });
-  if (!res.ok || !res.data?.ok) {
-    throw new Error(res.error || 'Unable to load storage & bandwidth metrics.');
-  }
-  return res.data;
+  return runWithReadRetry(
+    async () => {
+      const res = await fetchApiJson<AdminStorageUsageResponse>('/api/storage/admin-usage', {
+        method: 'GET',
+      });
+      if (!res.ok || !res.data?.ok) {
+        throw new StorageApiError(
+          res.error || 'Unable to load storage & bandwidth metrics.',
+          res.status || 503,
+          res.code || 'usage_unavailable'
+        );
+      }
+      return res.data;
+    },
+    { maxRetries: 2, baseDelayMs: 350 }
+  );
 }
 
 export async function updateAdminStorageLimits(

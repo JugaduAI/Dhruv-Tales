@@ -219,6 +219,8 @@ export interface EpisodeChoicePoint {
   options: InteractiveChoiceOption[];
 }
 
+export type MediaDurationState = 'verified' | 'unknown' | 'legacy';
+
 export interface Episode {
   id: string;
   storyId: string;
@@ -233,6 +235,10 @@ export interface Episode {
   audioDurationSec?: number;
   /** Independent measured video duration in seconds (optional, additive Phase 3.3). */
   videoDurationSec?: number;
+  /** Explicit provenance state for audio duration (Phase 3.7.1). */
+  audioDurationState?: MediaDurationState;
+  /** Explicit provenance state for video duration (Phase 3.7.1). */
+  videoDurationState?: MediaDurationState;
   /** Monotonic optimistic concurrency revision for audio slot (Phase 3.5). */
   audioMediaRevision?: number;
   /** Monotonic optimistic concurrency revision for video slot (Phase 3.5). */

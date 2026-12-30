@@ -7,6 +7,10 @@ import { useAudioPlayer } from '../hooks/useAudioPlayer';
 import { useAppData } from '../hooks/useAuthAndActivity';
 import { useLanguage } from '../hooks/useLanguage';
 import { formatDuration } from '../services/access/episodeAccess';
+import {
+  formatEpisodeDurationOrUnknown,
+  resolveDisplayEpisodeDurationSec,
+} from '../services/media/durationHelper';
 import { collectMissingReferenceIds } from '../services/player/episodeWindow';
 import { fetchEpisodesByIds, fetchStoriesByIds } from '../services/supabase/catalogService';
 import { extractEpisodeIdFromBookmarkTarget } from '../utils/shortsReelLogic';
@@ -303,7 +307,11 @@ export const LibraryPage: React.FC = () => {
                             {lang === 'hi' ? story.titleHi : story.title} — Ep {ep.episodeNumber}
                           </p>
                           <p className="text-xs text-[#A39E93] truncate">
-                            {lang === 'hi' ? ep.titleHi : ep.title} · {formatDuration(ep.durationSec)}
+                            {lang === 'hi' ? ep.titleHi : ep.title} ·{' '}
+                            {formatEpisodeDurationOrUnknown(
+                              resolveDisplayEpisodeDurationSec(ep),
+                              formatDuration
+                            )}
                           </p>
                         </div>
                         <button
@@ -355,7 +363,11 @@ export const LibraryPage: React.FC = () => {
                             {lang === 'hi' ? story.titleHi : story.title} — Ep {ep.episodeNumber}
                           </p>
                           <p className="text-xs text-[#A39E93] truncate">
-                            {lang === 'hi' ? ep.titleHi : ep.title} · {formatDuration(ep.durationSec)}
+                            {lang === 'hi' ? ep.titleHi : ep.title} ·{' '}
+                            {formatEpisodeDurationOrUnknown(
+                              resolveDisplayEpisodeDurationSec(ep),
+                              formatDuration
+                            )}
                           </p>
                         </div>
                         <button

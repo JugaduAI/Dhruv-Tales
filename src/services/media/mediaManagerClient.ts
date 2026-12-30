@@ -1,6 +1,7 @@
 import { fetchApiJson } from '../api/apiClient';
 import { invalidateCatalogCaches } from '../cache/appCache';
 import { invalidatePlaybackUrlCache } from './index';
+import { runWithReadRetry } from './durationProbe';
 import { StorageApiError } from './storageUploadClient';
 
 export function formatStorageBytes(bytes: number | null | undefined): string {
@@ -272,6 +273,8 @@ export interface RestoreVersionResult {
   durationMeasured?: boolean;
   audioDurationSec?: number | null;
   videoDurationSec?: number | null;
+  audioDurationState?: 'verified' | 'unknown' | 'legacy';
+  videoDurationState?: 'verified' | 'unknown' | 'legacy';
   audioMediaRevision?: number;
   videoMediaRevision?: number;
   episodeDurationSec?: number | null;
@@ -453,13 +456,22 @@ export async function retryMediaDeletionOperation(operationId: string): Promise<
 }
 
 export async function fetchAdminMediaAnalytics(): Promise<AdminMediaAnalyticsResponse> {
-  const res = await fetchApiJson<AdminMediaAnalyticsResponse>('/api/storage/admin-media-analytics', {
-    method: 'GET',
-  });
-  if (!res.ok || !res.data?.ok) {
-    throw new Error(res.error || 'Unable to load platform media analytics.');
-  }
-  return res.data;
+  return runWithReadRetry(
+    async () => {
+      const res = await fetchApiJson<AdminMediaAnalyticsResponse>('/api/storage/admin-media-analytics', {
+        method: 'GET',
+      });
+      if (!res.ok || !res.data?.ok) {
+        throw new StorageApiError(
+          res.error || 'Unable to load platform media analytics.',
+          res.status || 503,
+          res.code || 'analytics_unavailable'
+        );
+      }
+      return res.data;
+    },
+    { maxRetries: 2, baseDelayMs: 350 }
+  );
 }
 
 export async function reconcileMediaAssociations(): Promise<{
@@ -496,20 +508,143 @@ export async function manuallyReconcileMediaObject(input: {
   return { ok: true, result: res.data };
 }
 
+export interface RecordDurationResult {
+  ok: boolean;
+  updated?: boolean;
+  durationSec?: number;
+  previousDurationSec?: number | null;
+  episodeUpdated?: boolean;
+  status?: string;
+}
+
 export async function recordStorageObjectDuration(input: {
   storageObjectId: string;
   durationSec: number;
   force?: boolean;
-}): Promise<{ ok: boolean; updated?: boolean; durationSec?: number }> {
-  const res = await fetchApiJson<{ ok?: boolean; updated?: boolean; durationSec?: number; error?: string }>(
+  expectedEpisodeId?: string | null;
+  expectedEpisodeIdSet?: boolean;
+  expectedObjectPath?: string | null;
+  expectedStatus?: string | null;
+  expectedCategory?: string | null;
+  expectedStoryId?: string | null;
+  expectedSlotRevision?: number | null;
+}): Promise<RecordDurationResult> {
+  const payload: Record<string, unknown> = {
+    storageObjectId: input.storageObjectId,
+    durationSec: Math.round(input.durationSec),
+  };
+  if (input.force === true) payload.force = true;
+  if (input.expectedEpisodeIdSet || input.expectedEpisodeId !== undefined) {
+    payload.expectedEpisodeId = input.expectedEpisodeId ?? null;
+  }
+  if (input.expectedObjectPath !== undefined && input.expectedObjectPath !== null) {
+    payload.expectedObjectPath = input.expectedObjectPath;
+  }
+  if (input.expectedStatus !== undefined && input.expectedStatus !== null) {
+    payload.expectedStatus = input.expectedStatus;
+  }
+  if (input.expectedCategory !== undefined && input.expectedCategory !== null) {
+    payload.expectedCategory = input.expectedCategory;
+  }
+  if (input.expectedStoryId !== undefined && input.expectedStoryId !== null) {
+    payload.expectedStoryId = input.expectedStoryId;
+  }
+  if (
+    typeof input.expectedSlotRevision === 'number' &&
+    Number.isFinite(input.expectedSlotRevision) &&
+    input.expectedSlotRevision >= 0
+  ) {
+    payload.expectedSlotRevision = Math.floor(input.expectedSlotRevision);
+  }
+
+  const res = await fetchApiJson<RecordDurationResult & { code?: string; error?: string }>(
     '/api/storage/record-object-duration',
     {
       method: 'POST',
-      body: JSON.stringify(input),
+      body: JSON.stringify(payload),
     }
   );
   if (!res.ok || !res.data?.ok) {
-    throw new Error(res.error || res.data?.error || 'Unable to save media duration.');
+    throw new StorageApiError(
+      res.error || res.data?.error || 'Unable to save media duration.',
+      res.status || 500,
+      res.code || res.data?.code || 'duration_save_failed'
+    );
   }
   return { ...res.data, ok: true };
+}
+
+export interface MediaMetadataHealthSummary {
+  totalEligible: number;
+  verifiedCount: number;
+  missingOrInvalidCount: number;
+  activeNeedsRepair: number;
+  archivedNeedsRepair: number;
+  stagedNeedsRepair: number;
+  audioNeedsRepair: number;
+  videoNeedsRepair: number;
+}
+
+export interface MediaMetadataHealthItem {
+  id: string;
+  storyId: string;
+  storyTitle: string;
+  episodeId: string | null;
+  episodeNumber: number | null;
+  episodeTitle: string | null;
+  category: 'audio' | 'video' | string;
+  status: 'active' | 'superseded' | 'staged' | string;
+  version: number;
+  sizeBytes: number | null;
+  durationSec: number | null;
+  originalFileName: string | null;
+  objectPath: string;
+  audioMediaRevision?: number | null;
+  videoMediaRevision?: number | null;
+  updatedAt: string;
+  createdAt: string;
+}
+
+export interface MediaMetadataHealthResponse {
+  ok: boolean;
+  migrationAvailable: boolean;
+  summary: MediaMetadataHealthSummary | null;
+  items: MediaMetadataHealthItem[];
+  pagination: {
+    page: number;
+    pageSize: number;
+    totalItems: number;
+    totalPages: number;
+  };
+  message?: string;
+}
+
+export async function fetchMediaMetadataHealth(params?: {
+  status?: 'all' | 'active' | 'superseded' | 'staged';
+  category?: 'all' | 'audio' | 'video';
+  page?: number;
+  pageSize?: number;
+}): Promise<MediaMetadataHealthResponse> {
+  const qs = new URLSearchParams();
+  if (params?.status && params.status !== 'all') qs.set('status', params.status);
+  if (params?.category && params.category !== 'all') qs.set('category', params.category);
+  if (params?.page) qs.set('page', String(params.page));
+  if (params?.pageSize) qs.set('pageSize', String(params.pageSize));
+  const query = qs.toString();
+  const path = query ? `/api/storage/metadata-health?${query}` : '/api/storage/metadata-health';
+
+  return runWithReadRetry(
+    async () => {
+      const res = await fetchApiJson<MediaMetadataHealthResponse>(path, { method: 'GET' });
+      if (!res.ok || !res.data?.ok) {
+        throw new StorageApiError(
+          res.error || 'Unable to scan media metadata health.',
+          res.status || 503,
+          res.code || 'metadata_health_unavailable'
+        );
+      }
+      return res.data;
+    },
+    { maxRetries: 2, baseDelayMs: 350 }
+  );
 }

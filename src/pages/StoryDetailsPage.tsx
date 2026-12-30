@@ -48,6 +48,10 @@ import {
 import { getEpisodeFormats } from '../services/interactive/storyGraph';
 import { prefetchMediaPlaybackUrl, selectPrimaryPlaybackRef } from '../services/media';
 import {
+  formatEpisodeDurationOrUnknown,
+  resolveDisplayEpisodeDurationSec,
+} from '../services/media/durationHelper';
+import {
   computeEpisodePageForNumber,
   DEFAULT_EPISODES_PAGE_SIZE,
   mergeUniqueEpisodes,
@@ -973,7 +977,12 @@ export const StoryDetailsPage: React.FC = () => {
 
                     {/* Clean unboxed episode metadata */}
                     <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#9B968B] tabular-nums pt-0.5">
-                      <span className="font-mono-tabular">{formatDuration(ep.durationSec)}</span>
+                      <span className="font-mono-tabular">
+                        {formatEpisodeDurationOrUnknown(
+                          resolveDisplayEpisodeDurationSec(ep),
+                          formatDuration
+                        )}
+                      </span>
                       <span aria-hidden="true">·</span>
                       {access.reason === 'free_episode' && (
                         <span className="text-emerald-400">{t('common.free')}</span>

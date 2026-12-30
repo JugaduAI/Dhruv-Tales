@@ -87,13 +87,30 @@ export const STORY_COLUMNS =
 export const EPISODE_COLUMNS_LEGACY =
   'id,story_id,creator_owner_uid,episode_number,title,title_hi,description,description_hi,duration_sec,price_stars,is_paid,media_ref,audio_ref,video_media_ref,choice_point,is_ending,is_deleted,soft_delete_tag,deleted_at,deleted_by_uid,published_at,created_at,updated_at';
 
-export const EPISODE_COLUMNS =
+export const EPISODE_COLUMNS_PHASE36 =
   'id,story_id,creator_owner_uid,episode_number,title,title_hi,description,description_hi,duration_sec,audio_duration_sec,video_duration_sec,audio_media_revision,video_media_revision,price_stars,is_paid,media_ref,audio_ref,video_media_ref,choice_point,is_ending,is_deleted,soft_delete_tag,deleted_at,deleted_by_uid,published_at,created_at,updated_at';
 
-let episodeDurationColsSupported: boolean | null = null;
+export const EPISODE_COLUMNS =
+  'id,story_id,creator_owner_uid,episode_number,title,title_hi,description,description_hi,duration_sec,audio_duration_sec,video_duration_sec,audio_duration_state,video_duration_state,audio_media_revision,video_media_revision,price_stars,is_paid,media_ref,audio_ref,video_media_ref,choice_point,is_ending,is_deleted,soft_delete_tag,deleted_at,deleted_by_uid,published_at,created_at,updated_at';
+
+type EpisodeColumnTier = 'phase37' | 'phase36' | 'legacy';
+let episodeColumnTier: EpisodeColumnTier | null = null;
 
 export function getActiveEpisodeColumns(): string {
-  return episodeDurationColsSupported === false ? EPISODE_COLUMNS_LEGACY : EPISODE_COLUMNS;
+  if (episodeColumnTier === 'legacy') return EPISODE_COLUMNS_LEGACY;
+  if (episodeColumnTier === 'phase36') return EPISODE_COLUMNS_PHASE36;
+  return EPISODE_COLUMNS;
+}
+
+export function isMissingEpisodeDurationStateColumnError(
+  err: { message?: string; code?: string } | null | undefined
+): boolean {
+  if (!err) return false;
+  const hay = `${err.code ?? ''} ${err.message ?? ''}`.toLowerCase();
+  return (
+    (hay.includes('audio_duration_state') || hay.includes('video_duration_state')) &&
+    (hay.includes('does not exist') || hay.includes('schema cache') || hay.includes('pgrst204') || hay.includes('42703'))
+  );
 }
 
 export function isMissingEpisodeDurationColumnError(err: { message?: string; code?: string } | null | undefined): boolean {
@@ -102,6 +119,8 @@ export function isMissingEpisodeDurationColumnError(err: { message?: string; cod
   return (
     (hay.includes('audio_duration_sec') ||
       hay.includes('video_duration_sec') ||
+      hay.includes('audio_duration_state') ||
+      hay.includes('video_duration_state') ||
       hay.includes('audio_media_revision') ||
       hay.includes('video_media_revision')) &&
     (hay.includes('does not exist') || hay.includes('schema cache') || hay.includes('pgrst204') || hay.includes('42703'))
@@ -119,12 +138,27 @@ export async function runWithEpisodeColumnsFallback(
 ): Promise<EpisodeFallbackResult> {
   const firstCols = getActiveEpisodeColumns();
   const res = await runner(firstCols);
+  if (res.error && firstCols === EPISODE_COLUMNS && isMissingEpisodeDurationStateColumnError(res.error)) {
+    episodeColumnTier = 'phase36';
+    const res36 = await runner(EPISODE_COLUMNS_PHASE36);
+    if (res36.error && isMissingEpisodeDurationColumnError(res36.error)) {
+      episodeColumnTier = 'legacy';
+      return runner(EPISODE_COLUMNS_LEGACY);
+    }
+    return res36;
+  }
   if (res.error && firstCols === EPISODE_COLUMNS && isMissingEpisodeDurationColumnError(res.error)) {
-    episodeDurationColsSupported = false;
+    episodeColumnTier = 'legacy';
     return runner(EPISODE_COLUMNS_LEGACY);
   }
-  if (!res.error && firstCols === EPISODE_COLUMNS) {
-    episodeDurationColsSupported = true;
+  if (res.error && firstCols === EPISODE_COLUMNS_PHASE36 && isMissingEpisodeDurationColumnError(res.error)) {
+    episodeColumnTier = 'legacy';
+    return runner(EPISODE_COLUMNS_LEGACY);
+  }
+  if (!res.error) {
+    if (firstCols === EPISODE_COLUMNS) episodeColumnTier = 'phase37';
+    else if (firstCols === EPISODE_COLUMNS_PHASE36) episodeColumnTier = 'phase36';
+    else episodeColumnTier = 'legacy';
   }
   return res;
 }

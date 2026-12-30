@@ -64,6 +64,10 @@ import {
 import type { Episode } from '../types';
 import { prefetchMediaPlaybackUrl, selectPrimaryPlaybackRef } from '../services/media';
 import {
+  formatEpisodeDurationOrUnknown,
+  resolveDisplayEpisodeDurationSec,
+} from '../services/media/durationHelper';
+import {
   canWatchRewardedAd,
   DEFAULT_LIKE_EMOJI,
   EPISODE_REACTIONS,
@@ -1876,7 +1880,10 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
               <div className="flex flex-wrap items-center gap-2 text-xs">
                 <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#1B1B24] border border-white/10 text-[#F5F3EE] font-mono-tabular">
                   <Clock className="w-3.5 h-3.5 text-[#E5A93C]" aria-hidden="true" />
-                  {formatDuration(detailsEpisode.durationSec)}
+                  {formatEpisodeDurationOrUnknown(
+                    resolveDisplayEpisodeDurationSec(detailsEpisode),
+                    formatDuration
+                  )}
                 </span>
                 <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#1B1B24] border border-white/10 text-[#F5F3EE]">
                   {detailsEpisode.videoMediaRef ? (
@@ -2186,7 +2193,10 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
                       <div className="min-w-0">
                         <p className="text-sm font-semibold text-[#F5F3EE] truncate">{epTitle}</p>
                         <p className="text-[11px] text-[#A39E93] font-mono-tabular">
-                          {formatDuration(ep.durationSec)}
+                          {formatEpisodeDurationOrUnknown(
+                            resolveDisplayEpisodeDurationSec(ep),
+                            formatDuration
+                          )}
                         </p>
                       </div>
                     </div>

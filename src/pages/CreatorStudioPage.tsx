@@ -1921,6 +1921,8 @@ export const CreatorStudioPage: React.FC = () => {
                   category: res.category,
                   objectPath: res.objectPath,
                   durationSec: res.durationMeasured === false ? null : (res.durationSec ?? null),
+                  ...(res.audioDurationState ? { audioDurationState: res.audioDurationState } : {}),
+                  ...(res.videoDurationState ? { videoDurationState: res.videoDurationState } : {}),
                   audioMediaRevision: res.audioMediaRevision,
                   videoMediaRevision: res.videoMediaRevision,
                 });

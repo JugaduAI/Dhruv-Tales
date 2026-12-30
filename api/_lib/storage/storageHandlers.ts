@@ -85,6 +85,7 @@ import {
   finalizeMediaDeletionRpc,
   getActiveObjectsForSlotPrefix,
   getMediaDeletionOperationById,
+  getMediaMetadataHealthSummaryRpc,
   getStorageObjectById,
   getStorageObjectStatusByPath,
   getStorageReconciliationIssuesRpc,
@@ -95,6 +96,7 @@ import {
   listManagedStorageObjectsPageRpc,
   listMediaAuditLogs,
   listMediaDeletionOperations,
+  listMediaMissingDurationPageRpc,
   listRecentMigrationRuns,
   listSupersededStorageObjects,
   loadMeasuredStorageUsage,
@@ -1541,12 +1543,35 @@ export async function handleStorageApiRequest(
       if (authRes.error) return jsonResp({ code: authRes.error.code, error: authRes.error.message }, authRes.error.status, cors);
       if (!authRes.user?.isAdmin) return jsonResp({ code: 'forbidden', error: 'Admin access required.' }, 403, cors);
 
-      const [limits, usageTotals, migrations, supersededObjects] = await Promise.all([
+      const [limitsSettled, usageSettled, migrationsSettled, supersededSettled] = await Promise.allSettled([
         loadStorageLimitsFromDb(supa, env),
         loadMeasuredStorageUsage(supa),
         listRecentMigrationRuns(supa),
         listSupersededStorageObjects(supa, 100),
       ]);
+      const limitsOk = limitsSettled.status === 'fulfilled';
+      const usageOk = usageSettled.status === 'fulfilled';
+      const migrationsOk = migrationsSettled.status === 'fulfilled';
+      const supersededOk = supersededSettled.status === 'fulfilled';
+
+      const limits = limitsOk
+        ? limitsSettled.value
+        : await loadStorageLimitsFromDb(null, env);
+      const usageTotals = usageOk
+        ? usageSettled.value
+        : {
+            storageUsedBytes: 0,
+            dailyOriginBandwidthBytes: 0,
+            dailyClassBOps: 0,
+            dailyClassCOps: 0,
+            monthlyCdnBandwidthBytes: 0,
+            monthlyCdnRequests: 0,
+            monthlyCacheHits: 0,
+            monthlyCacheMisses: 0,
+            hasDatabaseTelemetry: false,
+          };
+      const migrations = migrationsOk ? migrationsSettled.value : [];
+      const supersededObjects = supersededOk ? supersededSettled.value : [];
       const summary = evaluateStorageUsage(usageTotals, limits);
       return jsonResp(
         {
@@ -1555,6 +1580,12 @@ export async function handleStorageApiRequest(
           limits,
           usage: summary,
           hasDatabaseTelemetry: usageTotals.hasDatabaseTelemetry,
+          telemetryStatus: {
+            limitsOk,
+            usageOk: usageOk && usageTotals.hasDatabaseTelemetry,
+            migrationsOk,
+            supersededOk,
+          },
           recentMigrations: migrations,
           supersededObjects,
           freePlanNotes: [
@@ -3161,25 +3192,218 @@ export async function handleStorageApiRequest(
       }
       const body = await readJsonBody(request);
       const storageObjectId = typeof body.storageObjectId === 'string' ? body.storageObjectId.trim() : '';
-      const durationSec = Number(body.durationSec);
-      if (!isValidUuid(storageObjectId) || !Number.isFinite(durationSec) || durationSec <= 0 || durationSec > 86400) {
+      if (!isValidUuid(storageObjectId)) {
         return jsonResp(
-          { code: 'invalid_request', error: 'Valid storageObjectId UUID and durationSec (1..86400) are required.' },
+          { code: 'invalid_request', error: 'Valid storageObjectId UUID is required.' },
           400,
           cors
         );
       }
+
+      // Strict numeric validation: reject strings, booleans, arrays, objects, null, NaN, Infinity, <=0, >86400.
+      if (
+        typeof body.durationSec !== 'number' ||
+        !Number.isFinite(body.durationSec) ||
+        body.durationSec <= 0 ||
+        body.durationSec > 86400
+      ) {
+        return jsonResp(
+          { code: 'invalid_request', error: 'durationSec must be a finite number between 1 and 86400.' },
+          400,
+          cors
+        );
+      }
+      const durationSec = Math.round(body.durationSec);
+      if (durationSec < 1 || durationSec > 86400) {
+        return jsonResp(
+          { code: 'invalid_request', error: 'durationSec must round to an integer between 1 and 86400.' },
+          400,
+          cors
+        );
+      }
+
+      // Strict boolean validation for force (reject strings like "false", numbers, null, objects, arrays).
+      let force = false;
+      if (body.force !== undefined) {
+        if (typeof body.force !== 'boolean') {
+          return jsonResp(
+            { code: 'invalid_request', error: 'force must be a boolean when provided.' },
+            400,
+            cors
+          );
+        }
+        force = body.force;
+      }
+      if (force && !authRes.user.isAdmin) {
+        return jsonResp(
+          { code: 'force_admin_only', error: 'Only administrators can overwrite an existing verified duration.' },
+          403,
+          cors
+        );
+      }
+
+      // Distinguish explicit expectedEpisodeId: null from omitted precondition.
+      const expectedEpisodeIdSet =
+        Object.prototype.hasOwnProperty.call(body, 'expectedEpisodeId') &&
+        body.expectedEpisodeId !== undefined;
+      let expectedEpisodeId: string | null = null;
+      if (expectedEpisodeIdSet) {
+        if (body.expectedEpisodeId === null) {
+          expectedEpisodeId = null;
+        } else if (typeof body.expectedEpisodeId === 'string') {
+          const trimmed = body.expectedEpisodeId.trim();
+          if (trimmed && !isValidId(trimmed)) {
+            return jsonResp({ code: 'invalid_request', error: 'Invalid expectedEpisodeId.' }, 400, cors);
+          }
+          expectedEpisodeId = trimmed || null;
+        } else {
+          return jsonResp({ code: 'invalid_request', error: 'expectedEpisodeId must be a string or null.' }, 400, cors);
+        }
+      }
+
+      let expectedObjectPath: string | null = null;
+      if (body.expectedObjectPath !== undefined && body.expectedObjectPath !== null) {
+        if (typeof body.expectedObjectPath !== 'string') {
+          return jsonResp({ code: 'invalid_request', error: 'expectedObjectPath must be a string.' }, 400, cors);
+        }
+        const trimmed = body.expectedObjectPath.trim();
+        if (trimmed && !isValidRelativeObjectPath(trimmed)) {
+          return jsonResp({ code: 'invalid_request', error: 'Invalid expectedObjectPath.' }, 400, cors);
+        }
+        expectedObjectPath = trimmed || null;
+      }
+
+      let expectedStatus: string | null = null;
+      if (body.expectedStatus !== undefined && body.expectedStatus !== null) {
+        if (typeof body.expectedStatus !== 'string') {
+          return jsonResp({ code: 'invalid_request', error: 'expectedStatus must be a string.' }, 400, cors);
+        }
+        const trimmed = body.expectedStatus.trim().toLowerCase();
+        if (trimmed && trimmed !== 'active' && trimmed !== 'superseded' && trimmed !== 'staged') {
+          return jsonResp({ code: 'invalid_request', error: 'Invalid expectedStatus.' }, 400, cors);
+        }
+        expectedStatus = trimmed || null;
+      }
+
+      let expectedCategory: string | null = null;
+      if (body.expectedCategory !== undefined && body.expectedCategory !== null) {
+        if (typeof body.expectedCategory !== 'string') {
+          return jsonResp({ code: 'invalid_request', error: 'expectedCategory must be a string.' }, 400, cors);
+        }
+        const trimmed = body.expectedCategory.trim().toLowerCase();
+        if (trimmed && trimmed !== 'audio' && trimmed !== 'video') {
+          return jsonResp({ code: 'invalid_request', error: 'Invalid expectedCategory.' }, 400, cors);
+        }
+        expectedCategory = trimmed || null;
+      }
+
+      let expectedStoryId: string | null = null;
+      if (body.expectedStoryId !== undefined && body.expectedStoryId !== null) {
+        if (typeof body.expectedStoryId !== 'string') {
+          return jsonResp({ code: 'invalid_request', error: 'expectedStoryId must be a string.' }, 400, cors);
+        }
+        const trimmed = body.expectedStoryId.trim();
+        if (trimmed && !isValidId(trimmed)) {
+          return jsonResp({ code: 'invalid_request', error: 'Invalid expectedStoryId.' }, 400, cors);
+        }
+        expectedStoryId = trimmed || null;
+      }
+
+      let expectedSlotRevision: number | null = null;
+      if (body.expectedSlotRevision !== undefined && body.expectedSlotRevision !== null) {
+        const revCheck = parseStrictNonNegativeRevision(body.expectedSlotRevision, 'expectedSlotRevision');
+        if (!revCheck.valid) {
+          return jsonResp({ code: revCheck.code, error: revCheck.error }, 400, cors);
+        }
+        expectedSlotRevision = revCheck.value ?? null;
+      }
+
       const durRes = await updateStorageObjectDurationRpc(supa, {
         storageObjectId,
         durationSec,
         actorUid: authRes.user.uid,
+        actorEmail: authRes.user.email ?? '',
         actorIsAdmin: authRes.user.isAdmin,
-        force: Boolean(body.force),
+        force,
+        expectedEpisodeId,
+        expectedEpisodeIdSet,
+        expectedObjectPath,
+        expectedStatus,
+        expectedCategory,
+        expectedStoryId,
+        expectedSlotRevision,
       });
       if (!durRes.ok) {
         return jsonResp({ ok: false, code: durRes.code, error: durRes.error }, durRes.status, cors);
       }
       return jsonResp({ ok: true, ...durRes.data }, 200, cors);
+    }
+
+    // 20. GET /api/storage/metadata-health (Admin ONLY — historical duration recovery scan)
+    if (action === 'metadata-health') {
+      if (request.method !== 'GET') {
+        return jsonResp({ code: 'method_not_allowed', error: 'Use GET /api/storage/metadata-health.' }, 405, cors);
+      }
+      if (!supa) return jsonResp({ code: 'server_not_configured', error: 'Supabase not configured.' }, 503, cors);
+      const authRes = await verifyBearerUser(request, supa);
+      if (authRes.error) return jsonResp({ code: authRes.error.code, error: authRes.error.message }, authRes.error.status, cors);
+      if (!authRes.user?.isAdmin) return jsonResp({ code: 'forbidden', error: 'Admin access required.' }, 403, cors);
+
+      const reqUrl = new URL(request.url);
+      const rawStatus = (reqUrl.searchParams.get('status') || 'all').trim().toLowerCase();
+      const status =
+        rawStatus === 'active' || rawStatus === 'superseded' || rawStatus === 'staged'
+          ? rawStatus
+          : 'all';
+      const rawCategory = (reqUrl.searchParams.get('category') || 'all').trim().toLowerCase();
+      const category = rawCategory === 'audio' || rawCategory === 'video' ? rawCategory : 'all';
+      const page = Math.max(1, Number.parseInt(reqUrl.searchParams.get('page') || '1', 10) || 1);
+      const pageSize = Math.min(
+        100,
+        Math.max(1, Number.parseInt(reqUrl.searchParams.get('pageSize') || '25', 10) || 25)
+      );
+
+      const [summaryRes, pageRes] = await Promise.all([
+        getMediaMetadataHealthSummaryRpc(supa),
+        listMediaMissingDurationPageRpc(supa, { status, category, page, pageSize }),
+      ]);
+
+      if (
+        (!summaryRes.ok && summaryRes.code === 'migration_missing') ||
+        (!pageRes.ok && pageRes.code === 'migration_missing')
+      ) {
+        return jsonResp(
+          {
+            ok: true,
+            migrationAvailable: false,
+            summary: null,
+            items: [],
+            pagination: { page, pageSize, totalItems: 0, totalPages: 1 },
+            message: 'Phase 3.7 media metadata health database functions are not installed yet.',
+          },
+          200,
+          cors
+        );
+      }
+
+      if (!summaryRes.ok) {
+        return jsonResp({ ok: false, code: summaryRes.code, error: summaryRes.error }, summaryRes.status, cors);
+      }
+      if (!pageRes.ok) {
+        return jsonResp({ ok: false, code: pageRes.code, error: pageRes.error }, pageRes.status, cors);
+      }
+
+      return jsonResp(
+        {
+          ok: true,
+          migrationAvailable: true,
+          summary: summaryRes.summary,
+          items: Array.isArray(pageRes.data.items) ? pageRes.data.items : [],
+          pagination: pageRes.data.pagination ?? { page, pageSize, totalItems: 0, totalPages: 1 },
+        },
+        200,
+        cors
+      );
     }
 
     return jsonResp({ code: 'not_found', error: `Storage action "${action}" not found.` }, 404, cors);

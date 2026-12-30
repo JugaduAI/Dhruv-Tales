@@ -1986,8 +1986,143 @@ export async function updateStorageObjectDurationRpc(
     storageObjectId: string;
     durationSec: number;
     actorUid: string;
+    actorEmail?: string;
     actorIsAdmin: boolean;
     force?: boolean;
+    expectedEpisodeId?: string | null;
+    expectedEpisodeIdSet?: boolean;
+    expectedObjectPath?: string | null;
+    expectedStatus?: string | null;
+    expectedCategory?: string | null;
+    expectedStoryId?: string | null;
+    expectedSlotRevision?: number | null;
+  }
+): Promise<
+  | { ok: true; data: Record<string, unknown> }
+  | { ok: false; code: string; status: number; error: string }
+> {
+  if (!target?.url || !target?.serviceRoleKey) {
+    return { ok: false, code: 'missing_config', status: 503, error: 'Database not configured.' };
+  }
+  if (typeof input.durationSec !== 'number' || !Number.isFinite(input.durationSec) || input.durationSec <= 0) {
+    return {
+      ok: false,
+      code: 'invalid_request',
+      status: 400,
+      error: 'Valid numeric durationSec (1..86400 seconds) is required.',
+    };
+  }
+  const roundedDuration = Math.round(input.durationSec);
+  if (roundedDuration < 1 || roundedDuration > 86400) {
+    return {
+      ok: false,
+      code: 'invalid_request',
+      status: 400,
+      error: 'Valid durationSec (1..86400 seconds) is required.',
+    };
+  }
+  try {
+    const res = await restFetch(target, 'rpc/repair_storage_object_duration', {
+      method: 'POST',
+      body: JSON.stringify({
+        p_storage_object_id: input.storageObjectId,
+        p_duration_sec: roundedDuration,
+        p_actor_uid: input.actorUid,
+        p_actor_email: input.actorEmail ?? '',
+        p_actor_is_admin: input.actorIsAdmin,
+        p_force: input.force === true,
+        p_expected_episode_id: input.expectedEpisodeId ?? null,
+        p_expected_object_path: input.expectedObjectPath ?? null,
+        p_expected_episode_id_set: Boolean(input.expectedEpisodeIdSet),
+        p_expected_status: input.expectedStatus ?? null,
+        p_expected_category: input.expectedCategory ?? null,
+        p_expected_story_id: input.expectedStoryId ?? null,
+        p_expected_slot_revision:
+          typeof input.expectedSlotRevision === 'number' && Number.isInteger(input.expectedSlotRevision)
+            ? input.expectedSlotRevision
+            : null,
+      }),
+    });
+    const rawText = await res.text();
+    if (!res.ok) {
+      const parsed = parsePgRpcError(rawText, res.status);
+      // Pre-migration fallback ONLY when Phase 3.7 RPC is not installed yet.
+      if (parsed.code === 'migration_missing') {
+        const legacyRes = await restFetch(target, 'rpc/update_storage_object_duration', {
+          method: 'POST',
+          body: JSON.stringify({
+            p_storage_object_id: input.storageObjectId,
+            p_duration_sec: roundedDuration,
+            p_actor_uid: input.actorUid,
+            p_actor_is_admin: input.actorIsAdmin,
+            p_force: input.force === true,
+          }),
+        });
+        const legacyText = await legacyRes.text();
+        if (!legacyRes.ok) {
+          const legacyParsed = parsePgRpcError(legacyText, legacyRes.status);
+          return {
+            ok: false,
+            code: legacyParsed.code,
+            status: legacyParsed.status,
+            error: legacyParsed.message,
+          };
+        }
+        const legacyData = legacyText ? (JSON.parse(legacyText) as Record<string, unknown>) : {};
+        return { ok: true, data: legacyData };
+      }
+      return { ok: false, code: parsed.code, status: parsed.status, error: parsed.message };
+    }
+    const data = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {};
+    return { ok: true, data };
+  } catch (err) {
+    return {
+      ok: false,
+      code: 'network_error',
+      status: 503,
+      error: err instanceof Error ? err.message : 'Network error recording media duration.',
+    };
+  }
+}
+
+export async function getMediaMetadataHealthSummaryRpc(
+  target: SupabaseRestTarget | null
+): Promise<
+  | { ok: true; summary: Record<string, unknown> }
+  | { ok: false; code: string; status: number; error: string }
+> {
+  if (!target?.url || !target?.serviceRoleKey) {
+    return { ok: false, code: 'missing_config', status: 503, error: 'Database not configured.' };
+  }
+  try {
+    const res = await restFetch(target, 'rpc/get_media_metadata_health_summary', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+    const rawText = await res.text();
+    if (!res.ok) {
+      const parsed = parsePgRpcError(rawText, res.status);
+      return { ok: false, code: parsed.code, status: parsed.status, error: parsed.message };
+    }
+    const summary = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {};
+    return { ok: true, summary };
+  } catch (err) {
+    return {
+      ok: false,
+      code: 'network_error',
+      status: 503,
+      error: err instanceof Error ? err.message : 'Network error loading media metadata health summary.',
+    };
+  }
+}
+
+export async function listMediaMissingDurationPageRpc(
+  target: SupabaseRestTarget | null,
+  input: {
+    status?: string;
+    category?: string;
+    page?: number;
+    pageSize?: number;
   }
 ): Promise<
   | { ok: true; data: Record<string, unknown> }
@@ -1997,14 +2132,13 @@ export async function updateStorageObjectDurationRpc(
     return { ok: false, code: 'missing_config', status: 503, error: 'Database not configured.' };
   }
   try {
-    const res = await restFetch(target, 'rpc/update_storage_object_duration', {
+    const res = await restFetch(target, 'rpc/list_media_missing_duration_page', {
       method: 'POST',
       body: JSON.stringify({
-        p_storage_object_id: input.storageObjectId,
-        p_duration_sec: Math.max(1, Math.min(86400, Math.round(input.durationSec))),
-        p_actor_uid: input.actorUid,
-        p_actor_is_admin: input.actorIsAdmin,
-        p_force: Boolean(input.force),
+        p_status: input.status ?? 'all',
+        p_category: input.category ?? 'all',
+        p_page: Math.max(1, Math.floor(input.page ?? 1)),
+        p_page_size: Math.min(100, Math.max(1, Math.floor(input.pageSize ?? 25))),
       }),
     });
     const rawText = await res.text();
@@ -2019,7 +2153,7 @@ export async function updateStorageObjectDurationRpc(
       ok: false,
       code: 'network_error',
       status: 503,
-      error: err instanceof Error ? err.message : 'Network error recording media duration.',
+      error: err instanceof Error ? err.message : 'Network error listing missing media durations.',
     };
   }
 }

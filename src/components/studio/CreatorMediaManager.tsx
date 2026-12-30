@@ -25,6 +25,7 @@ import {
   fetchMediaManager,
   formatMediaDurationShort,
   formatStorageBytes,
+  recordStorageObjectDuration,
   restoreMediaVersion,
   retryMediaDeletionOperation,
   type CreatorStorageUsageResponse,
@@ -33,6 +34,10 @@ import {
   type ManagedStoryFolder,
   type RestoreVersionResult,
 } from '../../services/media/mediaManagerClient';
+import {
+  isValidMediaDurationSec,
+  probeMediaUrlDurationSec,
+} from '../../services/media/durationProbe';
 import {
   commitEpisodeMediaSelection,
   isStaleMediaConflictError,
@@ -131,6 +136,8 @@ export const CreatorMediaManager: React.FC<CreatorMediaManagerProps> = ({
   const [restoreError, setRestoreError] = useState<string | null>(null);
   const [restoreConflict, setRestoreConflict] = useState(false);
   const [restoring, setRestoring] = useState(false);
+  const [restoreMeasuringDur, setRestoreMeasuringDur] = useState(false);
+  const [restoreDurNote, setRestoreDurNote] = useState<string | null>(null);
   const restoreFetchSeqRef = useRef(0);
 
   // Delete confirmation modal state
@@ -312,6 +319,7 @@ export const CreatorMediaManager: React.FC<CreatorMediaManagerProps> = ({
 
   const openRestoreModal = (item: ManagedMediaItem) => {
     setRestoreTarget(item);
+    setRestoreDurNote(null);
     void fetchRestoreRevisionSnapshot(item);
   };
 
@@ -320,26 +328,142 @@ export const CreatorMediaManager: React.FC<CreatorMediaManagerProps> = ({
     setRestoreTarget(null);
     setRestoreSnapshot(null);
     setRestoreLoadingRev(false);
+    setRestoreMeasuringDur(false);
+    setRestoreDurNote(null);
     setRestoreError(null);
     setRestoreConflict(false);
   };
 
+  const isBlockingDurationSaveError = (err: unknown): boolean => {
+    if (!err || typeof err !== 'object') return false;
+    const status = (err as { status?: unknown }).status;
+    return status === 400 || status === 401 || status === 403 || status === 404 || status === 409;
+  };
+
+  const measureRestoreTargetDuration = async (
+    item: ManagedMediaItem
+  ): Promise<{
+    measuredSec: number | null;
+    conflictError?: unknown;
+    blockingError?: unknown;
+    warning?: string;
+  }> => {
+    if (
+      (item.category !== 'audio' && item.category !== 'video') ||
+      isValidMediaDurationSec(item.durationSec)
+    ) {
+      return { measuredSec: isValidMediaDurationSec(item.durationSec) ? item.durationSec : null };
+    }
+    try {
+      const preview = await fetchArchivedPreviewUrl(item.id);
+      const probed = await probeMediaUrlDurationSec(preview.url, item.category, {
+        timeoutMs: 8_000,
+      });
+      if (!probed.ok) {
+        return {
+          measuredSec: null,
+          warning: `Duration could not be verified before restore (${probed.message}).`,
+        };
+      }
+      await recordStorageObjectDuration({
+        storageObjectId: item.id,
+        durationSec: probed.durationSec,
+        force: false,
+        expectedEpisodeId: item.episodeId ?? null,
+        expectedEpisodeIdSet: true,
+        expectedStatus: item.status,
+        expectedCategory: item.category,
+        expectedStoryId: item.storyId,
+      });
+      return { measuredSec: probed.durationSec };
+    } catch (err) {
+      if (isStaleMediaConflictError(err)) {
+        return { measuredSec: null, conflictError: err };
+      }
+      if (isBlockingDurationSaveError(err)) {
+        return { measuredSec: null, blockingError: err };
+      }
+      return {
+        measuredSec: null,
+        warning:
+          err instanceof Error
+            ? `Duration could not be measured before restore: ${err.message}`
+            : 'Duration could not be measured before restore.',
+      };
+    }
+  };
+
+  const handleMeasureDurationInModal = async () => {
+    if (!restoreTarget) return;
+    setRestoreMeasuringDur(true);
+    setRestoreDurNote(null);
+    setRestoreError(null);
+    try {
+      const res = await measureRestoreTargetDuration(restoreTarget);
+      if (res.conflictError) {
+        setRestoreConflict(true);
+        setRestoreError(
+          "This episode's media has changed since you opened this confirmation. Review the latest version before applying your selection."
+        );
+        return;
+      }
+      if (res.blockingError) {
+        setRestoreError(
+          res.blockingError instanceof Error
+            ? res.blockingError.message
+            : 'Unable to save verified duration for this archived file.'
+        );
+        return;
+      }
+      if (res.measuredSec !== null) {
+        setRestoreTarget((prev) =>
+          prev && prev.id === restoreTarget.id ? { ...prev, durationSec: res.measuredSec } : prev
+        );
+        setRestoreDurNote(`Verified duration: ${formatMediaDurationShort(res.measuredSec)}.`);
+      } else if (res.warning) {
+        setRestoreDurNote(res.warning);
+      }
+    } finally {
+      setRestoreMeasuringDur(false);
+    }
+  };
+
   const handleConfirmRestore = async () => {
     if (!restoreTarget || !restoreSnapshot || restoreSnapshot.revision === null) return;
+    // Capture the original OCC snapshot explicitly — never silently refresh it.
+    const lockedRevision = restoreSnapshot.revision;
+    const lockedActivePath = restoreSnapshot.activePath;
     setRestoring(true);
     setRestoreError(null);
     setRestoreConflict(false);
     setNotice(null);
     try {
+      let durWarning: string | undefined;
+      if (
+        (restoreTarget.category === 'audio' || restoreTarget.category === 'video') &&
+        !isValidMediaDurationSec(restoreTarget.durationSec)
+      ) {
+        const pre = await measureRestoreTargetDuration(restoreTarget);
+        if (pre.conflictError) {
+          throw pre.conflictError;
+        }
+        if (pre.blockingError) {
+          throw pre.blockingError;
+        }
+        durWarning = pre.warning;
+      }
+
       const res = await restoreMediaVersion(restoreTarget.id, {
-        expectedRevision: restoreSnapshot.revision,
-        expectedActivePath: restoreSnapshot.activePath,
+        expectedRevision: lockedRevision,
+        expectedActivePath: lockedActivePath,
       });
       setNotice({
         type: 'success',
-        text: hi
-          ? `संस्करण v${res.version} सफलतापूर्वक सक्रिय किया गया। पुराना संस्करण सुरक्षित रूप से संग्रहीत है।`
-          : `Restored ${restoreTarget.friendlyName}. The previous version is safely archived and untouched.`,
+        text: durWarning
+          ? `Restored ${restoreTarget.friendlyName}. The previous version is safely archived. Note: duration is currently unknown until playback loads metadata (${durWarning}).`
+          : hi
+            ? `संस्करण v${res.version} सफलतापूर्वक सक्रिय किया गया। पुराना संस्करण सुरक्षित रूप से संग्रहीत है।`
+            : `Restored ${restoreTarget.friendlyName}. The previous version is safely archived and untouched.`,
       });
       closeRestoreModal();
       onVersionRestored?.(res);
@@ -1276,8 +1400,36 @@ export const CreatorMediaManager: React.FC<CreatorMediaManagerProps> = ({
                   <p className="truncate">
                     Active file: <span className="text-[#F5F3EE]">{restoreSnapshot.activePath || 'None'}</span>
                   </p>
+                  <p>
+                    Selected version duration:{' '}
+                    <span className="text-[#F5F3EE] font-medium">
+                      {isValidMediaDurationSec(restoreTarget.durationSec)
+                        ? formatMediaDurationShort(restoreTarget.durationSec)
+                        : 'Unknown'}
+                    </span>
+                  </p>
                 </div>
               ) : null}
+              {(restoreTarget.category === 'audio' || restoreTarget.category === 'video') &&
+                !isValidMediaDurationSec(restoreTarget.durationSec) && (
+                  <div className="rounded-lg bg-amber-500/10 border border-amber-400/30 px-3 py-2 text-[11px] text-amber-100 space-y-2">
+                    <p>
+                      This archived file has no verified duration saved yet. Restore will try to measure it first; if unavailable, the episode will show an unknown duration until playback loads metadata.
+                    </p>
+                    <button
+                      type="button"
+                      disabled={restoreMeasuringDur || restoring || restoreConflict}
+                      onClick={() => void handleMeasureDurationInModal()}
+                      className="min-h-[28px] px-2.5 rounded-lg border border-amber-400/45 text-amber-100 hover:bg-amber-500/20 disabled:opacity-50 text-[11px] font-medium inline-flex items-center gap-1"
+                    >
+                      {restoreMeasuringDur && <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />}
+                      Measure & Repair Duration
+                    </button>
+                  </div>
+                )}
+              {restoreDurNote && (
+                <p className="text-[11px] text-emerald-200">{restoreDurNote}</p>
+              )}
             </div>
             {restoreError && (
               <div

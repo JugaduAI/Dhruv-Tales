@@ -308,6 +308,16 @@ export function mapEpisodeRow(row: DbRow): Episode {
     ...(typeof row.video_duration_sec === 'number' && row.video_duration_sec > 0
       ? { videoDurationSec: row.video_duration_sec }
       : {}),
+    ...(row.audio_duration_state === 'verified' ||
+    row.audio_duration_state === 'unknown' ||
+    row.audio_duration_state === 'legacy'
+      ? { audioDurationState: row.audio_duration_state }
+      : {}),
+    ...(row.video_duration_state === 'verified' ||
+    row.video_duration_state === 'unknown' ||
+    row.video_duration_state === 'legacy'
+      ? { videoDurationState: row.video_duration_state }
+      : {}),
     ...(typeof row.audio_media_revision === 'number' && Number.isFinite(row.audio_media_revision)
       ? { audioMediaRevision: Math.max(0, Math.floor(row.audio_media_revision)) }
       : {}),

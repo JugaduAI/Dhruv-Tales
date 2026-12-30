@@ -38,6 +38,7 @@ import {
 import { fetchEpisodesPage } from '../../services/supabase/catalogService';
 import type { Episode } from '../../types';
 import { CreatorMediaManager } from '../studio/CreatorMediaManager';
+import { MediaMetadataHealthPanel } from './MediaMetadataHealthPanel';
 import { useLanguage } from '../../hooks/useLanguage';
 
 function formatBytes(bytes: number): string {
@@ -250,18 +251,21 @@ export const AdminStorageDashboard: React.FC = () => {
   const loadUsage = useCallback(async () => {
     setLoading(true);
     setError(null);
-    try {
-      const [res] = await Promise.all([
-        getAdminStorageUsage(),
-        loadAnalytics(),
-      ]);
-      setData(res);
-      setLimitDraft(res.limits);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load storage metrics.');
-    } finally {
-      setLoading(false);
-    }
+    // Load provider telemetry and media analytics independently so a failure in one
+    // never blocks or hides the Media Manager, analytics, or metadata health tools.
+    const usagePromise = getAdminStorageUsage()
+      .then((res) => {
+        setData(res);
+        setLimitDraft(res.limits);
+      })
+      .catch((err) => {
+        setError(err instanceof Error ? err.message : 'Unable to load storage & bandwidth metrics.');
+      })
+      .finally(() => {
+        setLoading(false);
+      });
+
+    await Promise.allSettled([usagePromise, loadAnalytics()]);
   }, [loadAnalytics]);
 
   const handleRetryDeletion = async (operationId: string) => {
@@ -398,9 +402,39 @@ export const AdminStorageDashboard: React.FC = () => {
       </div>
 
       {error && (
-        <div className="rounded-xl bg-rose-500/10 border border-rose-500/35 px-4 py-3 text-xs text-rose-200 flex items-start gap-2">
+        <div
+          role="alert"
+          data-testid="storage-metrics-error-banner"
+          className="rounded-xl bg-rose-500/10 border border-rose-500/35 px-4 py-3 text-xs text-rose-200 flex flex-wrap items-center justify-between gap-2"
+        >
+          <span className="inline-flex items-start gap-2 flex-1 min-w-[200px]">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+            <span>
+              {data
+                ? `Showing last loaded provider metrics (stale): ${error}`
+                : `Provider storage metrics unavailable: ${error}. Media Manager and metadata tools remain available below.`}
+            </span>
+          </span>
+          <button
+            type="button"
+            disabled={loading}
+            onClick={() => void loadUsage()}
+            className="min-h-[30px] px-3 rounded-lg border border-rose-400/40 text-rose-100 hover:bg-rose-500/20 disabled:opacity-50 text-[11px] font-semibold shrink-0"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
+      {data?.telemetryStatus && !data.telemetryStatus.usageOk && (
+        <div
+          role="status"
+          className="rounded-xl bg-amber-500/10 border border-amber-500/35 px-4 py-2.5 text-xs text-amber-100 flex items-start gap-2"
+        >
           <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
-          <span>{error}</span>
+          <span>
+            Live database usage telemetry is currently unavailable; numeric storage/bandwidth totals below should not be treated as authoritative zeros.
+          </span>
         </div>
       )}
 
@@ -893,15 +927,55 @@ export const AdminStorageDashboard: React.FC = () => {
             </div>
           )}
 
-          {/* Phase 3.3 Platform Media Usage Breakdown, Creator/Story Tables, Recovery & Audit */}
-          {analyticsError && (
-            <div className="rounded-xl bg-amber-500/10 border border-amber-500/35 px-4 py-3 text-xs text-amber-200 flex items-start gap-2">
-              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
-              <span>Detailed media analytics unavailable: {analyticsError}</span>
-            </div>
-          )}
+          {/* Close provider-metrics block so analytics, metadata health & Media Manager always render */}
+        </>
+      )}
 
-          {mediaAnalytics && (
+      {/* Phase 3.7 Explicit Manual Media Metadata Health Tool */}
+      <MediaMetadataHealthPanel
+        onRepaired={() => {
+          setManagerRefreshKey((k) => k + 1);
+          void loadAnalytics();
+        }}
+      />
+
+      {/* Phase 3.3 Platform Media Usage Breakdown, Creator/Story Tables, Recovery & Audit */}
+      {analyticsError && (
+        <div className="rounded-xl bg-amber-500/10 border border-amber-500/35 px-4 py-3 text-xs text-amber-200 flex flex-wrap items-center justify-between gap-2">
+          <span className="inline-flex items-start gap-2 flex-1 min-w-[200px]">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+            <span>
+              {mediaAnalytics
+                ? `Showing last loaded media analytics (stale): ${analyticsError}`
+                : `Detailed media analytics unavailable: ${analyticsError}`}
+            </span>
+          </span>
+          <button
+            type="button"
+            onClick={() => void loadAnalytics()}
+            className="min-h-[30px] px-3 rounded-lg border border-amber-400/40 text-amber-100 hover:bg-amber-500/20 text-[11px] font-semibold shrink-0"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
+      {!mediaAnalytics && (
+        <div data-testid="admin-media-manager" className="space-y-3">
+          <h3 className="text-sm font-semibold text-[#F5F3EE]">
+            Platform Media Manager (All Creators)
+          </h3>
+          <CreatorMediaManager
+            key={`admin-mgr-fallback-${managerRefreshKey}-${adminOwnerFilter}`}
+            adminMode
+            ownerUidFilter={adminOwnerFilter || undefined}
+            onStorageChanged={() => void loadUsage()}
+            onVersionRestored={() => void loadUsage()}
+          />
+        </div>
+      )}
+
+      {mediaAnalytics && (
             <div data-testid="admin-media-analytics" className="space-y-6">
               {/* Platform Breakdown KPIs */}
               <div className="rounded-2xl bg-[#141418] border border-white/[0.08] p-5 space-y-4">
@@ -1353,16 +1427,16 @@ export const AdminStorageDashboard: React.FC = () => {
             </div>
           )}
 
-          {/* Free-Plan Operational Notes */}
-          <div className="rounded-2xl bg-[#141418] border border-white/[0.08] p-5 space-y-2">
-            <p className="text-xs font-semibold text-[#F5F3EE]">Free-Plan Notes & Limitations</p>
-            <ul className="list-disc list-inside space-y-1 text-[11px] text-[#A39E93]">
-              {data.freePlanNotes.map((note, idx) => (
-                <li key={idx}>{note}</li>
-              ))}
-            </ul>
-          </div>
-        </>
+      {/* Free-Plan Operational Notes */}
+      {data && (
+        <div className="rounded-2xl bg-[#141418] border border-white/[0.08] p-5 space-y-2">
+          <p className="text-xs font-semibold text-[#F5F3EE]">Free-Plan Notes & Limitations</p>
+          <ul className="list-disc list-inside space-y-1 text-[11px] text-[#A39E93]">
+            {data.freePlanNotes.map((note, idx) => (
+              <li key={idx}>{note}</li>
+            ))}
+          </ul>
+        </div>
       )}
 
       {/* Admin Manual Reconciliation Modal (Phase 3.5) */}
