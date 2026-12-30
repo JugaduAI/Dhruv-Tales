@@ -922,6 +922,11 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
       if (episode.choicePoint) {
         triggeredChoicesRef.current.delete(episode.choicePoint.id);
       }
+      // Cancel any pending debounced seek sync from the previous episode before switching refs
+      if (seekSyncTimerRef.current !== null) {
+        window.clearTimeout(seekSyncTimerRef.current);
+        seekSyncTimerRef.current = null;
+      }
       cancelAutoPlay();
 
       setCurrentStory(story);
@@ -1742,19 +1747,31 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
     return bindMediaListeners(video, 'video');
   }, [bindMediaListeners, videoElVersion]);
 
-  // Save resume position on page exit / tab hide
+  // Save resume position on page exit / tab hide using explicit flush reasons
   useEffect(() => {
-    const handlePageExit = () => {
+    const flushOnReason = (reason: 'pagehide' | 'visibility_hidden') => {
+      if (seekSyncTimerRef.current !== null) {
+        window.clearTimeout(seekSyncTimerRef.current);
+        seekSyncTimerRef.current = null;
+      }
       const el = getActiveMediaElement();
       if (el && currentEpisodeRef.current) {
-        persistProgress(el.currentTime, el.duration || durationRef.current, false);
+        persistProgress(el.currentTime, el.duration || durationRef.current, false, reason);
+      }
+    };
+    const handlePageExit = () => flushOnReason('pagehide');
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flushOnReason('visibility_hidden');
       }
     };
     window.addEventListener('pagehide', handlePageExit);
     window.addEventListener('beforeunload', handlePageExit);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
     return () => {
       window.removeEventListener('pagehide', handlePageExit);
       window.removeEventListener('beforeunload', handlePageExit);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
   }, [getActiveMediaElement, persistProgress]);
 

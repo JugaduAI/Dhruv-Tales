@@ -52,6 +52,7 @@ import {
   STORY_COLUMNS,
 } from './catalogService';
 import { invalidateCatalogCaches } from '../cache/appCache';
+import { invalidateEconomyConfigCache } from '../coins/coinService';
 import { invalidatePlaybackUrlCache } from '../media';
 
 export interface AdminDashboardBundle {
@@ -216,6 +217,48 @@ export function parseAdminCountQueryResults(responses: {
  */
 export async function fetchAdminDashboardCounts(): Promise<AdminDashboardCounts> {
   requireConfigured();
+
+  // Primary path (Phase 4): single atomic PostgreSQL aggregate RPC (8 round-trips -> 1).
+  try {
+    const rpcRes = await supabase.rpc('get_admin_dashboard_counts');
+    if (!rpcRes.error && rpcRes.data && typeof rpcRes.data === 'object') {
+      const d = rpcRes.data as Record<string, unknown>;
+      const toNonNegInt = (v: unknown): number | null =>
+        typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : null;
+      const users = toNonNegInt(d.users);
+      const bannedUsers = toNonNegInt(d.bannedUsers);
+      const pendingRequests = toNonNegInt(d.pendingRequests);
+      const stories = toNonNegInt(d.stories);
+      const deletedStories = toNonNegInt(d.deletedStories);
+      const episodes = toNonNegInt(d.episodes);
+      const creators = toNonNegInt(d.creators);
+      const auditLogs = toNonNegInt(d.auditLogs);
+      if (
+        users !== null &&
+        bannedUsers !== null &&
+        pendingRequests !== null &&
+        stories !== null &&
+        deletedStories !== null &&
+        episodes !== null &&
+        creators !== null &&
+        auditLogs !== null
+      ) {
+        return {
+          users,
+          bannedUsers,
+          pendingRequests,
+          stories,
+          deletedStories,
+          episodes,
+          creators,
+          auditLogs,
+        };
+      }
+    }
+  } catch {
+    // Fall through to parallel head-only count queries if Phase 4 RPC is not yet deployed
+  }
+
   const [
     usersRes,
     bannedRes,
@@ -833,6 +876,7 @@ export async function adminUpdateEconomySettings(
     { onConflict: 'id' }
   );
   if (error) throw new Error(error.message);
+  invalidateEconomyConfigCache();
 
   const saved: EconomySettings = {
     id: 'economy',
@@ -884,6 +928,7 @@ export async function adminSaveCoinPackage(
 
   const { error } = await supabase.from('coin_packages').upsert(row, { onConflict: 'id' });
   if (error) throw new Error(error.message);
+  invalidateEconomyConfigCache();
 
   const saved: CoinPackage = {
     id,
@@ -915,6 +960,7 @@ export async function adminDeleteCoinPackage(
   requireConfigured();
   const { error } = await supabase.from('coin_packages').delete().eq('id', pkg.id);
   if (error) throw new Error(error.message);
+  invalidateEconomyConfigCache();
 
   return recordAdminAudit(
     actor,

@@ -38,6 +38,7 @@ import {
   fetchPerUserAnalyticsDetail,
 } from '../../services/supabase/adminCmsService';
 import { useLanguage } from '../../hooks/useLanguage';
+import { AdminHealthDiagnosticsCard } from './AdminHealthDiagnosticsCard';
 
 interface AdminAnalyticsPanelProps {
   firebaseUser: User | null;
@@ -867,6 +868,8 @@ export const AdminAnalyticsPanel: React.FC<AdminAnalyticsPanelProps> = ({
           </div>
         </div>
       </section>
+
+      <AdminHealthDiagnosticsCard />
     </div>
   );
 };

@@ -9,6 +9,10 @@ import {
 } from './dbMappers.js';
 import { getSupabaseAdmin, ServerConfigError } from './supabaseAdmin.js';
 
+const AUTH_PROFILE_COLUMNS =
+  'id,email,phone_number,display_name,user_code,bio,preferred_language,preferred_format,role,is_disabled,warning_count,banned,banned_at,ban_reason,last_seen,avatar_initials,avatar_url,created_at,updated_at';
+const AUTH_SESSION_COLUMNS = 'user_id,session_id,device_info,updated_at';
+
 export class AuthError extends Error {
   status: number;
   code: string;
@@ -125,7 +129,7 @@ async function loadOrCreateProfile(
 ): Promise<DbRow> {
   const { data: existing, error: fetchError } = await supabase
     .from('profiles')
-    .select('*')
+    .select(AUTH_PROFILE_COLUMNS)
     .eq('id', user.id)
     .maybeSingle();
 
@@ -166,7 +170,7 @@ async function loadOrCreateProfile(
       },
       { onConflict: 'id' }
     )
-    .select('*')
+    .select(AUTH_PROFILE_COLUMNS)
     .single();
 
   if (insertError || !created) {
@@ -209,7 +213,7 @@ export async function requireAuth(
   const user = userData.user;
   const [profileRow, sessionRes] = await Promise.all([
     loadOrCreateProfile(supabase, user),
-    supabase.from('sessions').select('*').eq('user_id', user.id).maybeSingle(),
+    supabase.from('sessions').select(AUTH_SESSION_COLUMNS).eq('user_id', user.id).maybeSingle(),
   ]);
 
   const sessionRow = (sessionRes.data as DbRow | null) ?? null;

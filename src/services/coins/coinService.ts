@@ -13,6 +13,7 @@ import type {
 } from '../../types';
 import { DEFAULT_ECONOMY_SETTINGS, resolveEffectiveEpisodePrice } from '../access/episodeAccess';
 import { fetchApiJson } from '../api/apiClient';
+import { CACHE_TTLS, publicAppCache } from '../cache/appCache';
 import { DEFAULT_COIN_PACKAGES } from '../payments/PaymentProvider';
 import { runRazorpayCheckout } from '../payments/razorpayClient';
 
@@ -88,13 +89,29 @@ function normalizeUnlockRecord(
   };
 }
 
+const WALLET_COLUMNS = 'user_id,stars,lifetime_purchased,lifetime_spent,updated_at';
+const TRANSACTION_COLUMNS =
+  'id,user_id,type,stars,balance_after,amount_inr,episode_id,story_id,creator_id,note,created_at';
+const UNLOCK_COLUMNS =
+  'id,user_id,episode_id,story_id,creator_id,price_paid_stars,transaction_id,unlocked_at';
+const COIN_PACKAGE_COLUMNS =
+  'id,name,name_hi,coins,bonus_coins,price_inr,active,sort_order,created_at,updated_at';
+const ECONOMY_SETTINGS_COLUMNS =
+  'id,daily_free_enabled,daily_free_limit,updated_at,updated_by_uid';
+
+const PUBLIC_ECONOMY_CACHE_KEY = 'economy:public_config';
+
+export function invalidateEconomyConfigCache(): void {
+  publicAppCache.invalidate(PUBLIC_ECONOMY_CACHE_KEY);
+}
+
 async function fetchDirectUnlocksForUser(
   uid: string
 ): Promise<{ ok: boolean; unlocks: EpisodeUnlockRecord[] }> {
   try {
     const primary = await supabase
       .from('unlocks')
-      .select('*')
+      .select(UNLOCK_COLUMNS)
       .eq('user_id', uid)
       .order('unlocked_at', { ascending: false })
       .limit(500);
@@ -109,7 +126,7 @@ async function fetchDirectUnlocksForUser(
 
     const fallback = await supabase
       .from('unlocks')
-      .select('*')
+      .select(UNLOCK_COLUMNS)
       .eq('user_id', uid)
       .limit(500);
     if (!fallback.error && Array.isArray(fallback.data)) {
@@ -146,9 +163,12 @@ export function clearLegacyDemoWalletStorage(): void {
 
 /**
  * Loads public star packages and economy settings from Supabase (read-only),
- * falling back to default package tiers when unconfigured or empty.
+ * cached in publicAppCache with request coalescing so repeated boot/wallet
+ * refreshes do not issue duplicate queries.
  */
-export async function fetchPublicEconomyConfig(): Promise<{
+export async function fetchPublicEconomyConfig(
+  options?: { forceRefresh?: boolean }
+): Promise<{
   packages: CoinPackage[];
   economySettings: EconomySettings;
 }> {
@@ -159,68 +179,73 @@ export async function fetchPublicEconomyConfig(): Promise<{
     };
   }
 
-  try {
-    const [pkgRes, ecoRes] = await Promise.all([
-      supabase
-        .from('coin_packages')
-        .select('*')
-        .eq('active', true)
-        .order('sort_order', { ascending: true }),
-      supabase
-        .from('economy_settings')
-        .select('*')
-        .eq('id', 'economy')
-        .maybeSingle(),
-    ]);
+  return publicAppCache.getOrLoad(
+    PUBLIC_ECONOMY_CACHE_KEY,
+    CACHE_TTLS.ECONOMY_CONFIG_MS,
+    async () => {
+      const [pkgRes, ecoRes] = await Promise.all([
+        supabase
+          .from('coin_packages')
+          .select(COIN_PACKAGE_COLUMNS)
+          .eq('active', true)
+          .order('sort_order', { ascending: true }),
+        supabase
+          .from('economy_settings')
+          .select(ECONOMY_SETTINGS_COLUMNS)
+          .eq('id', 'economy')
+          .maybeSingle(),
+      ]);
 
-    const dbPackages: CoinPackage[] = (pkgRes.data ?? []).map((raw) => ({
-      id: String(raw.id),
-      name: String(raw.name ?? 'Star Pack'),
-      nameHi: typeof raw.name_hi === 'string' ? raw.name_hi : undefined,
-      coins: Number(raw.coins ?? 10),
-      bonusCoins: Number(raw.bonus_coins ?? 0),
-      priceInr: Number(raw.price_inr ?? 0),
-      active: Boolean(raw.active),
-      sortOrder: Number(raw.sort_order ?? 0),
-      createdAt: isoToMs(raw.created_at),
-      updatedAt: isoToMs(raw.updated_at),
-    }));
+      const dbPackages: CoinPackage[] = (pkgRes.data ?? []).map((raw) => ({
+        id: String(raw.id),
+        name: String(raw.name ?? 'Star Pack'),
+        nameHi: typeof raw.name_hi === 'string' ? raw.name_hi : undefined,
+        coins: Number(raw.coins ?? 10),
+        bonusCoins: Number(raw.bonus_coins ?? 0),
+        priceInr: Number(raw.price_inr ?? 0),
+        active: Boolean(raw.active),
+        sortOrder: Number(raw.sort_order ?? 0),
+        createdAt: isoToMs(raw.created_at),
+        updatedAt: isoToMs(raw.updated_at),
+      }));
 
-    const eco = ecoRes.data;
-    const economySettings: EconomySettings = eco
-      ? {
-          id: 'economy',
-          dailyFreeEnabled:
-            typeof eco.daily_free_enabled === 'boolean' ? eco.daily_free_enabled : true,
-          dailyFreeLimit:
-            typeof eco.daily_free_limit === 'number'
-              ? Math.max(0, Math.min(20, Math.floor(eco.daily_free_limit)))
-              : DEFAULT_ECONOMY_SETTINGS.dailyFreeLimit,
-          updatedAt: isoToMs(eco.updated_at),
-          updatedByUid: typeof eco.updated_by_uid === 'string' ? eco.updated_by_uid : undefined,
-        }
-      : DEFAULT_ECONOMY_SETTINGS;
+      const eco = ecoRes.data;
+      const economySettings: EconomySettings = eco
+        ? {
+            id: 'economy',
+            dailyFreeEnabled:
+              typeof eco.daily_free_enabled === 'boolean' ? eco.daily_free_enabled : true,
+            dailyFreeLimit:
+              typeof eco.daily_free_limit === 'number'
+                ? Math.max(0, Math.min(20, Math.floor(eco.daily_free_limit)))
+                : DEFAULT_ECONOMY_SETTINGS.dailyFreeLimit,
+            updatedAt: isoToMs(eco.updated_at),
+            updatedByUid: typeof eco.updated_by_uid === 'string' ? eco.updated_by_uid : undefined,
+          }
+        : DEFAULT_ECONOMY_SETTINGS;
 
-    return {
-      packages: dbPackages.length > 0 ? dbPackages : DEFAULT_COIN_PACKAGES,
-      economySettings,
-    };
-  } catch {
-    return {
-      packages: DEFAULT_COIN_PACKAGES,
-      economySettings: DEFAULT_ECONOMY_SETTINGS,
-    };
-  }
+      return {
+        packages: dbPackages.length > 0 ? dbPackages : DEFAULT_COIN_PACKAGES,
+        economySettings,
+      };
+    },
+    {
+      forceRefresh: options?.forceRefresh,
+    }
+  ).catch(() => ({
+    packages: DEFAULT_COIN_PACKAGES,
+    economySettings: DEFAULT_ECONOMY_SETTINGS,
+  }));
 }
 
 /**
  * Fetches the authenticated user's Star wallet, ledger transactions, and episode unlocks.
- * Prefers the backend `/api/coins/wallet` route and falls back to RLS-protected direct Supabase reads.
+ * Prefers the backend `/api/coins/wallet` route (which already returns packages & settings)
+ * and only queries public economy config directly if the API route omits them or is unreachable.
  */
 export async function fetchWalletBundle(user: User | null): Promise<WalletBundle> {
-  const publicConfig = await fetchPublicEconomyConfig();
-
   if (!user || !isSupabaseConfigured) {
+    const publicConfig = await fetchPublicEconomyConfig();
     return {
       wallet: createEmptyWallet(user?.id ?? 'guest'),
       transactions: [],
@@ -260,16 +285,34 @@ export async function fetchWalletBundle(user: User | null): Promise<WalletBundle
         }
       }
 
+      const hasApiPackages = Array.isArray(apiRes.data.packages) && apiRes.data.packages.length > 0;
+      const hasApiEco = Boolean(apiRes.data.economySettings);
+      const fallbackConfig =
+        hasApiPackages && hasApiEco ? null : await fetchPublicEconomyConfig();
+      const packages = hasApiPackages
+        ? (apiRes.data.packages as CoinPackage[])
+        : fallbackConfig!.packages;
+      const economySettings = hasApiEco
+        ? (apiRes.data.economySettings as EconomySettings)
+        : fallbackConfig!.economySettings;
+
+      // Keep the shared public economy cache warm from the API response so subsequent
+      // catalog/wallet views skip redundant Supabase reads.
+      if (hasApiPackages && hasApiEco) {
+        publicAppCache.set(
+          PUBLIC_ECONOMY_CACHE_KEY,
+          { packages, economySettings },
+          CACHE_TTLS.ECONOMY_CONFIG_MS
+        );
+      }
+
       return {
         wallet: apiRes.data.wallet,
         transactions,
         unlocks,
         unlocksOk,
-        packages:
-          Array.isArray(apiRes.data.packages) && apiRes.data.packages.length > 0
-            ? apiRes.data.packages
-            : publicConfig.packages,
-        economySettings: apiRes.data.economySettings ?? publicConfig.economySettings,
+        packages,
+        economySettings,
         mode: 'server',
       };
     }
@@ -277,12 +320,14 @@ export async function fetchWalletBundle(user: User | null): Promise<WalletBundle
     // Fall through to read-only Supabase queries
   }
 
+  const publicConfig = await fetchPublicEconomyConfig();
+
   try {
     const [walletRes, txRes, directUnlocks] = await Promise.all([
-      supabase.from('wallets').select('*').eq('user_id', user.id).maybeSingle(),
+      supabase.from('wallets').select(WALLET_COLUMNS).eq('user_id', user.id).maybeSingle(),
       supabase
         .from('transactions')
-        .select('*')
+        .select(TRANSACTION_COLUMNS)
         .eq('user_id', user.id)
         .order('created_at', { ascending: false })
         .limit(100),

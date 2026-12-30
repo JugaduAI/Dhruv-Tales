@@ -199,7 +199,7 @@ export function computePaginationRange(
 export function sanitizePostgrestSearchTerm(raw: string | undefined): string {
   if (!raw) return '';
   return raw
-    .replace(/[%_,()]/g, ' ')
+    .replace(/[%_,()*\\]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, 80);

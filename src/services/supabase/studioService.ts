@@ -16,6 +16,7 @@ import type {
 } from '../../types';
 import { slugify } from '../studio/studioAnalytics';
 import { invalidatePlaybackUrlCache } from '../media';
+import { invalidateCatalogCaches } from '../cache/appCache';
 import {
   DUPLICATE_CREATOR_ERROR,
   formatCreatorHandle,
@@ -26,6 +27,11 @@ import {
   validateNoEmoji,
 } from '../../utils/identityRules';
 import {
+  getActiveEpisodeColumns,
+  runWithEpisodeColumnsFallback,
+  STORY_COLUMNS,
+} from './catalogService';
+import {
   mapCreatorRequestRow,
   mapEpisodeRow,
   mapListeningHistoryRow,
@@ -34,6 +40,18 @@ import {
 } from './mappers';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CREATOR_REQUEST_COLUMNS =
+  'id,user_id,user_email,user_name,studio_name,handle,language,pitch,sample_link,status,review_note,reviewed_by_uid,created_at,updated_at';
+const STUDIO_HISTORY_COLUMNS =
+  'id,user_id,story_id,story_owner_uid,episode_id,episode_number,position_sec,duration_sec,completed,updated_at';
+
+function escapePostgrestIlikeValue(raw: string): string {
+  return raw
+    .replace(/[%_,()*\\]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 100);
+}
 
 function requireConfigured(): void {
   if (!isSupabaseConfigured) {
@@ -47,7 +65,7 @@ export async function fetchMyCreatorRequest(uid: string): Promise<CreatorRequest
   if (!uid || !isSupabaseConfigured) return null;
   const { data, error } = await supabase
     .from('creator_requests')
-    .select('*')
+    .select(CREATOR_REQUEST_COLUMNS)
     .eq('user_id', uid)
     .maybeSingle();
   if (error || !data) return null;
@@ -87,12 +105,37 @@ export async function submitCreatorRequest(
   const targetNameKey = normalizeCreatorIdentity(cleanStudio);
   const targetHandleKey = normalizeHandleForCompare(cleanHandle);
 
+  const safeNamePattern = escapePostgrestIlikeValue(cleanStudio);
+  const safeHandlePattern = escapePostgrestIlikeValue(cleanHandle);
+
+  let creatorQuery = supabase
+    .from('creators')
+    .select('id, owner_uid, name, handle')
+    .limit(20);
+  let requestQuery = supabase
+    .from('creator_requests')
+    .select('id, user_id, studio_name, handle, status')
+    .in('status', ['pending', 'approved'])
+    .limit(20);
+
+  if (safeNamePattern && safeHandlePattern) {
+    creatorQuery = creatorQuery.or(
+      `name.ilike.*${safeNamePattern}*,handle.ilike.*${safeHandlePattern}*`
+    );
+    requestQuery = requestQuery.or(
+      `studio_name.ilike.*${safeNamePattern}*,handle.ilike.*${safeHandlePattern}*`
+    );
+  } else if (safeNamePattern) {
+    creatorQuery = creatorQuery.ilike('name', `%${safeNamePattern}%`);
+    requestQuery = requestQuery.ilike('studio_name', `%${safeNamePattern}%`);
+  } else if (safeHandlePattern) {
+    creatorQuery = creatorQuery.ilike('handle', `%${safeHandlePattern}%`);
+    requestQuery = requestQuery.ilike('handle', `%${safeHandlePattern}%`);
+  }
+
   const [existingCreatorsRes, existingRequestsRes] = await Promise.all([
-    supabase.from('creators').select('id, owner_uid, name, handle'),
-    supabase
-      .from('creator_requests')
-      .select('id, user_id, studio_name, handle, status')
-      .in('status', ['pending', 'approved']),
+    creatorQuery,
+    requestQuery,
   ]);
 
   const conflictCreator = (existingCreatorsRes.data ?? []).find((row) => {
@@ -139,7 +182,7 @@ export async function submitCreatorRequest(
   const { data, error } = await supabase
     .from('creator_requests')
     .upsert(row, { onConflict: 'id' })
-    .select('*')
+    .select(CREATOR_REQUEST_COLUMNS)
     .maybeSingle();
   if (error || !data) {
     const errCode = (error as { code?: string } | null)?.code;
@@ -161,7 +204,7 @@ export async function fetchCreatorOwnStories(ownerUid: string): Promise<Story[]>
   if (!ownerUid || !isSupabaseConfigured) return [];
   const { data, error } = await supabase
     .from('stories')
-    .select('*')
+    .select(STORY_COLUMNS)
     .eq('creator_owner_uid', ownerUid)
     .eq('is_deleted', false)
     .order('updated_at', { ascending: false });
@@ -186,49 +229,51 @@ export async function fetchStudioWorkspaceData(
   const storiesQuery = isAdmin
     ? supabase
         .from('stories')
-        .select('*')
+        .select(STORY_COLUMNS)
         .eq('is_deleted', false)
         .order('updated_at', { ascending: false })
         .limit(500)
     : supabase
         .from('stories')
-        .select('*')
+        .select(STORY_COLUMNS)
         .eq('creator_owner_uid', ownerUid)
         .eq('is_deleted', false)
         .order('updated_at', { ascending: false })
         .limit(500);
 
-  const episodesQuery = isAdmin
-    ? supabase
-        .from('episodes')
-        .select('*')
-        .eq('is_deleted', false)
-        .order('episode_number', { ascending: true })
-        .limit(2000)
-    : supabase
-        .from('episodes')
-        .select('*')
-        .eq('creator_owner_uid', ownerUid)
-        .eq('is_deleted', false)
-        .order('episode_number', { ascending: true })
-        .limit(2000);
+  const episodesPromise = runWithEpisodeColumnsFallback((cols) =>
+    isAdmin
+      ? supabase
+          .from('episodes')
+          .select(cols)
+          .eq('is_deleted', false)
+          .order('episode_number', { ascending: true })
+          .limit(2000)
+      : supabase
+          .from('episodes')
+          .select(cols)
+          .eq('creator_owner_uid', ownerUid)
+          .eq('is_deleted', false)
+          .order('episode_number', { ascending: true })
+          .limit(2000)
+  );
 
   const historyQuery = isAdmin
     ? supabase
         .from('listening_history')
-        .select('*')
+        .select(STUDIO_HISTORY_COLUMNS)
         .order('updated_at', { ascending: false })
         .limit(500)
     : supabase
         .from('listening_history')
-        .select('*')
+        .select(STUDIO_HISTORY_COLUMNS)
         .eq('story_owner_uid', ownerUid)
         .order('updated_at', { ascending: false })
         .limit(500);
 
   const [storiesRes, episodesRes, historyRes] = await Promise.all([
     storiesQuery,
-    episodesQuery,
+    episodesPromise,
     historyQuery,
   ]);
 
@@ -241,7 +286,9 @@ export async function fetchStudioWorkspaceData(
 
   return {
     stories: (storiesRes.data ?? []).map((row) => mapStoryRow(row as DbRow)),
-    episodes: (episodesRes.data ?? []).map((row) => mapEpisodeRow(row as DbRow)),
+    episodes: (Array.isArray(episodesRes.data) ? episodesRes.data : []).map((row) =>
+      mapEpisodeRow(row as DbRow)
+    ),
     history: historyRes.error
       ? []
       : (historyRes.data ?? []).map((row) => mapListeningHistoryRow(row as DbRow)),
@@ -254,7 +301,7 @@ export async function fetchCreatorAnalyticsHistory(
   if (!ownerUid || !isSupabaseConfigured) return [];
   const { data, error } = await supabase
     .from('listening_history')
-    .select('*')
+    .select(STUDIO_HISTORY_COLUMNS)
     .eq('story_owner_uid', ownerUid)
     .order('updated_at', { ascending: false })
     .limit(500);
@@ -327,7 +374,7 @@ export async function saveCreatorStoryToFirestore(
         updated_at: nowIso,
       })
       .eq('id', id)
-      .select('*')
+      .select(STORY_COLUMNS)
       .maybeSingle();
     if (error) throw new Error(error.message);
     if (!data) {
@@ -335,6 +382,7 @@ export async function saveCreatorStoryToFirestore(
         'Could not update this story — it was either removed or your account does not have permission to edit it.'
       );
     }
+    invalidateCatalogCaches(id);
     return mapStoryRow(data as DbRow);
   }
 
@@ -372,7 +420,7 @@ export async function saveCreatorStoryToFirestore(
       created_at: nowIso,
       updated_at: nowIso,
     })
-    .select('*')
+    .select(STORY_COLUMNS)
     .maybeSingle();
   if (error) throw new Error(error.message);
   if (!data) {
@@ -380,6 +428,7 @@ export async function saveCreatorStoryToFirestore(
       'Story could not be created. Verify your account has Creator or Admin role in Supabase.'
     );
   }
+  invalidateCatalogCaches(id);
   return mapStoryRow(data as DbRow);
 }
 
@@ -391,6 +440,7 @@ export async function deleteCreatorStoryFromFirestore(
   await supabase.from('episodes').delete().eq('story_id', storyId);
   const { error } = await supabase.from('stories').delete().eq('id', storyId);
   if (error) throw new Error(error.message);
+  invalidateCatalogCaches(storyId);
 }
 
 export interface StudioEpisodeFormInput {
@@ -494,18 +544,19 @@ export async function saveCreatorEpisodeToFirestore(
       updatePayload.price_stars = priceStars;
     }
 
+    const activeCols = getActiveEpisodeColumns();
     let { data, error } = await supabase
       .from('episodes')
       .update(updatePayload)
       .eq('id', id)
-      .select('*')
+      .select(activeCols)
       .maybeSingle();
     if (error && isMissingDurationCol(error)) {
       ({ data, error } = await supabase
         .from('episodes')
         .update(stripDurationCols(updatePayload))
         .eq('id', id)
-        .select('*')
+        .select(activeCols)
         .maybeSingle());
     }
     if (error) throw new Error(error.message);
@@ -514,7 +565,7 @@ export async function saveCreatorEpisodeToFirestore(
         'Could not update this episode — it was either removed or your account does not have permission to edit it.'
       );
     }
-    savedRow = data as DbRow;
+    savedRow = data as unknown as DbRow;
   } else {
     // Verify the parent story exists in public.stories before inserting to avoid raw FK errors
     const { data: parentStory, error: parentErr } = await supabase
@@ -557,16 +608,17 @@ export async function saveCreatorEpisodeToFirestore(
       updated_at: nowIso,
     };
 
+    const activeCols = getActiveEpisodeColumns();
     let { data, error } = await supabase
       .from('episodes')
       .insert(insertPayload)
-      .select('*')
+      .select(activeCols)
       .maybeSingle();
     if (error && isMissingDurationCol(error)) {
       ({ data, error } = await supabase
         .from('episodes')
         .insert(stripDurationCols(insertPayload))
-        .select('*')
+        .select(activeCols)
         .maybeSingle());
     }
     if (error) throw new Error(error.message);
@@ -575,7 +627,7 @@ export async function saveCreatorEpisodeToFirestore(
         'Episode could not be saved. Verify your account has Creator or Admin role and owns the parent story.'
       );
     }
-    savedRow = data as DbRow;
+    savedRow = data as unknown as DbRow;
   }
 
   // Keep parent story episode count and format flags in sync
@@ -591,6 +643,7 @@ export async function saveCreatorEpisodeToFirestore(
 
   const savedEpisode = mapEpisodeRow(savedRow);
   invalidatePlaybackUrlCache(savedEpisode.id);
+  invalidateCatalogCaches(savedEpisode.storyId);
   return savedEpisode;
 }
 
@@ -630,6 +683,7 @@ export async function deleteCreatorEpisodeFromFirestore(
 
   if (!rpcRes.error) {
     invalidatePlaybackUrlCache(episodeId);
+    invalidateCatalogCaches(storyId);
     return;
   }
 
@@ -665,4 +719,5 @@ export async function deleteCreatorEpisodeFromFirestore(
     })
     .eq('id', storyId);
   invalidatePlaybackUrlCache(episodeId);
+  invalidateCatalogCaches(storyId);
 }

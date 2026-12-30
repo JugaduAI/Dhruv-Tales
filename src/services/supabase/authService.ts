@@ -372,6 +372,10 @@ export interface ProfileSyncResult {
   error?: string;
 }
 
+const PROFILE_SYNC_COLUMNS =
+  'id,email,phone_number,display_name,avatar_url,avatar_initials,bio,preferred_language,preferred_format,user_code,role,banned,is_disabled,warning_count,banned_at,ban_reason,last_seen,created_at,updated_at';
+const SESSION_SYNC_COLUMNS = 'user_id,session_id,device_info,updated_at';
+
 export async function syncUserProfileDetailed(
   user: User,
   preferredLanguage: LanguageCode = 'en'
@@ -385,8 +389,8 @@ export async function syncUserProfileDetailed(
   }
 
   const [profileRes, sessionRes] = await Promise.all([
-    supabase.from('profiles').select('*').eq('id', user.id).maybeSingle(),
-    supabase.from('sessions').select('*').eq('user_id', user.id).maybeSingle(),
+    supabase.from('profiles').select(PROFILE_SYNC_COLUMNS).eq('id', user.id).maybeSingle(),
+    supabase.from('sessions').select(SESSION_SYNC_COLUMNS).eq('user_id', user.id).maybeSingle(),
   ]);
 
   if (profileRes.data) {

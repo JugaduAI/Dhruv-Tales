@@ -37,6 +37,12 @@ import {
 } from './mappers';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const FALLBACK_TX_COLUMNS =
+  'id,user_id,type,stars,balance_after,amount_inr,episode_id,story_id,creator_id,note,created_at';
+const FALLBACK_HISTORY_COLUMNS =
+  'id,user_id,story_id,story_owner_uid,episode_id,episode_number,position_sec,duration_sec,completed,updated_at';
+const FALLBACK_SESSION_LOG_COLUMNS =
+  'id,user_id,device_id,device_info,event_type,warning_count_after,banned_after,note,created_at';
 
 function toSafeUuid(value: string | null | undefined): string | null {
   const trimmed = (value ?? '').trim();
@@ -142,12 +148,12 @@ export async function fetchAdminAnalyticsReport(
     const [txRes, histRes] = await Promise.all([
       supabase
         .from('transactions')
-        .select('*')
+        .select(FALLBACK_TX_COLUMNS)
         .order('created_at', { ascending: false })
         .limit(3000),
       supabase
         .from('listening_history')
-        .select('*')
+        .select(FALLBACK_HISTORY_COLUMNS)
         .order('updated_at', { ascending: false })
         .limit(3000),
     ]);
@@ -233,19 +239,19 @@ export async function fetchPerUserAnalyticsDetail(
     const [txRes, histRes, sessRes] = await Promise.all([
       supabase
         .from('transactions')
-        .select('*')
+        .select(FALLBACK_TX_COLUMNS)
         .eq('user_id', uid)
         .order('created_at', { ascending: false })
         .limit(1000),
       supabase
         .from('listening_history')
-        .select('*')
+        .select(FALLBACK_HISTORY_COLUMNS)
         .eq('user_id', uid)
         .order('updated_at', { ascending: false })
         .limit(1000),
       supabase
         .from('session_logs')
-        .select('*')
+        .select(FALLBACK_SESSION_LOG_COLUMNS)
         .eq('user_id', uid)
         .order('created_at', { ascending: false })
         .limit(200),

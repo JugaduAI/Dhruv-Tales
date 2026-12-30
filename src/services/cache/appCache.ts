@@ -13,6 +13,7 @@ export const CACHE_TTLS = {
   HOMEPAGE_MS: 5 * 60 * 1000, // 5 minutes
   CREATOR_META_MS: 10 * 60 * 1000, // 10 minutes
   EPISODE_META_MS: 5 * 60 * 1000, // 5 minutes
+  ECONOMY_CONFIG_MS: 10 * 60 * 1000, // 10 minutes
   SEARCH_MS: 90 * 1000, // 90 seconds
 } as const;
 
@@ -28,6 +29,7 @@ export interface CacheStats {
   inFlight: number;
   hits: number;
   misses: number;
+  coalesced: number;
 }
 
 export class AppCache {
@@ -36,6 +38,7 @@ export class AppCache {
   private readonly maxEntries: number;
   private hits = 0;
   private misses = 0;
+  private coalesced = 0;
 
   constructor(maxEntries = 200) {
     this.maxEntries = Math.max(10, Math.floor(maxEntries));
@@ -105,6 +108,7 @@ export class AppCache {
 
     const existingPromise = this.inFlight.get(key);
     if (existingPromise && !options?.forceRefresh) {
+      this.coalesced += 1;
       return existingPromise as Promise<T>;
     }
 
@@ -215,6 +219,7 @@ export class AppCache {
       inFlight: this.inFlight.size,
       hits: this.hits,
       misses: this.misses,
+      coalesced: this.coalesced,
     };
   }
 }

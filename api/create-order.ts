@@ -50,7 +50,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
           const supabase = getSupabaseAdmin();
           const { data } = await supabase
             .from('coin_packages')
-            .select('*')
+            .select('id,name,name_hi,coins,bonus_coins,price_inr,active,sort_order,created_at,updated_at')
             .eq('id', packageId)
             .maybeSingle();
           if (data) {

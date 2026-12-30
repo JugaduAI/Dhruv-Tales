@@ -11,6 +11,16 @@ import {
 } from '../_lib/dbMappers.js';
 import { DEFAULT_COIN_PACKAGES } from '../_lib/defaultCoinPackages.js';
 
+const WALLET_COLUMNS = 'user_id,stars,lifetime_purchased,lifetime_spent,updated_at';
+const TRANSACTION_COLUMNS =
+  'id,user_id,type,stars,balance_after,episode_id,story_id,creator_id,note,created_at';
+const UNLOCK_COLUMNS =
+  'id,user_id,episode_id,story_id,creator_id,price_paid_stars,transaction_id,unlocked_at';
+const COIN_PACKAGE_COLUMNS =
+  'id,name,name_hi,coins,bonus_coins,price_inr,active,sort_order,created_at,updated_at';
+const ECONOMY_SETTINGS_COLUMNS =
+  'id,daily_free_enabled,daily_free_limit,updated_at,updated_by_uid';
+
 export default async function handler(req: VercelRequest, res: VercelResponse): Promise<void> {
   if (applyCorsHeaders(req, res)) return;
   res.setHeader('Cache-Control', 'private, no-store');
@@ -26,21 +36,29 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     const { supabase, uid } = auth;
 
     const [walletRes, txRes, unlocksRes, pkgRes, economyRes] = await Promise.all([
-      supabase.from('wallets').select('*').eq('user_id', uid).maybeSingle(),
+      supabase.from('wallets').select(WALLET_COLUMNS).eq('user_id', uid).maybeSingle(),
       supabase
         .from('transactions')
-        .select('*')
+        .select(TRANSACTION_COLUMNS)
         .eq('user_id', uid)
         .order('created_at', { ascending: false })
         .limit(200),
       supabase
         .from('unlocks')
-        .select('*')
+        .select(UNLOCK_COLUMNS)
         .eq('user_id', uid)
         .order('unlocked_at', { ascending: false })
         .limit(500),
-      supabase.from('coin_packages').select('*').eq('active', true).order('sort_order', { ascending: true }),
-      supabase.from('economy_settings').select('*').eq('id', 'economy').maybeSingle(),
+      supabase
+        .from('coin_packages')
+        .select(COIN_PACKAGE_COLUMNS)
+        .eq('active', true)
+        .order('sort_order', { ascending: true }),
+      supabase
+        .from('economy_settings')
+        .select(ECONOMY_SETTINGS_COLUMNS)
+        .eq('id', 'economy')
+        .maybeSingle(),
     ]);
 
     const wallet = mapWalletRow(uid, (walletRes.data as DbRow | null) ?? null);
@@ -53,7 +71,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     } else {
       const retryUnlocks = await supabase
         .from('unlocks')
-        .select('*')
+        .select(UNLOCK_COLUMNS)
         .eq('user_id', uid)
         .limit(500);
       if (!retryUnlocks.error && Array.isArray(retryUnlocks.data)) {

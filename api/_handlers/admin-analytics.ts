@@ -93,39 +93,36 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
 
     const userIdParam = getQueryString(req, 'userId');
 
-    // Per-user deep-dive query mode (explicit column projections)
+    // Per-user deep-dive query mode (explicit column projections, only referenced stories/episodes)
     if (userIdParam) {
       if (!isValidUuid(userIdParam)) {
         res.status(400).json({ code: 'invalid_user', error: 'Provide a valid userId.' });
         return;
       }
 
-      const [profileRes, sessionRes, walletRes, storiesRes, episodesRes, txRes, histRes, sessLogsRes] =
-        await Promise.all([
-          supabase.from('profiles').select(PROFILE_COLS).eq('id', userIdParam).maybeSingle(),
-          supabase.from('sessions').select(SESSION_COLS).eq('user_id', userIdParam).maybeSingle(),
-          supabase.from('wallets').select(WALLET_COLS).eq('user_id', userIdParam).maybeSingle(),
-          supabase.from('stories').select(STORY_COLS),
-          supabase.from('episodes').select(EPISODE_COLS),
-          supabase
-            .from('transactions')
-            .select(TX_COLS)
-            .eq('user_id', userIdParam)
-            .order('created_at', { ascending: false })
-            .limit(1000),
-          supabase
-            .from('listening_history')
-            .select(HIST_COLS)
-            .eq('user_id', userIdParam)
-            .order('updated_at', { ascending: false })
-            .limit(1000),
-          supabase
-            .from('session_logs')
-            .select('id,user_id,device_id,device_info,event_type,warning_count_after,banned_after,note,created_at')
-            .eq('user_id', userIdParam)
-            .order('created_at', { ascending: false })
-            .limit(200),
-        ]);
+      const [profileRes, sessionRes, walletRes, txRes, histRes, sessLogsRes] = await Promise.all([
+        supabase.from('profiles').select(PROFILE_COLS).eq('id', userIdParam).maybeSingle(),
+        supabase.from('sessions').select(SESSION_COLS).eq('user_id', userIdParam).maybeSingle(),
+        supabase.from('wallets').select(WALLET_COLS).eq('user_id', userIdParam).maybeSingle(),
+        supabase
+          .from('transactions')
+          .select(TX_COLS)
+          .eq('user_id', userIdParam)
+          .order('created_at', { ascending: false })
+          .limit(1000),
+        supabase
+          .from('listening_history')
+          .select(HIST_COLS)
+          .eq('user_id', userIdParam)
+          .order('updated_at', { ascending: false })
+          .limit(1000),
+        supabase
+          .from('session_logs')
+          .select('id,user_id,device_id,device_info,event_type,warning_count_after,banned_after,note,created_at')
+          .eq('user_id', userIdParam)
+          .order('created_at', { ascending: false })
+          .limit(200),
+      ]);
 
       if (!profileRes.data) {
         res.status(404).json({ code: 'user_not_found', error: 'User profile not found.' });
@@ -137,12 +134,47 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
         (sessionRes.data as DbRow | null) ?? null
       );
       const wallet = mapWalletRow(userIdParam, (walletRes.data as DbRow | null) ?? null);
-      const stories = ((storiesRes.data as DbRow[] | null) ?? []).map(mapStoryRow);
-      const episodes = ((episodesRes.data as DbRow[] | null) ?? []).map(mapEpisodeRow);
       const transactions = ((txRes.data as DbRow[] | null) ?? []).map(mapTransactionRow);
       const history = ((histRes.data as DbRow[] | null) ?? []).map(mapListeningHistoryRow);
       const sessions: SessionLogEntry[] = ((sessLogsRes.data as DbRow[] | null) ?? []).map(
         mapSessionLogRow
+      );
+
+      const storyIdSet = new Set<string>();
+      const episodeIdSet = new Set<string>();
+      for (const tx of transactions) {
+        if (tx.storyId) storyIdSet.add(tx.storyId);
+        if (tx.episodeId) episodeIdSet.add(tx.episodeId);
+      }
+      for (const entry of history) {
+        if (entry.storyId) storyIdSet.add(entry.storyId);
+        if (entry.episodeId) episodeIdSet.add(entry.episodeId);
+      }
+
+      const chunkIds = (ids: string[], size = 100): string[][] => {
+        const chunks: string[][] = [];
+        for (let i = 0; i < ids.length; i += size) chunks.push(ids.slice(i, i + size));
+        return chunks;
+      };
+
+      const [storyChunks, episodeChunks] = await Promise.all([
+        Promise.all(
+          chunkIds(Array.from(storyIdSet)).map((ids) =>
+            supabase.from('stories').select(STORY_COLS).in('id', ids)
+          )
+        ),
+        Promise.all(
+          chunkIds(Array.from(episodeIdSet)).map((ids) =>
+            supabase.from('episodes').select(EPISODE_COLS).in('id', ids)
+          )
+        ),
+      ]);
+
+      const stories = storyChunks.flatMap((chunk) =>
+        ((chunk.data as DbRow[] | null) ?? []).map(mapStoryRow)
+      );
+      const episodes = episodeChunks.flatMap((chunk) =>
+        ((chunk.data as DbRow[] | null) ?? []).map(mapEpisodeRow)
       );
 
       const detail = computePerUserAnalytics({

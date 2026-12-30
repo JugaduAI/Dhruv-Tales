@@ -291,11 +291,11 @@ async function verifySupabaseJwtEdge(
     try {
       const [profileResp, sessionResp] = await Promise.all([
         fetch(
-          `${cfg.url}/rest/v1/profiles?id=eq.${encodeURIComponent(user.id)}&select=*&limit=1`,
+          `${cfg.url}/rest/v1/profiles?id=eq.${encodeURIComponent(user.id)}&select=id,email,phone_number,display_name,user_code,bio,preferred_language,preferred_format,role,is_disabled,warning_count,banned,banned_at,ban_reason,last_seen,avatar_initials,avatar_url,created_at,updated_at&limit=1`,
           { method: 'GET', headers: supabaseServiceHeaders(cfg.serviceRoleKey) }
         ),
         fetch(
-          `${cfg.url}/rest/v1/sessions?user_id=eq.${encodeURIComponent(user.id)}&select=*&limit=1`,
+          `${cfg.url}/rest/v1/sessions?user_id=eq.${encodeURIComponent(user.id)}&select=user_id,session_id,device_info,updated_at&limit=1`,
           { method: 'GET', headers: supabaseServiceHeaders(cfg.serviceRoleKey) }
         ),
       ]);
@@ -696,7 +696,7 @@ async function lookupEdgeCoinPackage(
   if (cfg.url && cfg.serviceRoleKey) {
     try {
       const resp = await fetch(
-        `${cfg.url}/rest/v1/coin_packages?id=eq.${encodeURIComponent(packageId)}&select=*&limit=1`,
+        `${cfg.url}/rest/v1/coin_packages?id=eq.${encodeURIComponent(packageId)}&select=id,name,name_hi,coins,bonus_coins,price_inr,active,sort_order,created_at,updated_at&limit=1`,
         { method: 'GET', headers: supabaseServiceHeaders(cfg.serviceRoleKey) }
       );
       if (resp.ok) {
@@ -1033,20 +1033,26 @@ async function handleCoinsWalletEdge(
 
   try {
     const [walletResp, txResp, unlocksResp, pkgResp, ecoResp] = await Promise.all([
-      fetch(`${supabaseUrl}/rest/v1/wallets?user_id=eq.${encUid}&select=*&limit=1`, { headers }),
       fetch(
-        `${supabaseUrl}/rest/v1/transactions?user_id=eq.${encUid}&select=*&order=created_at.desc&limit=200`,
+        `${supabaseUrl}/rest/v1/wallets?user_id=eq.${encUid}&select=user_id,stars,lifetime_purchased,lifetime_spent,updated_at&limit=1`,
         { headers }
       ),
       fetch(
-        `${supabaseUrl}/rest/v1/unlocks?user_id=eq.${encUid}&select=*&order=unlocked_at.desc&limit=500`,
+        `${supabaseUrl}/rest/v1/transactions?user_id=eq.${encUid}&select=id,user_id,type,stars,balance_after,episode_id,story_id,creator_id,note,created_at&order=created_at.desc&limit=200`,
         { headers }
       ),
       fetch(
-        `${supabaseUrl}/rest/v1/coin_packages?active=eq.true&select=*&order=sort_order.asc`,
+        `${supabaseUrl}/rest/v1/unlocks?user_id=eq.${encUid}&select=id,user_id,episode_id,story_id,creator_id,price_paid_stars,transaction_id,unlocked_at&order=unlocked_at.desc&limit=500`,
         { headers }
       ),
-      fetch(`${supabaseUrl}/rest/v1/economy_settings?id=eq.economy&select=*&limit=1`, { headers }),
+      fetch(
+        `${supabaseUrl}/rest/v1/coin_packages?active=eq.true&select=id,name,name_hi,coins,bonus_coins,price_inr,active,sort_order,created_at,updated_at&order=sort_order.asc`,
+        { headers }
+      ),
+      fetch(
+        `${supabaseUrl}/rest/v1/economy_settings?id=eq.economy&select=id,daily_free_enabled,daily_free_limit,updated_at,updated_by_uid&limit=1`,
+        { headers }
+      ),
     ]);
 
     const walletRows = walletResp.ok ? ((await walletResp.json()) as DbRow[]) : [];
@@ -1059,7 +1065,7 @@ async function handleCoinsWalletEdge(
       unlockRows = Array.isArray(parsedUnlocks) ? (parsedUnlocks as DbRow[]) : [];
     } else {
       const retryResp = await fetch(
-        `${supabaseUrl}/rest/v1/unlocks?user_id=eq.${encUid}&select=*&limit=500`,
+        `${supabaseUrl}/rest/v1/unlocks?user_id=eq.${encUid}&select=id,user_id,episode_id,story_id,creator_id,price_paid_stars,transaction_id,unlocked_at&limit=500`,
         { headers }
       );
       if (retryResp.ok) {
@@ -2490,7 +2496,7 @@ async function handleSessionAdminEdge(
   try {
     const [targetRes, settingsRes] = await Promise.all([
       fetch(
-        `${admin.supabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(targetUid)}&select=*&limit=1`,
+        `${admin.supabaseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(targetUid)}&select=id,email,phone_number,display_name,role,banned,is_disabled,warning_count,ban_reason&limit=1`,
         { headers: supabaseServiceHeaders(admin.serviceRoleKey) }
       ),
       fetch(
@@ -3759,61 +3765,115 @@ async function handleAdminAnalyticsEdge(
         return jsonResponse({ code: 'invalid_user', error: 'Provide a valid userId.' }, 400, cors);
       }
       const encUid = encodeURIComponent(userIdParam);
-      const [
-        profileRows,
-        sessionRows,
-        walletRows,
-        storyRows,
-        episodeRows,
-        txRows,
-        histRows,
-        sessLogRows,
-      ] = await Promise.all([
-        fetchRestRowsEdge(
-          admin.supabaseUrl,
-          admin.serviceRoleKey,
-          `profiles?id=eq.${encUid}&select=*&limit=1`
-        ),
-        fetchRestRowsEdge(
-          admin.supabaseUrl,
-          admin.serviceRoleKey,
-          `sessions?user_id=eq.${encUid}&select=*&limit=1`
-        ),
-        fetchRestRowsEdge(
-          admin.supabaseUrl,
-          admin.serviceRoleKey,
-          `wallets?user_id=eq.${encUid}&select=*&limit=1`
-        ),
-        fetchRestRowsEdge(admin.supabaseUrl, admin.serviceRoleKey, 'stories?select=*'),
-        fetchRestRowsEdge(admin.supabaseUrl, admin.serviceRoleKey, 'episodes?select=*'),
-        fetchRestRowsEdge(
-          admin.supabaseUrl,
-          admin.serviceRoleKey,
-          `transactions?user_id=eq.${encUid}&select=*&order=created_at.desc&limit=3000`
-        ),
-        fetchRestRowsEdge(
-          admin.supabaseUrl,
-          admin.serviceRoleKey,
-          `listening_history?user_id=eq.${encUid}&select=*&order=updated_at.desc&limit=3000`
-        ),
-        fetchRestRowsEdge(
-          admin.supabaseUrl,
-          admin.serviceRoleKey,
-          `session_logs?user_id=eq.${encUid}&select=*&order=created_at.desc&limit=500`
-        ),
-      ]);
+      const profileCols =
+        'id,email,phone_number,display_name,avatar_initials,role,banned,is_disabled,warning_count,ban_reason,last_seen,created_at';
+      const sessionCols = 'user_id,session_id,device_info,updated_at';
+      const walletCols = 'user_id,stars,lifetime_purchased,lifetime_spent,updated_at';
+      const txCols =
+        'id,user_id,type,stars,balance_after,episode_id,story_id,creator_id,note,created_at';
+      const histCols =
+        'id,user_id,story_id,story_owner_uid,episode_id,episode_number,position_sec,duration_sec,completed,updated_at';
+      const sessLogCols =
+        'id,user_id,device_id,device_info,event_type,warning_count_after,banned_after,note,created_at';
+      const storyCols =
+        'id,title,title_hi,genre_id,language,creator_id,creator_name,total_plays,episode_count,visibility,is_deleted,price_override_coins';
+      const episodeCols = 'id,story_id,episode_number,title,title_hi,duration_sec,price_stars,is_deleted';
+
+      const [profileRows, sessionRows, walletRows, txRows, histRows, sessLogRows] =
+        await Promise.all([
+          fetchRestRowsEdge(
+            admin.supabaseUrl,
+            admin.serviceRoleKey,
+            `profiles?id=eq.${encUid}&select=${profileCols}&limit=1`
+          ),
+          fetchRestRowsEdge(
+            admin.supabaseUrl,
+            admin.serviceRoleKey,
+            `sessions?user_id=eq.${encUid}&select=${sessionCols}&limit=1`
+          ),
+          fetchRestRowsEdge(
+            admin.supabaseUrl,
+            admin.serviceRoleKey,
+            `wallets?user_id=eq.${encUid}&select=${walletCols}&limit=1`
+          ),
+          fetchRestRowsEdge(
+            admin.supabaseUrl,
+            admin.serviceRoleKey,
+            `transactions?user_id=eq.${encUid}&select=${txCols}&order=created_at.desc&limit=1000`
+          ),
+          fetchRestRowsEdge(
+            admin.supabaseUrl,
+            admin.serviceRoleKey,
+            `listening_history?user_id=eq.${encUid}&select=${histCols}&order=updated_at.desc&limit=1000`
+          ),
+          fetchRestRowsEdge(
+            admin.supabaseUrl,
+            admin.serviceRoleKey,
+            `session_logs?user_id=eq.${encUid}&select=${sessLogCols}&order=created_at.desc&limit=200`
+          ),
+        ]);
 
       if (profileRows.length === 0) {
         return jsonResponse({ code: 'user_not_found', error: 'User profile not found.' }, 404, cors);
       }
+
+      const transactions = txRows.map(mapTransactionRow);
+      const history = histRows.map(mapListeningHistoryRow);
+
+      const storyIdSet = new Set<string>();
+      const episodeIdSet = new Set<string>();
+      for (const tx of transactions) {
+        if (tx.storyId) storyIdSet.add(tx.storyId);
+        if (tx.episodeId) episodeIdSet.add(tx.episodeId);
+      }
+      for (const entry of history) {
+        if (entry.storyId) storyIdSet.add(entry.storyId);
+        if (entry.episodeId) episodeIdSet.add(entry.episodeId);
+      }
+
+      const buildInChunks = (ids: string[], size = 50): string[] => {
+        const encodedChunks: string[] = [];
+        for (let i = 0; i < ids.length; i += size) {
+          const slice = ids.slice(i, i + size);
+          const list = slice
+            .map((id) => `"${id.replace(/["\\]/g, '')}"`)
+            .join(',');
+          encodedChunks.push(encodeURIComponent(`(${list})`));
+        }
+        return encodedChunks;
+      };
+
+      const [storyChunks, episodeChunks] = await Promise.all([
+        Promise.all(
+          buildInChunks(Array.from(storyIdSet)).map((inExpr) =>
+            fetchRestRowsEdge(
+              admin.supabaseUrl,
+              admin.serviceRoleKey,
+              `stories?id=in.${inExpr}&select=${storyCols}`
+            )
+          )
+        ),
+        Promise.all(
+          buildInChunks(Array.from(episodeIdSet)).map((inExpr) =>
+            fetchRestRowsEdge(
+              admin.supabaseUrl,
+              admin.serviceRoleKey,
+              `episodes?id=in.${inExpr}&select=${episodeCols}`
+            )
+          )
+        ),
+      ]);
+
+      const storyRows = storyChunks.flat();
+      const episodeRows = episodeChunks.flat();
 
       const user = mapProfileRow(profileRows[0], sessionRows[0] ?? null);
       const wallet = mapWalletRow(userIdParam, walletRows[0] ?? null);
       const detail = computePerUserAnalytics({
         user,
         wallet,
-        transactions: txRows.map(mapTransactionRow),
-        history: histRows.map(mapListeningHistoryRow),
+        transactions,
+        history,
         sessions: sessLogRows.map(mapSessionLogRow) as SessionLogEntry[],
         stories: storyRows.map(mapStoryRow),
         episodes: episodeRows.map(mapEpisodeRow),

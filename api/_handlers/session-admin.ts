@@ -71,7 +71,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     }
 
     const [{ data: targetProfile, error: targetErr }, { data: settingsRow }] = await Promise.all([
-      supabase.from('profiles').select('*').eq('id', targetUid).maybeSingle(),
+      supabase
+        .from('profiles')
+        .select('id,email,phone_number,display_name,role,banned,is_disabled,warning_count,ban_reason')
+        .eq('id', targetUid)
+        .maybeSingle(),
       supabase.from('site_settings').select('branding').eq('id', 'main').maybeSingle(),
     ]);
 

@@ -88,7 +88,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
       let coinPackage = DEFAULT_COIN_PACKAGES.find((p) => p.id === packageId && p.active) ?? null;
       const { data: pkgRow } = await supabase
         .from('coin_packages')
-        .select('*')
+        .select('id,name,name_hi,coins,bonus_coins,price_inr,active,sort_order,created_at,updated_at')
         .eq('id', packageId)
         .maybeSingle();
 

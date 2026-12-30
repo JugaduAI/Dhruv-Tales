@@ -1,4 +1,5 @@
 import { getSupabaseAccessToken } from '../../lib/supabase';
+import { recordApiRequestMetric } from '../diagnostics/perfDiagnostics';
 
 /**
  * Portable API URL resolver & authenticated fetch client for Dhruv Tales:
@@ -174,23 +175,79 @@ export async function getSupabaseAuthHeaders(
   return headers;
 }
 
+export const DEFAULT_API_READ_TIMEOUT_MS = 15_000;
+
+export interface FetchApiJsonInit extends RequestInit {
+  /** Optional abort timeout in ms. Defaults to 15s for GET/HEAD reads; disabled by default for mutations. */
+  timeoutMs?: number;
+}
+
+function nowPerfMs(): number {
+  if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
+    return performance.now();
+  }
+  return Date.now();
+}
+
 /**
  * Shared JSON fetch wrapper that automatically injects Supabase Bearer JWT and X-Session-Id,
+ * applies bounded timeouts on read requests, records sanitized session-local latency metrics,
  * triggers global single-device/ban interceptors, and distinguishes unreachable hosts from live API errors.
  */
 export async function fetchApiJson<T = Record<string, unknown>>(
   path: string,
-  init: RequestInit = {}
+  init: FetchApiJsonInit = {}
 ): Promise<ApiJsonResult<T>> {
   const targetUrl = resolveApiUrl(path);
+  const method = (init.method || 'GET').toUpperCase();
+  const isRead = method === 'GET' || method === 'HEAD';
+  const effectiveTimeoutMs =
+    typeof init.timeoutMs === 'number'
+      ? init.timeoutMs
+      : isRead
+        ? DEFAULT_API_READ_TIMEOUT_MS
+        : 0;
+
+  const { timeoutMs: _ignoredTimeout, signal: callerSignal, ...fetchRest } = init;
+  let controller: AbortController | null = null;
+  let timeoutId: ReturnType<typeof setTimeout> | null = null;
+  let timedOut = false;
+
+  const startMs = nowPerfMs();
+
+  if (effectiveTimeoutMs > 0 && typeof AbortController !== 'undefined') {
+    controller = new AbortController();
+    if (callerSignal) {
+      if (callerSignal.aborted) {
+        controller.abort();
+      } else {
+        callerSignal.addEventListener('abort', () => controller?.abort(), { once: true });
+      }
+    }
+    timeoutId = setTimeout(() => {
+      timedOut = true;
+      controller?.abort();
+    }, effectiveTimeoutMs);
+  }
+
   try {
-    const headers = await getSupabaseAuthHeaders(init.headers);
+    const headers = await getSupabaseAuthHeaders(fetchRest.headers);
     const response = await fetch(targetUrl, {
-      ...init,
+      ...fetchRest,
       headers,
+      signal: controller ? controller.signal : callerSignal,
     });
+    const elapsedMs = nowPerfMs() - startMs;
     const contentType = response.headers.get('content-type') ?? '';
     if (!contentType.includes('application/json')) {
+      recordApiRequestMetric({
+        path,
+        method,
+        status: response.status,
+        ok: false,
+        durationMs: elapsedMs,
+        unreachable: true,
+      });
       return {
         ok: false,
         status: response.status,
@@ -208,6 +265,14 @@ export async function fetchApiJson<T = Record<string, unknown>>(
         : undefined;
 
     if (response.status === 503 && code === 'server_not_configured') {
+      recordApiRequestMetric({
+        path,
+        method,
+        status: response.status,
+        ok: false,
+        durationMs: elapsedMs,
+        unreachable: true,
+      });
       return {
         ok: false,
         status: response.status,
@@ -222,6 +287,14 @@ export async function fetchApiJson<T = Record<string, unknown>>(
     }
 
     if (isApiRouteUnavailableResponse(response.status, parsed)) {
+      recordApiRequestMetric({
+        path,
+        method,
+        status: response.status,
+        ok: false,
+        durationMs: elapsedMs,
+        unreachable: true,
+      });
       return {
         ok: false,
         status: response.status,
@@ -232,6 +305,14 @@ export async function fetchApiJson<T = Record<string, unknown>>(
         error,
       };
     }
+
+    recordApiRequestMetric({
+      path,
+      method,
+      status: response.status,
+      ok: response.ok,
+      durationMs: elapsedMs,
+    });
 
     // Global single-device & ban interceptors
     if (response.status === 401 && code === 'SESSION_REPLACED') {
@@ -256,13 +337,28 @@ export async function fetchApiJson<T = Record<string, unknown>>(
       error,
     };
   } catch {
+    const elapsedMs = nowPerfMs() - startMs;
+    recordApiRequestMetric({
+      path,
+      method,
+      status: 0,
+      ok: false,
+      durationMs: elapsedMs,
+      timedOut,
+      unreachable: true,
+    });
     return {
       ok: false,
       status: 0,
       unreachable: true,
       serverNotConfigured: false,
       data: null,
+      ...(timedOut ? { code: 'request_timeout', error: 'Request timed out. Please retry.' } : {}),
     };
+  } finally {
+    if (timeoutId !== null) {
+      clearTimeout(timeoutId);
+    }
   }
 }
 
