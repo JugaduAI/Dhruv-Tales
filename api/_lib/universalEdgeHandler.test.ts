@@ -246,10 +246,15 @@ test('edge /api/verify-payment credits Stars via Supabase credit_stars RPC and b
           id: orderId,
           amount: 4900,
           currency: 'INR',
-          notes: { packageId: 'pkg-starter-50' },
+          status:'paid', amount_paid:4900,
+          notes: { packageId: 'pkg-starter-50', buyerUid:'11111111-1111-1111-1111-111111111111', stars:'50' },
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
+    }
+    if (url === 'https://api.razorpay.com/v1/payments/' + paymentId) {
+      return Response.json({id:paymentId,order_id:orderId,status:'captured',captured:true,
+        currency:'INR',amount:4900,amount_refunded:0,refund_status:null});
     }
     if (url === 'https://demo.supabase.co/rest/v1/rpc/credit_stars') {
       rpcCalled = true;

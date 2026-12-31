@@ -1,3 +1,4 @@
+import {matchingPurchase} from '../payments/confirmation';
 import type { User } from '@supabase/supabase-js';
 import { createEmptyWallet } from '../../../api/_lib/coinEngine';
 import { isSupabaseConfigured, supabase } from '../../lib/supabase';
@@ -403,13 +404,11 @@ export async function purchaseCoinPackageWithRazorpay(
     if (checkout.paymentId) {
       try {
         const refreshed = await fetchWalletBundle(user);
-        const safePaymentId = checkout.paymentId.replace(/[^a-zA-Z0-9_-]/g, '');
-        const matchingTx = refreshed.transactions.find(
-          (tx) =>
-            tx.id === `rzp_${safePaymentId}` ||
-            (typeof tx.note === 'string' && tx.note.includes(checkout.paymentId!))
+        const paymentId = checkout.paymentId;
+        const matchingTx = refreshed.transactions.find(tx =>
+          matchingPurchase(tx, user.id, paymentId, coinPackage.coins + coinPackage.bonusCoins)
         );
-        if (matchingTx) {
+        if (matchingTx && refreshed.wallet.uid === user.id) {
           return {
             ok: true,
             mode: refreshed.mode,
@@ -472,6 +471,7 @@ export async function unlockEpisodeWithCoinsApi(
     ok?: boolean;
     error?: string;
     code?: string;
+    unlocked?: boolean;
     alreadyUnlocked?: boolean;
     freeEpisode?: boolean;
     requiredCoins?: number;
@@ -508,7 +508,7 @@ export async function unlockEpisodeWithCoinsApi(
     };
   }
 
-  if (!res.ok) {
+  if (!res.ok || res.data?.unlocked !== true || (!res.data.freeEpisode && res.data.unlock?.episodeId !== episode.id)) {
     return {
       ok: false,
       mode: 'server',

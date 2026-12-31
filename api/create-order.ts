@@ -1,3 +1,4 @@
+import {requireAuth, sendAuthErrorResponse} from './_lib/auth.js';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { applyCorsHeaders } from './_lib/cors.js';
 import { isValidId, mapCoinPackageRow, type DbRow } from './_lib/dbMappers.js';
@@ -74,6 +75,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
       if (!receipt) {
         receipt = `star_${pkg.id}_${String(Date.now()).slice(-6)}`;
       }
+      const buyer = await requireAuth(req, {skipSessionCheck:true});
+      notes.buyerUid = buyer.uid;
+      notes.stars = String(pkg.coins + pkg.bonusCoins);
       notes.packageId = pkg.id;
       notes.packageName = pkg.name;
     }
@@ -90,6 +94,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
 
     res.status(200).json(order);
   } catch (err) {
+    if (sendAuthErrorResponse(res, err)) return;
     if (err instanceof RazorpayApiError) {
       res.status(err.status).json({ code: err.code, error: err.message });
       return;

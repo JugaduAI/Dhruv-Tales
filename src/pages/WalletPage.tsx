@@ -158,7 +158,9 @@ export const WalletPage: React.FC = () => {
       setSelectedPkg(null);
     } catch (err) {
       if (err instanceof RazorpayCheckoutCancelledError) {
-        setPurchaseError('Payment cancelled. No amount was charged.');
+        setPurchaseError(lang === 'hi'
+          ? 'चेकआउट बंद हुआ। दोबारा भुगतान से पहले अपना वॉलेट और बैंक रिकॉर्ड जाँचें।'
+          : 'Checkout closed. Check your wallet and bank activity before paying again.');
       } else {
         setPurchaseError(err instanceof Error ? err.message : t('wallet.purchaseError'));
       }

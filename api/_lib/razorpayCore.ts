@@ -307,71 +307,51 @@ export async function verifyRazorpayPaymentSignature(
   };
 }
 
-/**
- * Cross-checks the Razorpay Order record against the selected Star package price/ID
- * to prevent client-side packageId swapping after checkout.
- * Only rejects when Razorpay explicitly returns a mismatched packageId or lower amount.
- */
+// A signed checkout callback alone does not confirm capture or identify the wallet.
 export async function verifyRazorpayOrderMatchesPackage(
   params: {
-    orderId: string;
-    expectedAmountPaise: number;
-    expectedPackageId: string;
+    orderId:string; paymentId:string; expectedAmountPaise:number;
+    expectedPackageId:string; expectedUid:string; expectedStars:number;
   },
-  env: RazorpayEnv,
-  fetchImpl: typeof fetch = fetch
-): Promise<void> {
-  const orderId = params.orderId.trim();
-  if (!/^[a-zA-Z0-9_-]{6,80}$/.test(orderId)) {
-    throw new RazorpayApiError('invalid_signature', 400, 'Invalid Razorpay order ID format.');
-  }
-
+  env:RazorpayEnv,
+  fetchImpl:typeof fetch = fetch
+):Promise<void> {
+  const {orderId,paymentId,expectedAmountPaise:amount} = params;
+  const pending = () => new RazorpayApiError('razorpay_api_error',503,
+    'Payment confirmation pending. Check your wallet before paying again.');
+  const mismatch = () => new RazorpayApiError('invalid_signature',400,
+    'Payment details do not match this account or Star package.');
+  if (![orderId,paymentId].every(id => /^[a-zA-Z0-9_-]{6,80}$/.test(id)) ||
+      !Number.isSafeInteger(amount) || amount <= 0 || !params.expectedUid ||
+      !Number.isSafeInteger(params.expectedStars) || params.expectedStars <= 0) throw mismatch();
   const creds = await resolveRazorpayCredentials(env);
-  if (!creds) return;
-
-  let response: Response;
-  try {
-    const basicAuth = btoa(`${creds.keyId}:${creds.keySecret}`);
-    response = await fetchImpl(`${RAZORPAY_ORDERS_ENDPOINT}/${encodeURIComponent(orderId)}`, {
-      method: 'GET',
-      headers: {
-        Authorization: `Basic ${basicAuth}`,
-        Accept: 'application/json',
-      },
-    });
-  } catch {
-    return;
-  }
-
-  if (!response.ok) return;
-
-  let data: Record<string, unknown> = {};
-  try {
-    data = (await response.json()) as Record<string, unknown>;
-  } catch {
-    return;
-  }
-
-  const notes =
-    data.notes && typeof data.notes === 'object' ? (data.notes as Record<string, unknown>) : null;
-  const orderPackageId =
-    notes && typeof notes.packageId === 'string' ? notes.packageId.trim() : '';
-
-  if (orderPackageId && orderPackageId !== params.expectedPackageId) {
-    throw new RazorpayApiError(
-      'invalid_signature',
-      400,
-      'Payment order does not match the requested Star package.'
-    );
-  }
-
-  if (typeof data.amount === 'number' && Number.isFinite(data.amount)) {
-    if (data.amount < params.expectedAmountPaise) {
-      throw new RazorpayApiError(
-        'invalid_amount',
-        400,
-        'Paid order amount is lower than the selected Star package price.'
-      );
+  if (!creds) throw pending();
+  async function lookup(path:string) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    try {
+      const response = await fetchImpl('https://api.razorpay.com/v1/' + path, {
+        method:'GET', redirect:'error', signal:controller.signal,
+        headers:{Authorization:'Basic ' + btoa(creds!.keyId + ':' + creds!.keySecret), Accept:'application/json'},
+      });
+      if (!response.ok) throw pending();
+      const result = await response.json();
+      if (!result || typeof result !== 'object' || Array.isArray(result)) throw pending();
+      return result as Record<string,unknown>;
+    } catch {
+      throw pending();
+    } finally {
+      clearTimeout(timer);
     }
   }
+  const order = await lookup('orders/' + orderId);
+  const notes = order.notes as Record<string,unknown> | undefined;
+  if (order.id !== orderId || order.currency !== 'INR' || order.amount !== amount ||
+      notes?.packageId !== params.expectedPackageId || notes?.buyerUid !== params.expectedUid ||
+      notes?.stars !== String(params.expectedStars)) throw mismatch();
+  if (order.status !== 'paid' || order.amount_paid !== amount) throw pending();
+  const payment = await lookup('payments/' + paymentId);
+  if (payment.id !== paymentId || payment.order_id !== orderId || payment.currency !== 'INR' ||
+      payment.amount !== amount || payment.amount_refunded !== 0 || payment.refund_status !== null) throw mismatch();
+  if (payment.status !== 'captured' || payment.captured !== true) throw pending();
 }

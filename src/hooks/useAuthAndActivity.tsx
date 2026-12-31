@@ -1536,6 +1536,10 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
         name: profile?.displayName,
         email: profile?.email ?? authUser?.email ?? undefined,
       });
+      if (!authUser || authUserRef.current?.id !== authUser.id ||
+          (result.wallet && result.wallet.uid !== authUser.id)) {
+        throw new Error('Account changed. Check the original wallet before paying again.');
+      }
       if (result.cancelled) {
         throw new RazorpayCheckoutCancelledError();
       }
@@ -1585,6 +1589,11 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
     async (episode: Episode, story?: Story | null) => {
       const effectivePrice = resolveEffectiveEpisodePrice(episode, story);
       const result = await unlockEpisodeWithCoinsApi(authUser, episode, story);
+      if (authUserRef.current?.id !== authUser?.id ||
+          (result.wallet && result.wallet.uid !== authUser?.id) ||
+          (result.unlock && result.unlock.uid !== authUser?.id)) {
+        return { unlocked:false, effectivePrice, error:'Account changed. Refresh your wallet.' };
+      }
       if (result.ok) {
         if (result.wallet) {
           setWallet(result.wallet);

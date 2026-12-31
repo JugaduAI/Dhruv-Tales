@@ -1,3 +1,4 @@
+import {confirmedCredit, validUnlockResult} from './starResults.js';
 import type {
   AnalyticsDateRangePreset,
   AnalyticsTimeGranularity,
@@ -759,6 +760,10 @@ async function handleCreateOrder(
       if (!receipt) {
         receipt = `star_${pkg.id}_${String(Date.now()).slice(-6)}`;
       }
+      const buyer = await verifySupabaseJwtEdge(request.headers.get('authorization'), env, {requireServiceRole:true});
+      if (!buyer.ok) return jsonResponse({code:buyer.code,error:buyer.message},buyer.status,cors);
+      notes.buyerUid = buyer.uid;
+      notes.stars = String(pkg.coins + pkg.bonusCoins);
       notes.packageId = pkg.id;
       notes.packageName = pkg.name;
     }
@@ -888,6 +893,9 @@ async function handleVerifyPayment(
           orderId: verification.order_id,
           expectedAmountPaise: Math.round(coinPackage.priceInr * 100),
           expectedPackageId: coinPackage.id,
+          expectedUid: authCheck.uid,
+          paymentId: verification.payment_id,
+          expectedStars: coinPackage.coins + coinPackage.bonusCoins,
         },
         env
       );
@@ -915,7 +923,7 @@ async function handleVerifyPayment(
         rpcPayload = null;
       }
 
-      if (!rpcResp.ok || !rpcPayload || typeof rpcPayload !== 'object' || !rpcPayload.wallet) {
+      if (!rpcResp.ok || !rpcPayload || typeof rpcPayload !== 'object' || !confirmedCredit(rpcPayload, authCheck.uid, totalStars, verification.payment_id)) {
         const rawErr =
           (rpcPayload && typeof rpcPayload.message === 'string' && rpcPayload.message) ||
           (rpcPayload && typeof rpcPayload.error === 'string' && rpcPayload.error) ||
@@ -1316,6 +1324,9 @@ async function handleCoinsUnlockEdge(
       );
     }
 
+    if (!validUnlockResult(result, authCheck.uid, episodeId)) {
+      throw new Error('Unconfirmed unlock result');
+    }
     const status = String(result.status ?? '');
     if (status === 'episode_not_found') {
       return jsonResponse({ code: 'episode_not_found', error: 'Episode not found.' }, 404, cors);

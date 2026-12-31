@@ -1,3 +1,4 @@
+import {validUnlockResult} from '../_lib/starResults.js';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { requireAuth, sendAuthErrorResponse } from '../_lib/auth.js';
 import { applyCorsHeaders } from '../_lib/cors.js';
@@ -46,6 +47,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     }
 
     const result = rpcResult as Record<string, unknown>;
+    if (!validUnlockResult(result, uid, episodeId)) {
+      throw new Error('Unconfirmed unlock result');
+    }
     const status = String(result.status ?? '');
 
     if (status === 'episode_not_found') {
@@ -88,6 +92,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
         code: 'insufficient_balance',
         error: String(result.error ?? 'Insufficient Star balance to unlock this episode.'),
         effectivePrice: result.effectivePrice,
+        requiredCoins: result.effectivePrice,
         currentBalance: result.currentBalance,
         shortfall: result.shortfall,
       });

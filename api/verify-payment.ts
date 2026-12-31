@@ -1,3 +1,4 @@
+import {confirmedCredit} from './_lib/starResults.js';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { AuthError, requireAuth } from './_lib/auth.js';
 import { applyCorsHeaders } from './_lib/cors.js';
@@ -114,6 +115,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
           orderId: verification.order_id,
           expectedAmountPaise: Math.round(coinPackage.priceInr * 100),
           expectedPackageId: coinPackage.id,
+          expectedUid: uid,
+          paymentId: verification.payment_id,
+          expectedStars: coinPackage.coins + coinPackage.bonusCoins,
         },
         process.env
       );
@@ -128,7 +132,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
         p_note: `Razorpay payment ${verification.payment_id}: ${coinPackage.name}`,
       });
 
-      if (rpcError || !rpcResult || typeof rpcResult !== 'object') {
+      if (rpcError || !rpcResult || !confirmedCredit(rpcResult, uid, totalStars, verification.payment_id)) {
         const rawErr = rpcError?.message || 'credit_stars RPC returned an unexpected result.';
         const missingFn =
           rawErr.toLowerCase().includes('could not find the function') ||
@@ -191,6 +195,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     if (err instanceof RazorpayApiError) {
       res.status(err.status).json({
         verified: false,
+        credited: false,
         code: err.code,
         error: err.message,
       });

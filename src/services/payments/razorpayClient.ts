@@ -1,3 +1,4 @@
+import {confirmWithRetry} from './confirmation';
 import type { User } from '@supabase/supabase-js';
 import type { CoinPackage, CoinTransaction, CoinWallet } from '../../types';
 import { fetchApiJson } from '../api/apiClient';
@@ -203,6 +204,9 @@ export async function runRazorpayCheckout(
     (typeof orderRes.data.key_id === 'string' && orderRes.data.key_id.trim()) ||
     (viteEnv?.VITE_RAZORPAY_KEY_ID ?? '').trim();
 
+  if (orderRes.data.amount !== amountPaise || orderRes.data.currency !== 'INR') {
+    return { ok:false, error:'Star package details changed. Refresh the wallet before checkout.' };
+  }
   if (!orderId || !publicKeyId) {
     return { ok: false, error: 'Server returned an incomplete payment order response.' };
   }
@@ -286,7 +290,7 @@ export async function runRazorpayCheckout(
     };
   }
 
-  const verifyRes = await fetchApiJson<{
+  const confirm = () => fetchApiJson<{
     verified?: boolean;
     credited?: boolean;
     alreadyProcessed?: boolean;
@@ -298,6 +302,7 @@ export async function runRazorpayCheckout(
     receipt?: CoinCheckoutReceipt;
     error?: string;
   }>('/api/verify-payment', {
+    timeoutMs: 22000,
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -308,14 +313,14 @@ export async function runRazorpayCheckout(
     }),
   });
 
+  const verifyRes = await confirmWithRetry(confirm);
   if (verifyRes.unreachable) {
     return {
       ok: false,
       orderId: paymentPayload.razorpay_order_id,
       paymentId: paymentPayload.razorpay_payment_id,
       error:
-        verifyRes.error ||
-        `Could not reach payment verification server. Please contact support with payment ID ${paymentPayload.razorpay_payment_id}.`,
+         `Confirmation pending. Do not pay again. Contact support with payment ID ${paymentPayload.razorpay_payment_id}.`,
     };
   }
 
@@ -324,15 +329,18 @@ export async function runRazorpayCheckout(
     !verifyRes.data ||
     verifyRes.data.verified !== true ||
     verifyRes.data.credited !== true ||
-    !verifyRes.data.wallet
+    !user || verifyRes.data.wallet?.uid !== user.id ||
+    verifyRes.data.payment_id !== paymentPayload.razorpay_payment_id ||
+    verifyRes.data.order_id !== paymentPayload.razorpay_order_id
   ) {
     return {
       ok: false,
       orderId: paymentPayload.razorpay_order_id,
       paymentId: paymentPayload.razorpay_payment_id,
       error:
-        verifyRes.error ||
-        (verifyRes.data?.verified === true
+        verifyRes.status === 408 || verifyRes.status >= 500
+          ? `Confirmation pending. Check your wallet before paying again. Support ID: ${paymentPayload.razorpay_payment_id}.`
+          : (verifyRes.data?.verified === true
           ? `Payment ${paymentPayload.razorpay_payment_id} was verified, but the server did not credit Stars to your wallet. Please contact support with payment ID ${paymentPayload.razorpay_payment_id}.`
           : `Payment verification failed. If money was deducted, contact support with payment ID ${paymentPayload.razorpay_payment_id}.`),
     };
