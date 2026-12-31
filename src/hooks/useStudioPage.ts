@@ -16,14 +16,27 @@ export function useStudioPage<T>(key: string, load: () => Promise<T>) {
   return result?.key === key ? result : {data:undefined,failed:false};
 }
 
-export function useStudioSearch(scope:string) {
-  const [text,setText] = useState('');
-  const [query,setQuery] = useState('');
-  const [page,setPage] = useState(0);
-  useEffect(() => { setPage(0); setQuery(''); setText(''); }, [scope]);
+export function useStudioSearch(scope: string) {
+  const [activeScope, setScope] = useState(scope);
+  const [text, setText] = useState('');
+  const [query, setQuery] = useState('');
+  const [page, setPage] = useState(0);
+
+  // Reset during render so no effect can commit the previous filters under a new owner/story.
+  if (scope !== activeScope) {
+    setScope(scope);
+    setText('');
+    setQuery('');
+    setPage(0);
+  }
+
   useEffect(() => {
-    const timer = setTimeout(() => { setQuery(text.trim()); setPage(0); }, 320);
+    if (text.trim() === query) return;
+    const timer = setTimeout(() => {
+      setQuery(text.trim());
+      setPage(0);
+    }, 320);
     return () => clearTimeout(timer);
-  }, [text]);
-  return {text,setText,query,page,setPage};
+  }, [scope, text, query]);
+  return {text, setText, query, page, setPage};
 }
