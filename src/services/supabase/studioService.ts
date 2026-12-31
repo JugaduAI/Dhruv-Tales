@@ -1,3 +1,4 @@
+import { PAGE_SIZE, pageBounds, titleFilter, studioRead, parseAnalytics } from '../studio/studioPages';
 import { isSupabaseConfigured, supabase } from '../../lib/supabase';
 import type {
   ContentLanguage,
@@ -6,7 +7,6 @@ import type {
   CreatorRequest,
   Episode,
   EpisodeChoicePoint,
-  ListeningHistoryEntry,
   MediaRef,
   Story,
   StoryFormat,
@@ -36,8 +36,8 @@ import {
 } from './catalogService';
 import {
   mapCreatorRequestRow,
+  mapCreatorRow,
   mapEpisodeRow,
-  mapListeningHistoryRow,
   mapStoryRow,
   type DbRow,
 } from './mappers';
@@ -45,9 +45,6 @@ import {
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CREATOR_REQUEST_COLUMNS =
   'id,user_id,user_email,user_name,studio_name,handle,language,pitch,sample_link,status,review_note,reviewed_by_uid,created_at,updated_at';
-const STUDIO_HISTORY_COLUMNS =
-  'id,user_id,story_id,story_owner_uid,episode_id,episode_number,position_sec,duration_sec,completed,updated_at';
-
 function escapePostgrestIlikeValue(raw: string): string {
   return raw
     .replace(/[%_,()*\\]/g, ' ')
@@ -217,17 +214,6 @@ export async function fetchCreatorOwnStories(ownerUid: string): Promise<Story[]>
   return (data ?? []).map((row) => mapStoryRow(row as DbRow));
 }
 
-export interface StudioWorkspaceData {
-  stories: Story[];
-  episodes: Episode[];
-  history: ListeningHistoryEntry[];
-  truncated: {
-    stories: boolean;
-    episodes: boolean;
-    history: boolean;
-  };
-}
-
 export const STUDIO_STORIES_LIMIT = 500;
 export const STUDIO_EPISODES_LIMIT = 2000;
 export const STUDIO_HISTORY_LIMIT = 500;
@@ -339,107 +325,40 @@ export async function fetchCreatorStudioSummary(
   );
 }
 
-export async function fetchStudioWorkspaceData(
-  ownerUid: string,
-  isAdmin: boolean
-): Promise<StudioWorkspaceData> {
-  if (!ownerUid || !isSupabaseConfigured) {
-    return {
-      stories: [],
-      episodes: [],
-      history: [],
-      truncated: { stories: false, episodes: false, history: false },
-    };
-  }
-
-  const storiesQuery = isAdmin
-    ? supabase
-        .from('stories')
-        .select(STORY_COLUMNS)
-        .eq('is_deleted', false)
-        .order('updated_at', { ascending: false })
-        .limit(STUDIO_STORIES_LIMIT)
-    : supabase
-        .from('stories')
-        .select(STORY_COLUMNS)
-        .eq('creator_owner_uid', ownerUid)
-        .eq('is_deleted', false)
-        .order('updated_at', { ascending: false })
-        .limit(STUDIO_STORIES_LIMIT);
-
-  const episodesPromise = runWithEpisodeColumnsFallback((cols) =>
-    isAdmin
-      ? supabase
-          .from('episodes')
-          .select(cols)
-          .eq('is_deleted', false)
-          .order('episode_number', { ascending: true })
-          .limit(STUDIO_EPISODES_LIMIT)
-      : supabase
-          .from('episodes')
-          .select(cols)
-          .eq('creator_owner_uid', ownerUid)
-          .eq('is_deleted', false)
-          .order('episode_number', { ascending: true })
-          .limit(STUDIO_EPISODES_LIMIT)
-  );
-
-  const historyQuery = isAdmin
-    ? supabase
-        .from('listening_history')
-        .select(STUDIO_HISTORY_COLUMNS)
-        .order('updated_at', { ascending: false })
-        .limit(STUDIO_HISTORY_LIMIT)
-    : supabase
-        .from('listening_history')
-        .select(STUDIO_HISTORY_COLUMNS)
-        .eq('story_owner_uid', ownerUid)
-        .order('updated_at', { ascending: false })
-        .limit(STUDIO_HISTORY_LIMIT);
-
-  const [storiesRes, episodesRes, historyRes] = await Promise.all([
-    storiesQuery,
-    episodesPromise,
-    historyQuery,
-  ]);
-
-  if (storiesRes.error) {
-    throw new Error(storiesRes.error.message);
-  }
-  if (episodesRes.error) {
-    throw new Error(episodesRes.error.message);
-  }
-
-  const storiesRows = storiesRes.data ?? [];
-  const episodesRows = Array.isArray(episodesRes.data) ? episodesRes.data : [];
-  const historyRows = historyRes.error ? [] : (historyRes.data ?? []);
-
-  return {
-    stories: storiesRows.map((row) => mapStoryRow(row as DbRow)),
-    episodes: episodesRows.map((row) => mapEpisodeRow(row as DbRow)),
-    history: historyRows.map((row) => mapListeningHistoryRow(row as DbRow)),
-    truncated: {
-      stories: storiesRows.length >= STUDIO_STORIES_LIMIT,
-      episodes: episodesRows.length >= STUDIO_EPISODES_LIMIT,
-      history: !historyRes.error && historyRows.length >= STUDIO_HISTORY_LIMIT,
-    },
-  };
+export async function studioStories(uid: string, role: string, owner: string, creator: string, page: number, term: string) {
+  requireConfigured();
+  return studioRead(uid, ['stories', role, owner, creator, page, term], async () => {
+    let q = supabase.from('stories').select(STORY_COLUMNS).eq('is_deleted', false).not('id','like','demo-%');
+    if (owner) q = q.eq('creator_owner_uid',owner);
+    else if (creator) q = q.eq('creator_id',creator);
+    const filter = titleFilter(term);
+    if (filter) q = q.or(filter);
+    const {data,error} = await q.order('updated_at',{ascending:false}).order('id').range(...pageBounds(page));
+    if (error || !data) throw new Error('Stories unavailable');
+    return {items:data.slice(0,PAGE_SIZE).map(row=>mapStoryRow(row as DbRow)),more:data.length>PAGE_SIZE};
+  });
 }
 
-export async function fetchCreatorAnalyticsHistory(
-  ownerUid: string
-): Promise<ListeningHistoryEntry[]> {
-  if (!ownerUid || !isSupabaseConfigured) return [];
-  const { data, error } = await supabase
-    .from('listening_history')
-    .select(STUDIO_HISTORY_COLUMNS)
-    .eq('story_owner_uid', ownerUid)
-    .order('updated_at', { ascending: false })
-    .limit(500);
-  if (error) {
-    return [];
-  }
-  return (data ?? []).map((row) => mapListeningHistoryRow(row as DbRow));
+export async function studioEpisodePage(storyId: string, owner: string, page: number, term: string) {
+  requireConfigured();
+  const result = await runWithEpisodeColumnsFallback(cols => {
+    let q = supabase.from('episodes').select(cols).eq('story_id',storyId).eq('is_deleted',false).not('id','like','demo-%');
+    if (owner) q = q.eq('creator_owner_uid',owner);
+    const filter = titleFilter(term,true);
+    if (filter) q = q.or(filter);
+    return q.order('episode_number').order('id').range(...pageBounds(page));
+  });
+  if (result.error || !Array.isArray(result.data)) throw new Error('Episodes unavailable');
+  return {items:result.data.slice(0,PAGE_SIZE).map(row=>mapEpisodeRow(row as DbRow)),more:result.data.length>PAGE_SIZE};
+}
+
+export function studioAnalyticsPage(uid:string, role:string, story:Story, page:number) {
+  requireConfigured();
+  return studioRead(uid,['analytics',role,story.creatorOwnerUid,story.id,page],async()=>{
+    const {data,error}=await supabase.rpc('get_creator_story_analytics_v5',{p_story_id:story.id,p_page:page});
+    if(error) throw new Error('Analytics unavailable');
+    return parseAnalytics(data,story.id,story.creatorOwnerUid || '',page);
+  });
 }
 
 export interface StudioStoryFormInput {
@@ -851,4 +770,15 @@ export async function deleteCreatorEpisodeFromFirestore(
     .eq('id', storyId);
   invalidatePlaybackUrlCache(episodeId);
   invalidateCatalogCaches(storyId);
+}
+
+export function directoryPage(uid:string, role:string, page:number) {
+  requireConfigured();
+  return studioRead(uid,['directory',role,page],async()=>{
+    const {data,error}=await supabase.rpc('get_studio_directory_v5',{p_page:page});
+    if(error || !data || !Number.isSafeInteger(data.total) || !Array.isArray(data.items) ||
+      data.items.length>PAGE_SIZE) throw new Error('Directory unavailable');
+    const items = (data.items as DbRow[]).map(row=>({...mapCreatorRow(row),episodeTotal:Number(row.episodes_count)}));
+    return {items,total:Number(data.total),more:(page+1)*PAGE_SIZE<data.total};
+  });
 }

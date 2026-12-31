@@ -1,3 +1,5 @@
+import { useStudioPage, useStudioSearch } from '../hooks/useStudioPage';
+import { editSet, invalidateStudio, nextNumber, PAGE_SIZE, studioRead } from '../services/studio/studioPages';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
@@ -57,15 +59,11 @@ import {
   deleteCreatorEpisodeFromFirestore,
   deleteCreatorStoryFromFirestore,
   fetchCreatorStudioSummary,
-  fetchStudioWorkspaceData,
+  directoryPage, studioStories, studioAnalyticsPage, studioEpisodePage,
   invalidateCreatorStudioSummaryCache,
   persistReorderedEpisodesToFirestore,
   saveCreatorEpisodeToFirestore,
   saveCreatorStoryToFirestore,
-  STUDIO_EPISODES_LIMIT,
-  STUDIO_HISTORY_LIMIT,
-  STUDIO_STORIES_LIMIT,
-  type CreatorStudioSummary,
 } from '../services/supabase/studioService';
 import {
   formatRealDuration,
@@ -80,8 +78,7 @@ import {
   type VideoAspectFormat,
 } from '../services/media/portraitVideo';
 import {
-  computeCreatorStats,
-  computeStoryAnalytics,
+
   reorderEpisodeList,
   validateChoicePoint,
 } from '../services/studio/studioAnalytics';
@@ -96,7 +93,6 @@ import type {
   Episode,
   EpisodeChoicePoint,
   InteractiveChoiceOption,
-  ListeningHistoryEntry,
   MediaRef,
   Story,
   StoryFormat,
@@ -169,13 +165,19 @@ interface EpisodeFormState {
 }
 
 export const CreatorStudioPage: React.FC = () => {
+  const {profile,siteSettings} = useAppData();
+  const tier = resolveUserRoleTier(profile,siteSettings.branding.roleDirectory);
+  if (!profile || profile.banned || profile.isDisabled || !getRoleDefinition(tier).canAccessStudio) return null;
+  return <StudioWorkspace key={JSON.stringify([profile.uid,tier])}/>;
+};
+
+const StudioWorkspace: React.FC = () => {
   const { lang, t } = useLanguage();
   const { playEpisode, syncEpisodeMediaUpdate } = useAudioPlayer();
   const {
     profile,
     categories,
     creators,
-    history: localHistory,
     siteSettings,
     refreshCatalog,
   } = useAppData();
@@ -187,18 +189,26 @@ export const CreatorStudioPage: React.FC = () => {
   const isOwnerStudioView = getRoleDefinition(actorTier).isOwnerStudioView;
 
   const [activeTab, setActiveTab] = useState<StudioTab>('stories');
-  const [ownStories, setOwnStories] = useState<Story[]>([]);
-  const [studioEpisodes, setStudioEpisodes] = useState<Episode[]>([]);
-  const [analyticsHistory, setAnalyticsHistory] = useState<ListeningHistoryEntry[]>([]);
-  const [studioSummary, setStudioSummary] = useState<CreatorStudioSummary | null>(null);
-  const [studioSummaryUnavailable, setStudioSummaryUnavailable] = useState(false);
-  const [studioTruncated, setStudioTruncated] = useState({
-    stories: false,
-    episodes: false,
-    history: false,
-  });
-  const [loadingStudio, setLoadingStudio] = useState(true);
-  const [selectedCreatorId, setSelectedCreatorId] = useState<string | null>(null);
+  const [chosenCreator, chooseCreator] = useState<Creator|null>(null);
+  const [revision, refreshPages] = useState(0);
+  const uid = profile?.uid || '';
+  const selectedCreatorId = chosenCreator?.id ?? null;
+  const owner = isOwnerStudioView ? chosenCreator?.ownerUid || '' : uid;
+  const scope = JSON.stringify([uid,actorTier,owner,selectedCreatorId]);
+  const storiesNav = useStudioSearch(scope);
+  const {page,query} = storiesNav;
+  const directoryMode = isOwnerStudioView && !chosenCreator;
+  const directory = useStudioPage(directoryMode ? JSON.stringify([scope,page,revision]) : '',
+    () => directoryPage(uid,actorTier,page));
+  const storyPage = useStudioPage(!directoryMode ? JSON.stringify([scope,page,query,revision]) : '',
+    () => studioStories(uid,actorTier,owner,selectedCreatorId || '',page,query));
+  const studioCreators = directory.data?.items ?? [];
+  const directoryTotal = directory.data?.total ?? '—';
+  const ownStories = useMemo(() => storyPage.data?.items ?? [], [storyPage.data]);
+  const listing = directoryMode ? directory : storyPage;
+  const loadingStudio = !listing.data && !listing.failed;
+  const [editEpisodes,setEditEpisodes] = useState<Episode[]>([]);
+  const [editorStoryId,setEditorStoryId] = useState('');
   const [selectedStoryId, setSelectedStoryId] = useState<string>('');
   const [ownerProfilesById, setOwnerProfilesById] = useState<
     Record<
@@ -289,8 +299,8 @@ export const CreatorStudioPage: React.FC = () => {
     setStudioPreviewLoading(true);
     const provider = getMediaProvider(videoRef.provider);
     const previewEpisodeContext =
-      episodeForm?.id && selectedStoryId
-        ? studioEpisodes.find((ep) => ep.id === episodeForm.id)
+      episodeForm?.id && editorStoryId
+        ? editEpisodes.find((ep) => ep.id === episodeForm.id)
         : undefined;
     void provider
       .getPlaybackUrl(videoRef, profile, previewEpisodeContext)
@@ -318,57 +328,41 @@ export const CreatorStudioPage: React.FC = () => {
     episodeForm?.videoMediaRef,
     episodeForm?.id,
     videoProbe.resolvedUrl,
-    selectedStoryId,
-    studioEpisodes,
+    editorStoryId,
+    editEpisodes,
     profile,
   ]);
 
   const loadStudioData = useCallback(async () => {
-    if (!profile) return;
-    setLoadingStudio(true);
-    try {
-      const workspace = await fetchStudioWorkspaceData(
-        profile.uid,
-        profile.role === 'admin'
-      );
-      const realStories = workspace.stories
-        .filter((s) => !s.id.startsWith('demo-'))
-        .sort(
-          (a, b) =>
-            Date.parse(b.updatedAt || b.publishedAt) - Date.parse(a.updatedAt || a.publishedAt)
-        );
-      const realStoryIds = new Set(realStories.map((s) => s.id));
-      const realEpisodes = workspace.episodes.filter(
-        (ep) => !ep.id.startsWith('demo-') && realStoryIds.has(ep.storyId)
-      );
-      setOwnStories(realStories);
-      setStudioEpisodes(realEpisodes);
-      setAnalyticsHistory(workspace.history);
-      setStudioTruncated(workspace.truncated);
-      setSelectedStoryId((prev) =>
-        prev && realStoryIds.has(prev) ? prev : realStories[0]?.id ?? ''
-      );
-    } catch (err) {
-      setBanner({
-        type: 'error',
-        text: getSafeErrorMessage(err, 'Unable to load Creator Studio data.'),
-      });
-    } finally {
-      setLoadingStudio(false);
-    }
-  }, [profile]);
-
+    invalidateStudio(uid);
+    invalidateCreatorStudioSummaryCache(uid);
+    refreshPages(n => n+1);
+  }, [uid]);
   useEffect(() => {
-    void loadStudioData();
-  }, [loadStudioData]);
+    const refresh = () => {
+      if (!document.hidden && activeTab === 'analytics' && !busy && !episodeModalOpen && !storyModalOpen) void loadStudioData();
+    };
+    window.addEventListener('focus',refresh);
+    return () => window.removeEventListener('focus',refresh);
+  }, [activeTab,busy,episodeModalOpen,storyModalOpen,loadStudioData]);
+  useEffect(() => {
+    return () => {
+      invalidateStudio(uid);
+      invalidateCreatorStudioSummaryCache(uid);
+    };
+  }, [uid,loadStudioData]);
 
   // Load owner display name, email, and contact metadata for Chief / Co-Chief creator cards
   useEffect(() => {
-    if (!isOwnerStudioView || !isSupabaseConfigured) return;
+    setOwnerProfilesById({});
+    if (!directoryMode || !directory.data || !isSupabaseConfigured) return;
+    const ids = directory.data.items.map(c=>c.ownerUid).filter(Boolean);
+    if (!ids.length) return;
     let active = true;
     void supabase
       .from('profiles')
       .select('id, display_name, email, phone_number, user_code')
+      .in('id',ids)
       .then(({ data }) => {
         if (!active || !Array.isArray(data)) return;
         const map: Record<
@@ -390,7 +384,7 @@ export const CreatorStudioPage: React.FC = () => {
     return () => {
       active = false;
     };
-  }, [isOwnerStudioView, creators.length]);
+  }, [directoryMode,directory.data]);
 
   useEffect(() => {
     if (!storyModalOpen && !episodeModalOpen && !deleteStoryTarget) return;
@@ -432,36 +426,7 @@ export const CreatorStudioPage: React.FC = () => {
     };
   }, [creators, profile, ownStories.length]);
 
-  // All creators visible in Owner Studio view (including any creator IDs referenced by loaded stories)
-  const studioCreators = useMemo<Creator[]>(() => {
-    if (!isOwnerStudioView) return [myCreatorProfile];
-    const map = new Map<string, Creator>();
-    for (const c of creators) {
-      map.set(c.id, c);
-    }
-    for (const s of ownStories) {
-      if (s.creatorId && !map.has(s.creatorId)) {
-        const ownerMeta = s.creatorOwnerUid ? ownerProfilesById[s.creatorOwnerUid] : undefined;
-        map.set(s.creatorId, {
-          id: s.creatorId,
-          ownerUid: s.creatorOwnerUid ?? '',
-          name: ownerMeta?.displayName || s.creatorName || 'Creator Studio',
-          handle: `@${(s.creatorName || 'studio').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 20) || 'studio'}`,
-          language: s.language,
-          followersCount: 0,
-          storiesCount: 0,
-          verified: false,
-        });
-      }
-    }
-    return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name));
-  }, [isOwnerStudioView, myCreatorProfile, creators, ownStories, ownerProfilesById]);
-
-  const activeCreator = useMemo<Creator | null>(() => {
-    if (!isOwnerStudioView) return myCreatorProfile;
-    if (!selectedCreatorId) return null;
-    return studioCreators.find((c) => c.id === selectedCreatorId) ?? null;
-  }, [isOwnerStudioView, myCreatorProfile, selectedCreatorId, studioCreators]);
+  const activeCreator = isOwnerStudioView ? chosenCreator : myCreatorProfile;
 
   const effectiveCreatorForMutations = activeCreator ?? myCreatorProfile;
 
@@ -475,130 +440,62 @@ export const CreatorStudioPage: React.FC = () => {
     );
   }, [isOwnerStudioView, ownStories, activeCreator]);
 
-  const visibleStoryIds = useMemo(
-    () => new Set(visibleStories.map((s) => s.id)),
-    [visibleStories]
-  );
-  const ownStoryIds = useMemo(() => new Set(ownStories.map((s) => s.id)), [ownStories]);
-
-  const visibleEpisodes = useMemo(
-    () =>
-      studioEpisodes
-        .filter((e) => visibleStoryIds.has(e.storyId))
-        .sort((a, b) => a.episodeNumber - b.episodeNumber),
-    [studioEpisodes, visibleStoryIds]
-  );
-
-  const ownEpisodes = useMemo(
-    () =>
-      studioEpisodes
-        .filter((e) => ownStoryIds.has(e.storyId))
-        .sort((a, b) => a.episodeNumber - b.episodeNumber),
-    [studioEpisodes, ownStoryIds]
-  );
-
-  const loadStudioSummary = useCallback(
-    async (forceRefresh = false) => {
-      if (!profile?.uid) {
-        setStudioSummary(null);
-        setStudioSummaryUnavailable(false);
-        return;
-      }
-      // Owner Level 1 => platform summary (null); Owner Level 2 => selected creator; Creator => own uid
-      if (isOwnerStudioView && activeCreator && !activeCreator.ownerUid) {
-        setStudioSummary(null);
-        setStudioSummaryUnavailable(false);
-        return;
-      }
-      const targetOwnerUid = isOwnerStudioView
-        ? activeCreator?.ownerUid || null
-        : profile.uid;
-      try {
-        if (forceRefresh) {
-          invalidateCreatorStudioSummaryCache(profile.uid);
-        }
-        const summary = await fetchCreatorStudioSummary(targetOwnerUid, profile.uid, {
-          forceRefresh,
-        });
-        setStudioSummary(summary);
-        setStudioSummaryUnavailable(summary === null);
-      } catch {
-        setStudioSummary(null);
-        setStudioSummaryUnavailable(true);
-      }
-    },
-    [profile?.uid, isOwnerStudioView, activeCreator]
-  );
-
-  useEffect(() => {
-    void loadStudioSummary(false);
-  }, [loadStudioSummary]);
-
-  const stats = useMemo(() => {
-    if (isOwnerStudioView && !activeCreator) {
-      return computeCreatorStats(ownStories, ownEpisodes, 0);
-    }
-    return computeCreatorStats(
-      visibleStories,
-      visibleEpisodes,
-      effectiveCreatorForMutations.followersCount
-    );
-  }, [
-    isOwnerStudioView,
-    activeCreator,
-    ownStories,
-    ownEpisodes,
-    visibleStories,
-    visibleEpisodes,
-    effectiveCreatorForMutations.followersCount,
-  ]);
-
-  const displayStats = useMemo(() => {
-    if (!studioSummary) {
-      return stats;
-    }
-    return {
-      ...stats,
-      totalStories: studioSummary.totalStories,
-      publishedStories: studioSummary.publishedStories,
-      draftStories: studioSummary.draftStories,
-      totalEpisodes: studioSummary.totalEpisodes,
-      totalPlays: studioSummary.totalPlays,
-    };
-  }, [stats, studioSummary]);
+  const summaryResult = useStudioPage(JSON.stringify([scope,revision]), () =>
+    isOwnerStudioView && activeCreator && !owner ? Promise.resolve(null) :
+      fetchCreatorStudioSummary(owner || null,uid));
+  const studioSummary = summaryResult.data;
+  const displayStats = studioSummary && {...studioSummary, followers:effectiveCreatorForMutations.followersCount};
 
   const selectedStory = useMemo(
     () => visibleStories.find((s) => s.id === selectedStoryId) ?? visibleStories[0] ?? null,
     [visibleStories, selectedStoryId]
   );
 
-  const selectedStoryEpisodes = useMemo(
-    () =>
-      selectedStory
-        ? studioEpisodes
-            .filter((e) => e.storyId === selectedStory.id)
-            .sort((a, b) => a.episodeNumber - b.episodeNumber)
-        : [],
-    [studioEpisodes, selectedStory]
-  );
+  const storyKey = JSON.stringify([scope,selectedStory?.id]);
+  const epNav = useStudioSearch(storyKey);
+  const [chart,setChart] = useState({key:'',page:0});
+  const chartPage = chart.key === storyKey ? chart.page : 0;
+  const setChartPage = (page:number) => setChart({key:storyKey,page});
+  const storyRef = useRef(storyKey);
+  storyRef.current = storyKey;
 
-  // Merge Firestore creator analytics with local session history (deduped by id) so newly played episodes reflect immediately
-  const combinedHistory = useMemo(() => {
-    const map = new Map<string, ListeningHistoryEntry>();
-    for (const h of analyticsHistory) map.set(h.id, h);
-    for (const h of localHistory) {
-      if (ownStoryIds.has(h.storyId) && !map.has(h.id)) {
-        map.set(h.id, h);
-      }
-    }
-    return Array.from(map.values());
-  }, [analyticsHistory, localHistory, ownStoryIds]);
-
-  const storyAnalytics = useMemo(() => {
-    if (!selectedStory) return null;
-    return computeStoryAnalytics(selectedStory.id, selectedStoryEpisodes, combinedHistory);
-  }, [selectedStory, selectedStoryEpisodes, combinedHistory]);
-
+  useEffect(() => { if (!episodeModalOpen) setEditEpisodes([]); }, [episodeModalOpen]);
+  const episodeOwner = isOwnerStudioView ? '' : uid;
+  const fullEpisodes = (id:string) => editSet(n => studioEpisodePage(id,episodeOwner,n,''));
+  const episodePage = useStudioPage(selectedStory && (activeTab==='episodes'||activeTab==='trailer')
+    ? JSON.stringify([storyKey,activeTab,epNav.page,epNav.query,revision]) : '', async () => {
+      const id = selectedStory!.id;
+      if (activeTab==='trailer') return {items:await fullEpisodes(id),more:false};
+      return studioRead(uid,['episodes',storyKey,epNav.page,epNav.query],
+        () => studioEpisodePage(id,episodeOwner,epNav.page,epNav.query));
+    });
+  const selectedStoryEpisodes = episodePage.data?.items ?? [];
+  const analytics = useStudioPage(activeTab==='analytics' && selectedStory
+    ? JSON.stringify([storyKey,chartPage,revision]) : '',
+    () => studioAnalyticsPage(uid,actorTier,selectedStory!,chartPage));
+  const storyAnalytics = analytics.data;
+  // Re-entering a story must revalidate permissions, even within the page cache TTL.
+  useEffect(() => {
+    if (activeTab !== 'analytics') return;
+    return () => invalidateStudio(uid);
+  }, [activeTab,storyKey,uid]);
+  const prepareEditor = async (ep?: Episode) => {
+    if (!selectedStory || busy) return;
+    setBusy(true);
+    try {
+      const all = await fullEpisodes(selectedStory.id);
+      if (storyKey !== storyRef.current) return;
+      setEditorStoryId(selectedStory.id);
+      setEditEpisodes(all);
+      if (ep) {
+        const latest = all.find(e => e.id === ep.id);
+        if (!latest) throw new Error('Episode unavailable');
+        openEditEpisode(latest);
+      } else openCreateEpisode(nextNumber(all));
+    } catch {
+      setBanner({type:'error',text:lang==='hi'?'एपिसोड फिर से लोड करें।':'Refresh the episode list and retry.'});
+    } finally { setBusy(false); }
+  };
   // --- Story CRUD Handlers ---
   const openCreateStory = () => {
     setBanner(null);
@@ -660,9 +557,11 @@ export const CreatorStudioPage: React.FC = () => {
         effectiveCreatorForMutations
       );
       setStoryModalOpen(false);
+      storiesNav.setText('');
+      storiesNav.setPage(0);
       setSelectedStoryId(saved.id);
       await refreshCatalog();
-      await Promise.all([loadStudioData(), loadStudioSummary(true)]);
+      await loadStudioData();
       setBanner({
         type: 'success',
         text: storyForm.id
@@ -684,13 +583,13 @@ export const CreatorStudioPage: React.FC = () => {
     setBusy(true);
     setBanner(null);
     try {
-      const epIds = studioEpisodes
+      const epIds = (await fullEpisodes(deleteStoryTarget.id))
         .filter((e) => e.storyId === deleteStoryTarget.id)
         .map((e) => e.id);
       await deleteCreatorStoryFromFirestore(deleteStoryTarget.id, epIds);
       setDeleteStoryTarget(null);
       await refreshCatalog();
-      await Promise.all([loadStudioData(), loadStudioSummary(true)]);
+      await loadStudioData();
       setBanner({
         type: 'success',
         text: `Deleted "${deleteStoryTarget.title}" and ${epIds.length} episodes.`,
@@ -706,7 +605,7 @@ export const CreatorStudioPage: React.FC = () => {
   };
 
   // --- Episode CRUD & Reorder Handlers ---
-  const openCreateEpisode = () => {
+  const openCreateEpisode = (nextNum:number) => {
     if (!selectedStory) return;
     setBanner(null);
     audioProbeSeqRef.current += 1;
@@ -718,7 +617,7 @@ export const CreatorStudioPage: React.FC = () => {
     setEpisodeModalError(null);
     setAudioProbe({ status: 'idle' });
     setVideoProbe({ status: 'idle' });
-    const nextNum = selectedStoryEpisodes.length + 1;
+
     setEpisodeForm({
       episodeNumber: nextNum,
       title: '',
@@ -851,6 +750,10 @@ export const CreatorStudioPage: React.FC = () => {
   const handleSaveEpisode = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!profile || !selectedStory || !episodeForm) return;
+    if (selectedStory.id !== editorStoryId) {
+      setEpisodeModalError(lang==='hi'?'कहानी बदल गई है। एडिटर फिर खोलें।':'Story changed. Reopen the editor.');
+      return;
+    }
     if (episodeForm.title.trim().length < 2) {
       setBanner({ type: 'error', text: 'Episode title is required.' });
       return;
@@ -923,7 +826,7 @@ export const CreatorStudioPage: React.FC = () => {
           labelHi: opt.labelHi.trim() || opt.labelEn.trim(),
         })),
       };
-      const validIds = new Set(selectedStoryEpisodes.map((ep) => ep.id));
+      const validIds = new Set(editEpisodes.map((ep) => ep.id));
       const validationErr = validateChoicePoint(choicePointPayload, validIds, episodeForm.id);
       if (validationErr) {
         setBanner({ type: 'error', text: validationErr });
@@ -936,13 +839,16 @@ export const CreatorStudioPage: React.FC = () => {
     setEpisodeSaveConflict(null);
     setEpisodeModalError(null);
     try {
-      const otherEpisodes = selectedStoryEpisodes.filter((ep) => ep.id !== episodeForm.id);
+      const otherEpisodes = editEpisodes.filter((ep) => ep.id !== episodeForm.id);
+      if (otherEpisodes.some(e=>e.episodeNumber === episodeForm.episodeNumber)) {
+        throw new Error('Episode number already exists.');
+      }
       const totalAfter = otherEpisodes.length + 1;
       const anyVideo = Boolean(resolvedVideoRef) || otherEpisodes.some((ep) => Boolean(ep.videoMediaRef));
       const anyChoice = Boolean(choicePointPayload) || otherEpisodes.some((ep) => Boolean(ep.choicePoint));
 
       const existingEp = episodeForm.id
-        ? selectedStoryEpisodes.find((ep) => ep.id === episodeForm.id) ?? null
+        ? editEpisodes.find((ep) => ep.id === episodeForm.id) ?? null
         : null;
       const mode: 'create' | 'update' = episodeForm.id ? 'update' : 'create';
       const targetEpisodeId =
@@ -1159,7 +1065,7 @@ export const CreatorStudioPage: React.FC = () => {
       syncEpisodeMediaUpdate(finalSavedEp);
       setEpisodeModalOpen(false);
       await refreshCatalog();
-      await Promise.all([loadStudioData(), loadStudioSummary(true)]);
+      await loadStudioData();
       setBanner({
         type: 'success',
         text: `Saved Episode ${episodeForm.episodeNumber} ("${episodeForm.title}").`,
@@ -1193,6 +1099,7 @@ export const CreatorStudioPage: React.FC = () => {
         setEpisodeModalError('Could not load the latest episode record. It may have been deleted.');
         return;
       }
+      setEditEpisodes(await fullEpisodes(latest.storyId));
       openEditEpisode(latest);
       setEpisodeSaveConflict(null);
       setBanner({
@@ -1207,11 +1114,15 @@ export const CreatorStudioPage: React.FC = () => {
   };
 
   const handleReorderEpisode = async (episodeId: string, direction: 'up' | 'down') => {
-    const reordered = reorderEpisodeList(selectedStoryEpisodes, episodeId, direction);
+    if (!selectedStory) return;
     setBusy(true);
     setBanner(null);
     try {
-      await persistReorderedEpisodesToFirestore(reordered);
+      const all = await fullEpisodes(selectedStory.id);
+      const reordered = reorderEpisodeList(all, episodeId, direction);
+      const original = new Map(all.map(ep=>[ep.id,ep.episodeNumber]));
+      await persistReorderedEpisodesToFirestore(reordered.filter(ep=>original.get(ep.id)!==ep.episodeNumber));
+      await loadStudioData();
       await refreshCatalog();
       setBanner({ type: 'success', text: 'Episode order updated.' });
     } catch (err) {
@@ -1229,7 +1140,7 @@ export const CreatorStudioPage: React.FC = () => {
     setBusy(true);
     setBanner(null);
     try {
-      const remaining = selectedStoryEpisodes
+      const remaining = (await fullEpisodes(selectedStory.id))
         .filter((e) => e.id !== ep.id)
         .map((e, i) => ({ ...e, episodeNumber: i + 1 }));
       await deleteCreatorEpisodeFromFirestore(
@@ -1239,7 +1150,7 @@ export const CreatorStudioPage: React.FC = () => {
         profile?.uid
       );
       await refreshCatalog();
-      await Promise.all([loadStudioData(), loadStudioSummary(true)]);
+      await loadStudioData();
       setBanner({
         type: 'success',
         text: `Episode ${ep.episodeNumber} removed from your studio and sent to Admin review (_dot).`,
@@ -1254,11 +1165,24 @@ export const CreatorStudioPage: React.FC = () => {
     }
   };
 
-  const maxEpisodePlays = useMemo(() => {
-    if (!storyAnalytics || storyAnalytics.episodes.length === 0) return 1;
-    return Math.max(1, ...storyAnalytics.episodes.map((e) => e.plays));
-  }, [storyAnalytics]);
-
+  const maxEpisodePlays = Math.max(1,storyAnalytics?.maxPlays ?? 0);
+  const navigation = (n:number, more:boolean, move:(value:number)=>void, label:string,
+    search?:ReturnType<typeof useStudioSearch>) => (
+    <div className="flex flex-wrap gap-2 items-center text-xs text-[#E5A93C]">
+      {search && <input type="search" aria-label={label} placeholder={label} value={search.text}
+        onChange={e=>search.setText(e.target.value)} maxLength={100}
+        className="rounded-xl bg-[#141418] border border-white/10 px-3 h-11 text-white w-full sm:w-72"/>}
+      {(n>0 || more) && <>
+        <button type="button" className="p-3 disabled:opacity-40" disabled={!n||busy} onClick={()=>move(n-1)}>← {lang==='hi'?'पिछला':'Previous'}</button>
+        <span>{lang==='hi'?'पृष्ठ':'Page'} {n+1}</span>
+        <button type="button" className="p-3 disabled:opacity-40" disabled={!more||busy} onClick={()=>move(n+1)}>{lang==='hi'?'अगला':'Next'} →</button>
+      </>}
+    </div>
+  );
+  const retryPanel = <button type="button" className="p-3 text-amber-300" onClick={()=>void loadStudioData()}>
+    {lang==='hi'?'डेटा उपलब्ध नहीं है। पुनः प्रयास करें':'Data unavailable. Retry'}
+  </button>;
+  const loadingPanel = <p role="status" className="text-sm text-[#A39E93]">{lang==='hi'?'लोड हो रहा है…':'Loading…'}</p>;
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 sm:py-10 space-y-8">
       {/* Studio Header */}
@@ -1315,7 +1239,7 @@ export const CreatorStudioPage: React.FC = () => {
           <button
             type="button"
             onClick={() => {
-              setSelectedCreatorId(null);
+              chooseCreator(null);
               setSelectedStoryId('');
               setActiveTab('stories');
             }}
@@ -1370,7 +1294,7 @@ export const CreatorStudioPage: React.FC = () => {
         </div>
       )}
 
-      {/* 4 KPI Stat Cards */}
+      {displayStats && (
       <section className="grid grid-cols-2 lg:grid-cols-4 gap-4 tabular-nums">
         {isOwnerStudioView && !activeCreator ? (
           <div className="rounded-2xl bg-[#141418] border border-white/[0.08] p-5 space-y-2">
@@ -1379,7 +1303,7 @@ export const CreatorStudioPage: React.FC = () => {
               <Users className="w-4 h-4 text-[#E5A93C]" aria-hidden="true" />
             </div>
             <p className="font-display text-3xl font-semibold text-[#F5F3EE]">
-              {studioCreators.length}
+              {directoryTotal}
             </p>
             <p className="text-[11px] text-[#8A857B]">
               {lang === 'hi' ? 'कहानियाँ देखने के लिए चुनें' : 'Select a creator to open'}
@@ -1468,19 +1392,13 @@ export const CreatorStudioPage: React.FC = () => {
         </div>
       </section>
 
-      {(studioTruncated.stories || studioTruncated.episodes || studioTruncated.history) && (
-        <div
-          role="status"
-          className="rounded-xl bg-amber-500/10 border border-amber-400/25 px-4 py-2.5 text-xs text-amber-200 flex flex-wrap items-center gap-2"
-        >
-          <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-          <span>
-            {lang === 'hi'
-              ? 'सूची प्रदर्शन सीमा पर है; ऊपर के आँकड़े पूर्ण डेटाबेस सारांश दिखाते हैं।'
-              : `Workspace lists are capped at ${STUDIO_STORIES_LIMIT} stories / ${STUDIO_EPISODES_LIMIT} episodes / ${STUDIO_HISTORY_LIMIT} history rows. Top-level counts reflect the live database summary${studioSummaryUnavailable ? ' (summary RPC unavailable — showing loaded-list totals).' : '.'}`}
-          </span>
-        </div>
       )}
+      {!studioSummary && <p role="status" className="text-xs text-amber-300">
+        {lang==='hi'?'सारांश अभी उपलब्ध नहीं है।':'Summary currently unavailable.'}
+      </p>}
+      {activeTab!=='media' && navigation(page,!!listing.data?.more,storiesNav.setPage,
+        lang==='hi'?'कहानी खोजें':'Search stories',directoryMode ? undefined : storiesNav)}
+      {listing.failed ? retryPanel : loadingStudio && loadingPanel}
 
       {/* OWNER STUDIO LEVEL 1: CREATORS DIRECTORY */}
       {isOwnerStudioView && !activeCreator && (
@@ -1490,8 +1408,8 @@ export const CreatorStudioPage: React.FC = () => {
               {lang === 'hi' ? 'क्रिएटर्स' : 'Creators'}
             </h2>
             <span className="text-xs text-[#8A857B] tabular-nums">
-              {studioCreators.length}{' '}
-              {studioCreators.length === 1
+              {directoryTotal}{' '}
+              {directoryTotal === 1
                 ? lang === 'hi'
                   ? 'क्रिएटर'
                   : 'Creator'
@@ -1501,7 +1419,7 @@ export const CreatorStudioPage: React.FC = () => {
             </span>
           </div>
 
-          {studioCreators.length === 0 ? (
+          {!directory.data ? null : studioCreators.length === 0 ? (
             <div className="rounded-2xl bg-[#141418] border border-white/[0.08] p-10 text-center space-y-2">
               <h3 className="font-display text-lg font-semibold text-[#F5F3EE]">
                 {lang === 'hi' ? 'अभी कोई क्रिएटर नहीं मिला' : 'No creators found yet'}
@@ -1515,13 +1433,7 @@ export const CreatorStudioPage: React.FC = () => {
           ) : (
             <div className="space-y-3">
               {studioCreators.map((creator) => {
-                const cStories = ownStories.filter(
-                  (s) =>
-                    s.creatorId === creator.id ||
-                    (creator.ownerUid && s.creatorOwnerUid === creator.ownerUid)
-                );
-                const cStoryIds = new Set(cStories.map((s) => s.id));
-                const cEpisodesCount = ownEpisodes.filter((e) => cStoryIds.has(e.storyId)).length;
+                const cEpisodesCount = creator.episodeTotal;
                 const ownerMeta = creator.ownerUid
                   ? ownerProfilesById[creator.ownerUid]
                   : undefined;
@@ -1538,8 +1450,8 @@ export const CreatorStudioPage: React.FC = () => {
                     type="button"
                     data-testid={`owner-studio-creator-${creator.id}`}
                     onClick={() => {
-                      setSelectedCreatorId(creator.id);
-                      setSelectedStoryId(cStories[0]?.id ?? '');
+                      chooseCreator(creator);
+                      setSelectedStoryId('');
                       setActiveTab('stories');
                     }}
                     className="w-full text-left rounded-2xl bg-[#141418] border border-white/[0.08] hover:border-[#E5A93C]/45 p-5 transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-4 group"
@@ -1567,10 +1479,10 @@ export const CreatorStudioPage: React.FC = () => {
                       <div className="flex items-center gap-4 text-xs tabular-nums">
                         <div>
                           <p className="text-[#F5F3EE] font-semibold text-base">
-                            {cStories.length}
+                            {creator.storiesCount}
                           </p>
                           <p className="text-[#8A857B] text-[11px]">
-                            {cStories.length === 1
+                            {creator.storiesCount === 1
                               ? lang === 'hi'
                                 ? 'कहानी'
                                 : 'Story'
@@ -1652,7 +1564,7 @@ export const CreatorStudioPage: React.FC = () => {
       {/* TAB 1: STORIES */}
       {activeTab === 'stories' && (
         <section className="space-y-4">
-          {visibleStories.length === 0 ? (
+          {!storyPage.data ? null : visibleStories.length === 0 ? (
             <div className="rounded-2xl bg-[#141418] border border-white/[0.08] p-10 text-center space-y-3">
               <h2 className="font-display text-xl font-semibold text-[#F5F3EE]">
                 {t('studio.noStoriesTitle')}
@@ -1670,7 +1582,7 @@ export const CreatorStudioPage: React.FC = () => {
           ) : (
             <div className="space-y-3">
               {visibleStories.map((story) => {
-                const epsCount = studioEpisodes.filter((e) => e.storyId === story.id).length;
+                const epsCount = story.episodeCount;
                 const genre = categories.find((c) => c.id === story.genreId);
                 return (
                   <div
@@ -1775,11 +1687,12 @@ export const CreatorStudioPage: React.FC = () => {
       )}
 
       {/* TAB 2: TRAILER / PREVIEW (BEFORE EPISODE UPLOAD) */}
-      {activeTab === 'trailer' && (
+      {activeTab === 'trailer' && selectedStory && !episodePage.data && (episodePage.failed ? retryPanel : loadingPanel)}
+      {activeTab === 'trailer' && (!selectedStory || episodePage.data) && (
         <StoryTrailerSection
           stories={visibleStories}
           selectedStory={selectedStory}
-          episodes={studioEpisodes}
+          episodes={selectedStoryEpisodes}
           onSelectStory={(storyId) => setSelectedStoryId(storyId)}
           onJumpToEpisodes={() => setActiveTab('episodes')}
           onStatusMessage={(msg) => setBanner(msg)}
@@ -1853,8 +1766,8 @@ export const CreatorStudioPage: React.FC = () => {
               <button
                 type="button"
                 data-testid="studio-add-episode-btn"
-                disabled={!selectedStory}
-                onClick={openCreateEpisode}
+                disabled={!selectedStory || busy || !episodePage.data}
+                onClick={()=>void prepareEditor()}
                 className="min-h-[44px] px-5 rounded-xl bg-[#E5A93C] text-[#0B0B0E] text-xs font-semibold hover:bg-[#F3C669] disabled:opacity-40 inline-flex items-center gap-2 whitespace-nowrap"
               >
                 <Plus className="w-4 h-4" aria-hidden="true" />
@@ -1863,9 +1776,11 @@ export const CreatorStudioPage: React.FC = () => {
             </div>
           </div>
 
-          {selectedStory && selectedStoryEpisodes.length === 0 && (
+          {selectedStory && navigation(epNav.page,!!episodePage.data?.more,epNav.setPage,lang==='hi'?'एपिसोड खोजें':'Search episodes',epNav)}
+          {selectedStory && !episodePage.data && (episodePage.failed ? retryPanel : loadingPanel)}
+          {selectedStory && episodePage.data && selectedStoryEpisodes.length === 0 && (
             <div className="rounded-2xl bg-[#141418] border border-white/[0.08] p-8 text-center text-sm text-[#A39E93]">
-              No episodes yet for &ldquo;{selectedStory.title}&rdquo;. Add Episode 1 to attach audio, video, and interactive branches.
+              {lang==='hi'?'इस पृष्ठ पर कोई एपिसोड नहीं है।':'No episodes on this page.'}
             </div>
           )}
 
@@ -1929,7 +1844,7 @@ export const CreatorStudioPage: React.FC = () => {
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
                     <button
                       type="button"
-                      disabled={busy || idx === 0}
+                      disabled={busy || (!epNav.query && !epNav.page && idx === 0)}
                       onClick={() => void handleReorderEpisode(ep.id, 'up')}
                       aria-label={t('studio.moveUp')}
                       title={t('studio.moveUp')}
@@ -1939,7 +1854,7 @@ export const CreatorStudioPage: React.FC = () => {
                     </button>
                     <button
                       type="button"
-                      disabled={busy || idx === selectedStoryEpisodes.length - 1}
+                      disabled={busy || (!epNav.query && !episodePage.data?.more && idx === selectedStoryEpisodes.length - 1)}
                       onClick={() => void handleReorderEpisode(ep.id, 'down')}
                       aria-label={t('studio.moveDown')}
                       title={t('studio.moveDown')}
@@ -1960,7 +1875,7 @@ export const CreatorStudioPage: React.FC = () => {
                     )}
                     <button
                       type="button"
-                      onClick={() => openEditEpisode(ep)}
+                      onClick={() => void prepareEditor(ep)}
                       className={`min-h-[40px] px-3.5 rounded-xl border text-xs font-medium inline-flex items-center gap-1.5 ${
                         hasAnyUnavailableEpisodeMedia(ep)
                           ? 'bg-amber-500/15 border-amber-400/40 text-amber-200 hover:bg-amber-500/25'
@@ -1992,9 +1907,9 @@ export const CreatorStudioPage: React.FC = () => {
         <CreatorMediaManager
           adminMode={isOwnerStudioView}
           ownerUidFilter={isOwnerStudioView ? activeCreator?.ownerUid : undefined}
-          onVersionRestored={(res) => {
+          onVersionRestored={async (res) => {
             if (res.episodeId && (res.category === 'audio' || res.category === 'video')) {
-              const targetEp = studioEpisodes.find((ep) => ep.id === res.episodeId);
+              const targetEp = await fetchEpisodeById(res.episodeId,{forceRefresh:true}).catch(()=>null);
               if (targetEp) {
                 const updatedEp = applyEpisodeMediaVersionUpdate(targetEp, {
                   category: res.category,
@@ -2005,7 +1920,7 @@ export const CreatorStudioPage: React.FC = () => {
                   audioMediaRevision: res.audioMediaRevision,
                   videoMediaRevision: res.videoMediaRevision,
                 });
-                setStudioEpisodes((prev) =>
+                setEditEpisodes((prev) =>
                   prev.map((ep) => (ep.id === updatedEp.id ? updatedEp : ep))
                 );
                 syncEpisodeMediaUpdate(updatedEp);
@@ -2074,11 +1989,20 @@ export const CreatorStudioPage: React.FC = () => {
             </div>
           )}
 
+          {!selectedStory && storyPage.data && <p>{lang==='hi'?'इस पृष्ठ पर कोई कहानी नहीं है।':'No stories on this page.'}</p>}
+          {selectedStory && !storyAnalytics && (analytics.failed ? retryPanel : loadingPanel)}
+          {storyAnalytics && (
+            <div className="space-y-2 text-xs text-[#A39E93]">
+              {navigation(chartPage,(chartPage+1)*PAGE_SIZE<storyAnalytics.totalEpisodes,setChartPage,'')}
+              <p>{lang==='hi'?'हर श्रोता का प्रति एपिसोड नवीनतम रिकॉर्ड। रीप्ले अलग से नहीं गिने जाते।':'Latest record per listener and episode. Replays are not counted separately.'}</p>
+              <p>{storyAnalytics.totalEpisodes} {lang==='hi'?'एपिसोड':'episodes'} · {storyAnalytics.uniqueListeners} {lang==='hi'?'अलग श्रोता':'unique listeners'} · {storyAnalytics.incomplete} {lang==='hi'?'अधूरे':'incomplete'} · {lang==='hi'?'औसत प्रगति':'Average progress'} {storyAnalytics.avgProgressPct === null ? '—' : storyAnalytics.avgProgressPct+'%'}</p>
+            </div>
+          )}
           {storyAnalytics && (
             <>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 tabular-nums">
                 <div className="rounded-2xl bg-[#141418] border border-white/[0.08] p-5 space-y-1">
-                  <p className="text-xs text-[#A39E93]">{t('studio.trackedPlays')}</p>
+                  <p className="text-xs text-[#A39E93]">{lang==='hi'?'सुनने के रिकॉर्ड':'Listening records'}</p>
                   <p className="font-display text-3xl font-semibold text-[#F5F3EE]">
                     {storyAnalytics.totalTrackedPlays}
                   </p>
@@ -2105,7 +2029,7 @@ export const CreatorStudioPage: React.FC = () => {
                   <div className="flex items-center gap-4 text-[11px] text-[#A39E93]">
                     <span className="inline-flex items-center gap-1.5">
                       <span className="w-2.5 h-2.5 rounded-sm bg-[#E5A93C]" />
-                      {t('studio.trackedPlays')}
+                      {lang==='hi'?'सुनने के रिकॉर्ड':'Listening records'}
                     </span>
                     <span className="inline-flex items-center gap-1.5">
                       <span className="w-2.5 h-2.5 rounded-sm bg-emerald-400" />
@@ -2114,7 +2038,7 @@ export const CreatorStudioPage: React.FC = () => {
                   </div>
                 </div>
 
-                {storyAnalytics.totalTrackedPlays === 0 ? (
+                {storyAnalytics.totalEpisodes === 0 ? (
                   <p className="text-xs text-[#A39E93] py-6">{t('studio.noAnalyticsYet')}</p>
                 ) : (
                   <div className="space-y-3 tabular-nums">
@@ -2127,8 +2051,8 @@ export const CreatorStudioPage: React.FC = () => {
                             <span className="text-[#F5F3EE] truncate">
                               Ep {row.episodeNumber}: {lang === 'hi' ? row.titleHi : row.title}
                             </span>
-                            <span className="text-[#A39E93] whitespace-nowrap shrink-0">
-                              {row.plays} plays · {row.completionRatePct}% completed
+                            <span className="text-[#A39E93] text-right">
+                              {row.plays} {lang==='hi'?'श्रोता':'listeners'} · {row.completions} {lang==='hi'?'पूर्ण':'complete'} ({row.completionRatePct}%) · {lang==='hi'?'औसत':'Avg'} {row.avgProgressPct === null ? '—' : row.avgProgressPct+'%'}
                             </span>
                           </div>
                           <svg
@@ -2136,7 +2060,7 @@ export const CreatorStudioPage: React.FC = () => {
                             preserveAspectRatio="none"
                             className="w-full h-3 rounded-full overflow-hidden bg-[#0B0B0E]"
                             role="img"
-                            aria-label={`Episode ${row.episodeNumber}: ${row.plays} plays, ${row.completions} completions`}
+                            aria-label={`Episode ${row.episodeNumber}: ${row.plays} listeners, ${row.completions} completions`}
                           >
                             <rect x="0" y="0" width={playsPct} height="6" fill="#E5A93C" opacity="0.45" />
                             <rect x="0" y="0" width={compPct} height="6" fill="#34D399" />
@@ -3226,7 +3150,7 @@ export const CreatorStudioPage: React.FC = () => {
                             className="flex-1 h-9 px-2 rounded-lg bg-[#0B0B0E] border border-white/10 text-xs text-[#F5F3EE]"
                           >
                             <option value="">{t('studio.optionTargetEp')}...</option>
-                            {selectedStoryEpisodes
+                            {editEpisodes
                               .filter((candidate) => candidate.id !== episodeForm.id)
                               .map((candidate) => (
                                 <option key={candidate.id} value={candidate.id}>
