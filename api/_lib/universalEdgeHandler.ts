@@ -1,3 +1,4 @@
+import { paymentRecovery, recoveryRoutes } from './paymentRecovery.js';
 import {confirmedCredit, validUnlockResult} from './starResults.js';
 import type {
   AnalyticsDateRangePreset,
@@ -111,6 +112,7 @@ import { getStorageConfigSummary, type StorageEnv } from './storage/storageConfi
 export type SecretBindingValue = string | { get(): Promise<string> } | undefined;
 
 export interface UniversalEdgeEnv extends RazorpayEnv, StorageEnv {
+  RAZORPAY_WEBHOOK_SECRET?: SecretBindingValue;
   MEDIA_SIGNING_SECRET?: SecretBindingValue;
   ALLOWED_ORIGINS?: string;
   SUPABASE_URL?: SecretBindingValue;
@@ -4196,6 +4198,15 @@ export async function handleUniversalEdgeApiRequest(
     });
   }
 
+  if (recoveryRoutes.includes(path)) {
+    const cfg = await resolveEdgeSupabaseConfig(env);
+    if (path === recoveryRoutes[0]) {
+      return paymentRecovery(request, env, cfg, null, await resolveEdgeSecret(env.RAZORPAY_WEBHOOK_SECRET), cors);
+    }
+    const admin = await requireEdgeAdmin(request, env, cors);
+    if (!admin.ok) return admin.response;
+    return paymentRecovery(request, env, cfg, {uid:admin.uid}, '', cors);
+  }
   if (path === '/api/translate') {
     return handleTranslateEdge(request, env, cors);
   }

@@ -1,3 +1,4 @@
+import {PaymentRecoveryPanel} from '../components/PaymentRecoveryPanel';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   BadgeCheck,
@@ -2355,6 +2356,9 @@ export const AdminDashboardPage: React.FC = () => {
       {/* TAB 3B: COINS & ECONOMY */}
       {activeTab === 'economy' && (
         <section className="space-y-8">
+          {profile && (actorTier==='chief'||actorTier==='co_chief') && (
+            <PaymentRecoveryPanel key={profile.uid} hindi={lang==='hi'} />
+          )}
           {/* Daily Free Episode Settings */}
           <form
             onSubmit={handleSaveEconomySettings}

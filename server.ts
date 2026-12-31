@@ -1,3 +1,5 @@
+import {handleUniversalEdgeApiRequest} from './api/_lib/universalEdgeHandler';
+import {maxRecoveryBytes,recoveryRoutes} from './api/_lib/paymentRecovery';
 import dotenv from 'dotenv';
 import fs from 'node:fs';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
@@ -355,6 +357,30 @@ function serveStaticProduction(
   fs.createReadStream(targetFile).pipe(res);
 }
 
+// Preserve the exact signed bytes. Never JSON-parse or reserialize a webhook here.
+async function relayRecovery(req:IncomingMessage,res:ServerResponse,pathname:string) {
+  try {
+    const chunks:Buffer[]=[];
+    let length=0;
+    for await (const part of req) {
+      length+=part.length;
+      if(length>maxRecoveryBytes){res.writeHead(413).end();return;}
+      chunks.push(part);
+    }
+    const headers=new Headers();
+    for(const [name,value] of Object.entries(req.headers)) {
+      if(typeof value==='string') headers.set(name,value);
+    }
+    const response=await handleUniversalEdgeApiRequest(new Request('http://localhost'+pathname,{
+      method:req.method,headers,body:req.method==='POST'?new Uint8Array(Buffer.concat(chunks)):undefined
+    }),process.env);
+    if(!response){res.writeHead(404).end();return;}
+    response.headers.forEach((value,name)=>res.setHeader(name,value));
+    res.statusCode=response.status;
+    res.end(Buffer.from(await response.arrayBuffer()));
+  } catch {res.writeHead(503).end();}
+}
+
 export async function startPortableServer(options?: {
   port?: number;
   host?: string;
@@ -387,6 +413,10 @@ export async function startPortableServer(options?: {
     }
 
     const normalizedPath = parsedUrl.pathname.replace(/\/+$/, '') || '/';
+    if (recoveryRoutes.includes(normalizedPath)) {
+      void relayRecovery(req,res,normalizedPath);
+      return;
+    }
     if (normalizedPath === '/auth/callback') {
       res.statusCode = 200;
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
