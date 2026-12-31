@@ -269,6 +269,7 @@ export interface CoinWallet {
 }
 
 export interface CoinTransaction {
+  orderId?: string;
   id: string;
   uid: string;
   type: CoinTransactionType;

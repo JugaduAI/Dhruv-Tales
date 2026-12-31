@@ -24,7 +24,10 @@ export const SearchPage: React.FC = () => {
   // Local search state + 250ms debounce so typing stays crisp and avoids thrashing DB queries
   const [inputValue, setInputValue] = useState(urlQueryText);
   const [debouncedQuery, setDebouncedQuery] = useState(urlQueryText);
-  const [page, setPage] = useState(1);
+  const filterKey = JSON.stringify([debouncedQuery, selectedGenre, selectedLang, selectedCreator, sortBy]);
+  const [cursor, setCursor] = useState({filterKey, page:1});
+  const page = cursor.filterKey === filterKey ? cursor.page : 1;
+  const [retry, setRetry] = useState(0);
   const [remoteStories, setRemoteStories] = useState<Story[]>([]);
   const [remoteTotal, setRemoteTotal] = useState<number | null>(null);
   const [remoteHasMore, setRemoteHasMore] = useState(false);
@@ -67,8 +70,11 @@ export const SearchPage: React.FC = () => {
 
   // Reset pagination whenever active filters change
   useEffect(() => {
-    setPage(1);
-  }, [debouncedQuery, selectedGenre, selectedLang, selectedCreator, sortBy]);
+    setCursor({filterKey, page:1});
+    setRemoteStories([]);
+    setRemoteTotal(null);
+    setRemoteHasMore(false);
+  }, [filterKey]);
 
   // DB-backed paginated search so results include stories beyond loaded pages
   useEffect(() => {
@@ -114,12 +120,13 @@ export const SearchPage: React.FC = () => {
     return () => {
       active = false;
     };
-  }, [debouncedQuery, selectedGenre, selectedLang, selectedCreator, sortBy, page]);
+  }, [debouncedQuery, selectedGenre, selectedLang, selectedCreator, sortBy, page, retry]);
 
   const resetFilters = () => {
     setInputValue('');
     setDebouncedQuery('');
-    setPage(1);
+    setCursor({filterKey,page:1});
+    setRetry(n=>n+1);
     setSearchParams(new URLSearchParams(), { replace: true });
   };
 
@@ -151,7 +158,7 @@ export const SearchPage: React.FC = () => {
     [stories, debouncedQuery, selectedGenre, selectedLang, selectedCreator, sortBy]
   );
 
-  const usingRemote = !remoteError && remoteTotal !== null;
+  const usingRemote = remoteTotal !== null;
   const visibleResults = useMemo(
     () => (usingRemote ? remoteStories : localResults.slice(0, page * RESULTS_PAGE_SIZE)),
     [usingRemote, remoteStories, localResults, page]
@@ -206,7 +213,7 @@ export const SearchPage: React.FC = () => {
                 setDebouncedQuery('');
                 updateParam('q', '');
               }}
-              aria-label="Clear search query"
+              aria-label={lang === 'hi' ? 'खोज साफ़ करें' : 'Clear search query'}
               className="absolute right-1 top-1/2 -translate-y-1/2 min-w-[44px] min-h-[44px] rounded-lg flex items-center justify-center text-[#A39E93] hover:text-[#F5F3EE]"
             >
               <X className="w-4 h-4" />
@@ -322,7 +329,15 @@ export const SearchPage: React.FC = () => {
       {/* Results Header */}
       <div className="flex items-center justify-between gap-4 border-b border-white/[0.08] pb-3">
         <p className="text-xs text-[#A39E93] tabular-nums" aria-live="polite">
-          {catalogLoading && stories.length === 0 ? (
+          {remoteError && (
+        <div role="status" className="mb-4 rounded-xl bg-[#141418] p-4 text-sm">
+          {lang === 'hi' ? 'खोज अपडेट नहीं हुई। उपलब्ध परिणाम दिख रहे हैं।' : 'Search could not refresh. Showing available results.'}
+          <button type="button" className="ml-3 min-h-[44px] text-[#E5A93C]" onClick={()=>setRetry(n=>n+1)}>
+            {lang === 'hi' ? 'फिर कोशिश करें' : 'Retry'}
+          </button>
+        </div>
+      )}
+      {(catalogLoading && stories.length === 0) || (remoteLoading && page === 1 && !usingRemote) ? (
             <span>{t('common.loading')}</span>
           ) : (
             <>
@@ -355,7 +370,7 @@ export const SearchPage: React.FC = () => {
             </div>
           ))}
         </div>
-      ) : results.length === 0 ? (
+      ) : remoteError && results.length === 0 ? null : results.length === 0 ? (
         <div className="rounded-2xl bg-[#141418] border border-white/[0.08] p-10 text-center space-y-3">
           <h2 className="font-display text-xl font-semibold text-[#F5F3EE]">
             {t('search.emptyTitle')}
@@ -382,12 +397,14 @@ export const SearchPage: React.FC = () => {
             ))}
           </div>
 
-          {hasMoreResults && (
+          {hasMoreResults && !remoteError && (
             <div className="flex justify-center pt-2">
               <button
                 type="button"
                 data-testid="search-load-more"
-                onClick={() => setPage((prev) => prev + 1)}
+                disabled={remoteLoading}
+                aria-busy={remoteLoading}
+                onClick={() => setCursor({filterKey,page:page+1})}
                 className="min-h-[44px] px-6 rounded-xl bg-[#141418] border border-white/15 text-xs font-semibold text-[#F5F3EE] hover:border-[#E5A93C]/50 hover:text-[#F3C669] transition-colors tabular-nums"
               >
                 {lang === 'hi'

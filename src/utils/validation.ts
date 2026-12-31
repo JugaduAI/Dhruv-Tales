@@ -1,3 +1,4 @@
+import { containsDiagnostic } from '../../api/_lib/publicDiagnostics';
 /**
  * Input validation, safe URL scheme sanitization, and user-facing error redaction.
  * Ensures untrusted URLs (coverUrl, sampleLink, external media) cannot inject
@@ -149,6 +150,7 @@ export function getSafeErrorMessage(
     return 'Your session has expired. Please sign in again.';
   }
 
+  if (containsDiagnostic(trimmed)) return fallback;
   // Preserve concise, intentional application validation messages
   return trimmed.slice(0, 260);
 }

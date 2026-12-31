@@ -2,6 +2,7 @@ import {confirmWithRetry} from './confirmation';
 import type { User } from '@supabase/supabase-js';
 import type { CoinPackage, CoinTransaction, CoinWallet } from '../../types';
 import { fetchApiJson } from '../api/apiClient';
+import { removePendingPaymentRef, savePendingPaymentRef } from '../coins/walletSync';
 import type { CoinCheckoutReceipt } from './PaymentProvider';
 
 const RAZORPAY_CHECKOUT_SRC = 'https://checkout.razorpay.com/v1/checkout.js';
@@ -295,6 +296,7 @@ async function openCheckout(
           ondismiss: () => {
             if (settled) return;
             settled = true;
+            removePendingPaymentRef(user.id, { orderId });
             reject(attemptFailed ? new Error('Payment attempt failed and checkout was closed.')
               : new RazorpayCheckoutCancelledError());
           },
@@ -308,6 +310,8 @@ async function openCheckout(
         if (!settled) attemptFailed = true;
       });
 
+      // This is the last point before the checkout can outlive its opener.
+      savePendingPaymentRef({ uid: user.id, packageId: coinPackage.id, orderId, expectedStars: totalCoins });
       rzp.open();
     });
   } catch (err) {
@@ -321,6 +325,18 @@ async function openCheckout(
     };
   }
 
+  // Store ONLY non-sensitive reference metadata so reload/return can reconcile webhook credits.
+  // NEVER persist razorpay_signature, API secrets, card data, or access tokens.
+  savePendingPaymentRef({
+    uid: user.id,
+    packageId: coinPackage.id,
+    orderId: paymentPayload.razorpay_order_id,
+    paymentId: paymentPayload.razorpay_payment_id,
+    expectedStars: totalCoins,
+  });
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof Event === 'function') {
+    window.dispatchEvent(new Event('dt:verify-wallet'));
+  }
   pending.set(keyFor(user.id,coinPackage.id),paymentPayload);
   return verifyCallback(user,coinPackage,paymentPayload);
 }
@@ -384,6 +400,11 @@ async function verifyCallback(user:User,coinPackage:CoinPackage,paymentPayload:R
   }
 
   clearConfirmedCheckout(user.id,coinPackage.id,paymentPayload.razorpay_payment_id);
+  removePendingPaymentRef(user.id, {
+    paymentId: paymentPayload.razorpay_payment_id,
+    orderId: paymentPayload.razorpay_order_id,
+    packageId: coinPackage.id,
+  });
   const tx =
     verifyRes.data.transaction ??
     (Array.isArray(verifyRes.data.transactions) ? verifyRes.data.transactions[0] : undefined);

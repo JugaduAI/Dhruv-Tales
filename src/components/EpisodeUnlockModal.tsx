@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { AlertCircle, CheckCircle2, Gift, Lock, Star, Tv, X } from 'lucide-react';
 import type { Episode, Story } from '../types';
@@ -19,7 +19,15 @@ interface EpisodeUnlockModalProps {
   dailyFreeEnabled: boolean;
   remainingDailyFree: number;
   dailyFreeLimit: number;
-  onUnlockWithCoins: () => Promise<{ ok: boolean; error?: string; insufficientBalance?: boolean }>;
+  onUnlockWithCoins: (price: number) => Promise<{
+    ok: boolean;
+    error?: string;
+    insufficientBalance?: boolean;
+    shortfall?: number;
+    priceChanged?: boolean;
+    serverPrice?: number;
+    pendingVerification?: boolean;
+  }>;
   onUseDailyFree: () => Promise<void>;
   onClose: () => void;
 }
@@ -40,6 +48,7 @@ export const EpisodeUnlockModal: React.FC<EpisodeUnlockModalProps> = ({
   const navigate = useNavigate();
   const location = useLocation();
   const [busy, setBusy] = useState<'coins' | 'daily' | null>(null);
+  const busyRef = useRef(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [showAdModal, setShowAdModal] = useState(false);
   const [watchedToday, setWatchedToday] = useState<number>(() =>
@@ -55,7 +64,8 @@ export const EpisodeUnlockModal: React.FC<EpisodeUnlockModalProps> = ({
   const adConfig = sanitizeRewardedAdConfig(siteSettings.branding.rewardedAdConfig);
   const adEligibility = canWatchRewardedAd(adConfig, watchedToday);
 
-  const effectivePrice = resolveEffectiveEpisodePrice(episode, story);
+  const [quote, setQuote] = useState<{id:string;price:number} | null>(null);
+  const effectivePrice = quote?.id === episode.id ? quote.price : resolveEffectiveEpisodePrice(episode, story);
   const hasStoryOverride =
     typeof story.priceOverrideCoins === 'number' && Number.isFinite(story.priceOverrideCoins);
   const hasEnoughCoins = walletBalance >= effectivePrice;
@@ -71,21 +81,32 @@ export const EpisodeUnlockModal: React.FC<EpisodeUnlockModalProps> = ({
   }, [busy, showAdModal, onClose]);
 
   const handleConfirmCoinUnlock = async () => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy('coins');
     setErrorMsg(null);
     try {
-      const res = await onUnlockWithCoins();
+      const res = await onUnlockWithCoins(effectivePrice);
+      if (res.priceChanged && typeof res.serverPrice === 'number') {
+        setQuote({id:episode.id,price:res.serverPrice});
+        setErrorMsg(lang === 'hi' ? 'कीमत बदल गई है। नई कीमत देखकर फिर पुष्टि करें।'
+          : 'Price changed. Review the updated Stars and confirm again.');
+        return;
+      }
       if (!res.ok) {
         setErrorMsg(res.error ?? t('unlockModal.errorGeneric'));
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : t('unlockModal.errorGeneric'));
     } finally {
+      busyRef.current = false;
       setBusy(null);
     }
   };
 
   const handleDailyFree = async () => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy('daily');
     setErrorMsg(null);
     try {
@@ -93,6 +114,7 @@ export const EpisodeUnlockModal: React.FC<EpisodeUnlockModalProps> = ({
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : t('unlockModal.errorGeneric'));
     } finally {
+      busyRef.current = false;
       setBusy(null);
     }
   };

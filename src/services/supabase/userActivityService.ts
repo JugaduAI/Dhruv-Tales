@@ -296,22 +296,15 @@ export async function recordDailyUnlock(
   uid: string,
   storyId: string,
   episodeId: string,
-  unlockDate: string
-): Promise<void> {
+  _unlockDate: string
+): Promise<DailyUnlockEntry | undefined> {
   if (!uid || !isSupabaseConfigured) return;
-  const id = `${uid}_${episodeId}`.slice(0, 128);
-  const { error } = await supabase.from('daily_unlocks').upsert(
-    {
-      id,
-      user_id: uid,
-      story_id: storyId,
-      episode_id: episodeId,
-      unlock_date: unlockDate,
-      created_at: new Date().toISOString(),
-    },
-    { onConflict: 'user_id,episode_id' }
-  );
-  if (error) throw new Error(error.message);
+  const {data,error} = await supabase.rpc('claim_daily_episode', {
+    p_story: storyId, p_episode: episodeId,
+  });
+  if (error || !data || data.user_id !== uid || data.story_id !== storyId ||
+      data.episode_id !== episodeId || !data.unlock_date || !data.id) return;
+  return mapDailyUnlockRow(data);
 }
 
 export async function saveUserChoice(

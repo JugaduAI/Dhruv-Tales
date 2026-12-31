@@ -16,7 +16,7 @@ import {
   isDeviceWarningImmuneTier,
   resolveUserRoleTier,
 } from '../utils/roleHierarchy';
-import { isSupabaseConfigured, supabase } from '../lib/supabase';
+import { isSupabaseConfigured, supabase, pendingRecoveryUid, clearPendingRecovery } from '../lib/supabase';
 import {
   DEFAULT_ECONOMY_SETTINGS,
   getRemainingDailyUnlocks,
@@ -37,6 +37,19 @@ import {
   unlockEpisodeWithCoinsApi,
   type CoinRuntimeMode,
 } from '../services/coins/coinService';
+import {
+  broadcastWalletInvalidation,
+  isValidWalletInvalidationMessage,
+  loadPendingPaymentRefs,
+  reconcileWalletOrders,
+  removePendingPaymentRef,
+  UnlockFlightGuard,
+  WALLET_BROADCAST_CHANNEL,
+  WALLET_INVALIDATION_STORAGE_KEY,
+  WALLET_LIFECYCLE_STALE_MS,
+  WalletSyncCoordinator,
+  type WalletRefreshReason,
+} from '../services/coins/walletSync';
 import {
   DEFAULT_COIN_PACKAGES,
   type CoinCheckoutReceipt,
@@ -209,6 +222,8 @@ interface AppDataContextValue {
   profile: UserProfile | null;
   profileSyncError: string | null;
   authReady: boolean;
+  recoveryUid: string | null;
+  finishRecovery: () => void;
   isVerifiedUser: boolean;
   creatorRequest: CreatorRequest | null;
   deviceWarning: DeviceWarningState | null;
@@ -274,7 +289,13 @@ interface AppDataContextValue {
   economySettings: EconomySettings;
   walletLoading: boolean;
   walletMode: CoinRuntimeMode;
-  refreshWallet: () => Promise<void>;
+  walletSyncError: string | null;
+  pendingPaymentChecking: boolean;
+  refreshWallet: (options?: {
+    reason?: WalletRefreshReason;
+    staleAfterMs?: number;
+    force?: boolean;
+  }) => Promise<void>;
   applyWalletUpdate: (nextWallet: CoinWallet, nextTransaction?: CoinTransaction) => void;
   buyCoinPackageWithRazorpay: (
     pkg: CoinPackage, recheckOnly?: boolean
@@ -285,7 +306,8 @@ interface AppDataContextValue {
   }>;
   unlockEpisodeWithCoins: (
     episode: Episode,
-    story?: Story | null
+    story?: Story | null,
+    confirmedPrice?: number
   ) => Promise<{
     unlocked: boolean;
     alreadyUnlocked?: boolean;
@@ -294,6 +316,13 @@ interface AppDataContextValue {
     wallet?: CoinWallet;
     error?: string;
     insufficientBalance?: boolean;
+    requiredCoins?: number;
+    currentBalance?: number;
+    shortfall?: number;
+    priceChanged?: boolean;
+    serverPrice?: number;
+    pendingVerification?: boolean;
+    reconciled?: boolean;
   }>;
   isEpisodeCoinUnlocked: (episodeId: string) => boolean;
 
@@ -384,6 +413,10 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [economySettings, setEconomySettings] = useState<EconomySettings>(DEFAULT_ECONOMY_SETTINGS);
   const [walletLoading, setWalletLoading] = useState(false);
   const [walletMode, setWalletMode] = useState<CoinRuntimeMode>('supabase');
+  const [walletSyncError, setWalletSyncError] = useState<string | null>(null);
+  const [pendingPaymentChecking, setPendingPaymentChecking] = useState(false);
+  const episodeUnlocksRef = useRef<EpisodeUnlockRecord[]>(episodeUnlocks);
+  episodeUnlocksRef.current = episodeUnlocks;
 
   // Personal Activity state
   const [activity, setActivity] = useState<UserActivityState>(() => loadGuestActivity());
@@ -393,13 +426,20 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const langRef = useRef<LanguageCode>(lang);
   langRef.current = lang;
 
+  const [recoveryUid,setRecoveryUid] = useState<string|null>(null);
   const authUserRef = useRef<User | null>(authUser);
-  authUserRef.current = authUser;
+  // Update the identity ref synchronously at transitions, never from a stale render.
 
   const sessionRegisteredForUidRef = useRef<string | null>(null);
   const hydratingForUidRef = useRef<string | null>(null);
   const authSeqRef = useRef(0);
   const hasObservedAuthEventRef = useRef(false);
+  const [tabId] = useState(createTabId);
+  const tabIdRef = useRef(tabId);
+  const walletSyncRef = useRef<WalletSyncCoordinator>(new WalletSyncCoordinator());
+  const unlockGuardRef = useRef<UnlockFlightGuard>(new UnlockFlightGuard());
+  const dailyUnlockInFlightRef = useRef<Set<string>>(new Set());
+  const reconcileAbortRef = useRef<AbortController | null>(null);
   const writeTrackerRef = useRef<PlaybackWriteTracker>(new PlaybackWriteTracker());
   const progressWriterRef = useRef<SerializedProgressWriter | null>(null);
   if (!progressWriterRef.current) {
@@ -439,17 +479,25 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
     clearAllPrivateCaches();
     writeTrackerRef.current.clearScope();
     progressWriterRef.current?.invalidateScope();
+    walletSyncRef.current.invalidateScope();
+    unlockGuardRef.current.invalidate();
+    dailyUnlockInFlightRef.current.clear();
+    reconcileAbortRef.current?.abort();
+    reconcileAbortRef.current = null;
     try {
       await signOutAccount();
     } catch {
       // Ignore sign-out errors during forced logout
     }
+    if (authUserRef.current) return;
     setAuthUser(null);
     setProfile(null);
     setProfileSyncError(null);
     setCreatorRequest(null);
     setActivity(loadGuestActivity());
     setWallet(createEmptyWallet('guest'));
+    setWalletSyncError(null);
+    setPendingPaymentChecking(false);
     setCoinTransactions([]);
     setEpisodeUnlocks([]);
   }, []);
@@ -750,56 +798,121 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
     void refreshCatalog({ forceRefresh: false });
   }, [refreshCatalog]);
 
-  const loadWalletForUser = useCallback(async (user: User | null) => {
-    setWalletLoading(true);
-    try {
-      const bundle = await fetchWalletBundle(user);
-      setWallet(bundle.wallet);
-      setCoinTransactions(bundle.transactions);
-      if (!user) {
-        setEpisodeUnlocks([]);
-      } else if (bundle.unlocksOk !== false) {
-        setEpisodeUnlocks(bundle.unlocks);
-        try {
-          localStorage.setItem(`dhruv_tales_unlocks_${user.id}`, JSON.stringify(bundle.unlocks));
-        } catch {
-          // Ignore storage quota errors
-        }
-      } else {
-        // Transient unlocks fetch failure: preserve existing/cached verified unlocks
-        try {
-          const cachedRaw = localStorage.getItem(`dhruv_tales_unlocks_${user.id}`);
-          if (cachedRaw) {
-            const cached = JSON.parse(cachedRaw) as EpisodeUnlockRecord[];
-            if (Array.isArray(cached) && cached.length > 0) {
-              setEpisodeUnlocks((prev) => (prev.length > 0 ? prev : cached));
-            }
-          }
-        } catch {
-          // Ignore malformed cache
-        }
+  const loadWalletForUser = useCallback(
+    async (
+      user: User | null,
+      options?: {
+        reason?: WalletRefreshReason;
+        staleAfterMs?: number;
+        force?: boolean;
       }
-      setCoinPackages(bundle.packages);
-      setEconomySettings(bundle.economySettings);
-      setWalletMode(bundle.mode);
-    } finally {
-      setWalletLoading(false);
-    }
-  }, []);
+    ) => {
+      if (!user) {
+        walletSyncRef.current.invalidateScope();
+        setWallet(createEmptyWallet('guest'));
+        setCoinTransactions([]);
+        setEpisodeUnlocks([]);
+        setWalletSyncError(null);
+        setWalletLoading(false);
+        return;
+      }
 
-  const refreshWallet = useCallback(async () => {
-    await loadWalletForUser(authUserRef.current);
-  }, [loadWalletForUser]);
+      const reason = options?.reason ?? 'init';
+      const staleAfterMs = options?.staleAfterMs ?? 0;
+      const force = options?.force ?? (staleAfterMs <= 0);
+      const shouldShowLoading = reason === 'init';
+      if (shouldShowLoading) setWalletLoading(true);
+
+      try {
+        return await walletSyncRef.current.runFetch(
+          user.id,
+          reason,
+          () => fetchWalletBundle(user),
+          {
+            staleAfterMs,
+            force,
+            onAccept: (bundle) => {
+              if (authUserRef.current?.id !== user.id) return;
+              setWallet(bundle.wallet);
+              setWalletSyncError(null);
+              if (bundle.transactionsOk !== false) {
+                setCoinTransactions(bundle.transactions);
+              }
+              if (bundle.unlocksOk !== false) {
+                setEpisodeUnlocks(bundle.unlocks);
+                try {
+                  localStorage.setItem(
+                    `dhruv_tales_unlocks_${user.id}`,
+                    JSON.stringify(bundle.unlocks)
+                  );
+                } catch {
+                  // Ignore storage quota errors
+                }
+              } else {
+                // Transient unlocks fetch failure: preserve existing/cached verified unlocks
+                try {
+                  const cachedRaw = localStorage.getItem(`dhruv_tales_unlocks_${user.id}`);
+                  if (cachedRaw) {
+                    const cached = JSON.parse(cachedRaw) as EpisodeUnlockRecord[];
+                    if (Array.isArray(cached) && cached.length > 0) {
+                      setEpisodeUnlocks((prev) => (prev.length > 0 ? prev : cached));
+                    }
+                  }
+                } catch {
+                  // Ignore malformed cache
+                }
+              }
+              setCoinPackages(bundle.packages);
+              setEconomySettings(bundle.economySettings);
+              setWalletMode(bundle.mode);
+            },
+            onError: () => {
+              if (authUserRef.current?.id !== user.id) return;
+              // Never wipe a confirmed wallet balance to 0 on transient network/API failure
+              setWalletSyncError(
+                langRef.current === 'hi'
+                  ? 'वॉलेट अभी ताज़ा नहीं हो पाया। पिछला सुरक्षित बैलेंस दिखाया जा रहा है।'
+                  : 'Could not refresh wallet right now. Showing last confirmed balance.'
+              );
+            },
+          }
+        );
+      } finally {
+        if (shouldShowLoading) setWalletLoading(false);
+      }
+    },
+    []
+  );
+
+  const refreshWallet = useCallback(
+    async (options?: {
+      reason?: WalletRefreshReason;
+      staleAfterMs?: number;
+      force?: boolean;
+    }) => {
+      await loadWalletForUser(authUserRef.current, {
+        reason: options?.reason ?? 'manual',
+        staleAfterMs: options?.staleAfterMs ?? 0,
+        force: options?.force ?? (options?.staleAfterMs === undefined),
+      });
+    },
+    [loadWalletForUser]
+  );
 
   const applyWalletUpdate = useCallback(
     (nextWallet: CoinWallet, nextTransaction?: CoinTransaction) => {
+      const activeUid = authUserRef.current?.id;
+      if (!activeUid || nextWallet.uid !== activeUid) return;
+      if (!walletSyncRef.current.applyConfirmedMutation(activeUid, nextWallet)) return;
       setWallet(nextWallet);
+      setWalletSyncError(null);
       if (nextTransaction) {
         setCoinTransactions((prev) => [
           nextTransaction,
           ...prev.filter((t) => t.id !== nextTransaction.id),
         ]);
       }
+      broadcastWalletInvalidation(activeUid, 'post_adjust', tabIdRef.current);
     },
     []
   );
@@ -881,7 +994,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
         // If the browser's direct Supabase `profiles` SELECT failed (e.g. missing table GRANT),
         // fall back to the server-authoritative profile returned by /api/session/register when available.
         let resolvedProfile = syncResult.profile;
-        let nextSyncError: string | null = syncResult.fromFallback ? (syncResult.error ?? null) : null;
+        let nextSyncError: string | null = syncResult.fromFallback ? (syncResult.error || "Profile verification pending") : null;
 
         if (syncResult.fromFallback) {
           if (!serverProfile && !calledSessionRegister) {
@@ -1003,7 +1116,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
         await loadWalletForUser(user);
       } finally {
-        setAuthReady(true);
+        if (authSeqRef.current === seq) setAuthReady(true);
       }
     },
     [setLang, loadWalletForUser, triggerBannedNotice, forceLocalSignOut]
@@ -1017,9 +1130,15 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
 
     let active = true;
-    const pendingTimers: number[] = [];
+    let pendingTimer: number | undefined;
+    const cancelPending = () => {
+      window.clearTimeout(pendingTimer);
+      pendingTimer = undefined;
+    };
 
     const clearSignedOutState = () => {
+      cancelPending();
+      setRecoveryUid(null);
       authSeqRef.current += 1;
       authUserRef.current = null;
       hydratingForUidRef.current = null;
@@ -1028,12 +1147,19 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
       clearAllPrivateCaches();
       writeTrackerRef.current.clearScope();
       progressWriterRef.current?.invalidateScope();
+      walletSyncRef.current.invalidateScope();
+      unlockGuardRef.current.invalidate();
+      dailyUnlockInFlightRef.current.clear();
+      reconcileAbortRef.current?.abort();
+      reconcileAbortRef.current = null;
       setAuthUser(null);
       setProfile(null);
       setProfileSyncError(null);
       setCreatorRequest(null);
       setActivity(loadGuestActivity());
       setWallet(createEmptyWallet('guest'));
+      setWalletSyncError(null);
+      setPendingPaymentChecking(false);
       setCoinTransactions([]);
       setEpisodeUnlocks([]);
       setAuthReady(true);
@@ -1048,10 +1174,32 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
     ) => {
       const prevUid = authUserRef.current?.id ?? null;
       if (prevUid && prevUid !== nextUser.id) {
+        authSeqRef.current++;
+        setRecoveryUid(id => id === nextUser.id ? id : null);
+        cancelPending();
+        hydratingForUidRef.current = null;
+        sessionRegisteredForUidRef.current = null;
+        clearActiveSessionId();
+        clearAllPrivateCaches();
+        setAuthReady(false);
+        setProfile(null);
+        setProfileSyncError(null);
+        setCreatorRequest(null);
+        setActivity(loadLocalActivityForUser(nextUser.id));
         const prevScope = buildProgressScopeId(prevUid);
         invalidatePlaybackUrlCache();
         writeTrackerRef.current.clearScope(prevScope);
         progressWriterRef.current?.invalidateScope(prevScope);
+        walletSyncRef.current.invalidateScope(prevUid);
+        unlockGuardRef.current.invalidate();
+        dailyUnlockInFlightRef.current.clear();
+        reconcileAbortRef.current?.abort();
+        reconcileAbortRef.current = null;
+        setWallet(createEmptyWallet(nextUser.id));
+        setCoinTransactions([]);
+        setEpisodeUnlocks([]);
+        setWalletSyncError(null);
+        setPendingPaymentChecking(false);
       }
       authUserRef.current = nextUser;
       setAuthUser(nextUser);
@@ -1061,11 +1209,14 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
 
       hydratingForUidRef.current = nextUser.id;
-      const timerId = window.setTimeout(() => {
-        if (!active) return;
+      cancelPending();
+      const generation = authSeqRef.current;
+      pendingTimer = window.setTimeout(() => {
+        pendingTimer = undefined;
+        if (!active || generation !== authSeqRef.current || authUserRef.current?.id !== nextUser.id) return;
         void hydrateAuthenticatedUser(nextUser, isFresh, accessToken);
       }, 0);
-      pendingTimers.push(timerId);
+
     };
 
     const {
@@ -1084,16 +1235,16 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
         return;
       }
 
-      if (event === 'SIGNED_IN') {
+      if (event === 'INITIAL_SESSION' && pendingRecoveryUid() === nextUser.id) setRecoveryUid(nextUser.id);
+      if (event === 'PASSWORD_RECOVERY') {
+        setRecoveryUid(nextUser.id);
+        scheduleHydrate(nextUser, true, session?.access_token ?? null);
+      } else if (event === 'SIGNED_IN') {
         scheduleHydrate(nextUser, true, session?.access_token ?? null);
       } else if (event === 'INITIAL_SESSION') {
         scheduleHydrate(nextUser, false, session?.access_token ?? null);
       } else if (event === 'USER_UPDATED' || event === 'TOKEN_REFRESHED') {
-        authUserRef.current = nextUser;
-        setAuthUser(nextUser);
-        if (hydratingForUidRef.current !== nextUser.id) {
-          scheduleHydrate(nextUser, false, session?.access_token ?? null);
-        }
+        scheduleHydrate(nextUser, false, session?.access_token ?? null);
       }
     });
 
@@ -1127,9 +1278,9 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     return () => {
       active = false;
-      for (const timerId of pendingTimers) {
-        window.clearTimeout(timerId);
-      }
+      cancelPending();
+      authSeqRef.current++;
+      hydratingForUidRef.current = null;
       subscription.unsubscribe();
     };
   }, [hydrateAuthenticatedUser]);
@@ -1425,10 +1576,13 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
     authUserRef.current = null;
     hydratingForUidRef.current = null;
     sessionRegisteredForUidRef.current = null;
+    const logoutVersion = authSeqRef.current;
     await logoutDeviceSession(current);
+    if (authSeqRef.current !== logoutVersion || authUserRef.current) return;
     invalidatePlaybackUrlCache();
     clearAllPrivateCaches();
     await signOutAccount();
+    if (authUserRef.current) return;
     setAuthUser(null);
     setProfile(null);
     setProfileSyncError(null);
@@ -1448,8 +1602,10 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, [profile?.email]);
 
   const refreshVerificationStatus = useCallback(async () => {
+    const generation = authSeqRef.current;
     const { data } = await supabase.auth.getUser();
-    if (data.user) {
+    if (data.user && generation === authSeqRef.current && data.user.id === authUserRef.current?.id) {
+      authUserRef.current = data.user;
       setAuthUser(data.user);
       return isAccountVerified(data.user);
     }
@@ -1474,6 +1630,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
         preferredFormat: updates.preferredFormat,
         avatarUrl: updates.avatarUrl,
       });
+      if (authUserRef.current?.id !== authUser.id) return;
       setLang(updates.preferredLanguage);
       setProfile((prev) =>
         prev
@@ -1517,27 +1674,36 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
     authUserRef.current = null;
     hydratingForUidRef.current = null;
     sessionRegisteredForUidRef.current = null;
+    walletSyncRef.current.invalidateScope();
+    unlockGuardRef.current.invalidate();
+    dailyUnlockInFlightRef.current.clear();
+    reconcileAbortRef.current?.abort();
+    reconcileAbortRef.current = null;
     await logoutDeviceSession(current);
     await deleteCreatorRequestForAccount(current.id).catch(() => undefined);
     await deleteAccountAndData(current);
+    if (authUserRef.current) return;
     setAuthUser(null);
     setProfile(null);
     setProfileSyncError(null);
     setCreatorRequest(null);
     setActivity(loadGuestActivity());
     setWallet(createEmptyWallet('guest'));
+    setWalletSyncError(null);
+    setPendingPaymentChecking(false);
     setCoinTransactions([]);
     setEpisodeUnlocks([]);
   }, []);
 
   const buyCoinPackageWithRazorpay = useCallback(
     async (coinPackage: CoinPackage, recheckOnly = false) => {
-      const result = await purchaseCoinPackageWithRazorpay(authUser, coinPackage, {
+      const requestUser = authUserRef.current ?? authUser;
+      const result = await purchaseCoinPackageWithRazorpay(requestUser, coinPackage, {
         name: profile?.displayName,
-        email: profile?.email ?? authUser?.email ?? undefined,
+        email: profile?.email ?? requestUser?.email ?? undefined,
       }, recheckOnly);
-      if (!authUser || authUserRef.current?.id !== authUser.id ||
-          (result.wallet && result.wallet.uid !== authUser.id)) {
+      if (!requestUser || authUserRef.current?.id !== requestUser.id ||
+          (result.wallet && result.wallet.uid !== requestUser.id)) {
         throw new Error('Account changed. Check the original wallet before paying again.');
       }
       if (result.cancelled) {
@@ -1547,7 +1713,10 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
         throw new Error(result.error ?? 'Payment verification failed.');
       }
 
-      setWallet(result.wallet);
+      if (walletSyncRef.current.applyConfirmedMutation(requestUser.id, result.wallet)) {
+        setWallet(result.wallet);
+        setWalletSyncError(null);
+      }
       setWalletMode(result.mode);
       if (result.transaction) {
         setCoinTransactions((prev) => [
@@ -1555,6 +1724,11 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
           ...prev.filter((t) => t.id !== result.transaction!.id),
         ]);
       }
+      removePendingPaymentRef(requestUser.id, {
+        paymentId: result.paymentId,
+        packageId: coinPackage.id,
+      });
+      broadcastWalletInvalidation(requestUser.id, 'post_checkout', tabIdRef.current);
 
       const baseCoins = Math.max(0, Math.floor(coinPackage.coins));
       const bonusCoins = Math.max(0, Math.floor(coinPackage.bonusCoins));
@@ -1586,57 +1760,143 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
   );
 
   const unlockEpisodeWithCoins = useCallback(
-    async (episode: Episode, story?: Story | null) => {
+    async (episode: Episode, story?: Story | null, confirmedPrice?: number) => {
+      const requestUser = authUserRef.current ?? authUser;
       const effectivePrice = resolveEffectiveEpisodePrice(episode, story);
-      const result = await unlockEpisodeWithCoinsApi(authUser, episode, story);
-      if (authUserRef.current?.id !== authUser?.id ||
-          (result.wallet && result.wallet.uid !== authUser?.id) ||
-          (result.unlock && result.unlock.uid !== authUser?.id)) {
-        return { unlocked:false, effectivePrice, error:'Account changed. Refresh your wallet.' };
+      if (!requestUser) {
+        return {
+          unlocked: false,
+          effectivePrice,
+          error:
+            langRef.current === 'hi'
+              ? 'स्टार्स से एपिसोड अनलॉक करने के लिए पहले साइन इन करें।'
+              : 'Sign in first to unlock episodes with stars.',
+        };
       }
-      if (result.ok) {
-        if (result.wallet) {
-          setWallet(result.wallet);
+
+      return unlockGuardRef.current.run(requestUser.id, episode.id, async () => {
+        const result = await unlockEpisodeWithCoinsApi(requestUser, episode, story, {
+          expectedPriceCoins: confirmedPrice ?? effectivePrice,
+        });
+        if (
+          authUserRef.current?.id !== requestUser.id ||
+          (result.wallet && result.wallet.uid !== requestUser.id) ||
+          (result.unlock && result.unlock.uid !== requestUser.id)
+        ) {
+          return {
+            unlocked: false,
+            effectivePrice,
+            error: 'Account changed. Refresh your wallet.',
+          };
         }
-        setWalletMode(result.mode);
-        if (result.transaction) {
-          setCoinTransactions((prev) => [
-            result.transaction!,
-            ...prev.filter((t) => t.id !== result.transaction!.id),
-          ]);
-        }
-        if (result.unlock) {
-          setEpisodeUnlocks((prev) => {
-            const next = [
-              result.unlock!,
-              ...prev.filter((u) => u.episodeId.trim() !== result.unlock!.episodeId.trim()),
-            ];
-            if (authUser) {
+
+        if (result.ok) {
+          if (result.wallet && walletSyncRef.current.applyConfirmedMutation(requestUser.id, result.wallet)) {
+            setWallet(result.wallet);
+            setWalletSyncError(null);
+          }
+          setWalletMode(result.mode);
+          if (result.transaction) {
+            setCoinTransactions((prev) => [
+              result.transaction!,
+              ...prev.filter((t) => t.id !== result.transaction!.id),
+            ]);
+          }
+          if (result.unlock) {
+            setEpisodeUnlocks((prev) => {
+              const next = [
+                result.unlock!,
+                ...prev.filter((u) => u.episodeId.trim() !== result.unlock!.episodeId.trim()),
+              ];
               try {
-                localStorage.setItem(`dhruv_tales_unlocks_${authUser.id}`, JSON.stringify(next));
+                localStorage.setItem(`dhruv_tales_unlocks_${requestUser.id}`, JSON.stringify(next));
               } catch {
                 // Ignore storage quota errors
               }
-            }
-            return next;
-          });
-        } else if (result.alreadyUnlocked && authUser) {
-          void loadWalletForUser(authUser);
+              return next;
+            });
+          } else if (result.alreadyUnlocked) {
+            void loadWalletForUser(requestUser, { reason: 'post_unlock', force: true });
+          }
+          if (!result.freeEpisode) {
+            broadcastWalletInvalidation(requestUser.id, 'post_unlock', tabIdRef.current);
+          }
+          return {
+            unlocked: true,
+            alreadyUnlocked: result.alreadyUnlocked,
+            effectivePrice: result.unlock?.pricePaidCoins ?? (result.freeEpisode ? 0 : effectivePrice),
+            unlock: result.unlock,
+            wallet: result.wallet,
+          };
         }
+
+        // Uncertain network/gateway outcome: reconcile ONCE via authoritative wallet read
+        // instead of retrying a spending mutation blindly.
+        if (result.pendingVerification) {
+          try {
+            const read = await loadWalletForUser(requestUser, {reason:'post_unlock',force:true});
+            const refreshed = read?.accepted ? read.data : undefined;
+            if (authUserRef.current?.id === requestUser.id && refreshed && refreshed.unlocksOk !== false) {
+              const existingUnlock = refreshed.unlocks.find(
+                (u) => u.uid === requestUser.id && u.episodeId.trim() === episode.id.trim()
+              );
+              if (existingUnlock) {
+                broadcastWalletInvalidation(requestUser.id, 'post_unlock', tabIdRef.current);
+                return {
+                  unlocked: true,
+                  alreadyUnlocked: true,
+                  reconciled: true,
+                  effectivePrice,
+                  unlock: existingUnlock,
+                  wallet: refreshed.wallet,
+                };
+              }
+            }
+          } catch {
+            // Preserve pendingVerification error below without re-spending
+          }
+          return {
+            unlocked: false,
+            effectivePrice,
+            pendingVerification: true,
+            error:
+              langRef.current === 'hi'
+                ? 'नेटवर्क रुकावट के कारण अनलॉक की पुष्टि लंबित है। दोबारा भुगतान से पहले वॉलेट जाँच लें।'
+                : 'Connection interrupted while confirming unlock. Please check your wallet before retrying.',
+          };
+        }
+
+        if (result.insufficientBalance) {
+          // Keep displayed balance synchronized if server reported a different authoritative balance
+          void loadWalletForUser(requestUser, { reason: 'post_unlock', staleAfterMs: 0, force: true });
+          return {
+            unlocked: false,
+            effectivePrice: result.requiredCoins ?? effectivePrice,
+            error: result.error,
+            insufficientBalance: true,
+            requiredCoins: result.requiredCoins,
+            currentBalance: result.currentBalance,
+            shortfall: result.shortfall,
+          };
+        }
+
+        if (result.priceChanged) {
+          return {
+            unlocked: false,
+            effectivePrice: result.serverPrice ?? effectivePrice,
+            error: result.error,
+            priceChanged: true,
+            serverPrice: result.serverPrice,
+            requiredCoins: result.requiredCoins,
+          };
+        }
+
         return {
-          unlocked: true,
-          alreadyUnlocked: result.alreadyUnlocked,
+          unlocked: false,
           effectivePrice,
-          unlock: result.unlock,
-          wallet: result.wallet,
+          error: result.error,
         };
-      }
-      return {
-        unlocked: false,
-        effectivePrice,
-        error: result.error,
-        insufficientBalance: result.insufficientBalance,
-      };
+      });
     },
     [authUser, loadWalletForUser]
   );
@@ -1645,6 +1905,115 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
     (episodeId: string) => episodeUnlocks.some((u) => u.episodeId.trim() === episodeId.trim()),
     [episodeUnlocks]
   );
+
+  // Lifecycle & cross-tab wallet synchronization (event-driven, freshness-throttled, zero idle polling)
+  useEffect(() => {
+    if (!authUser || typeof window === 'undefined') return;
+    const uid = authUser.id;
+
+    const triggerLifecycleRefresh = (reason: WalletRefreshReason, force = false) => {
+      if (authUserRef.current?.id !== uid) return;
+      if (startPendingCheck()) return;
+      void loadWalletForUser(authUserRef.current, {
+        reason,
+        staleAfterMs: force ? 0 : WALLET_LIFECYCLE_STALE_MS,
+        force,
+      });
+    };
+
+    const onFocus = () => triggerLifecycleRefresh('focus');
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        triggerLifecycleRefresh('visibility');
+      }
+    };
+    const onPageShow = () => triggerLifecycleRefresh('pageshow');
+    const onOnline = () => triggerLifecycleRefresh('online');
+
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pageshow', onPageShow);
+    window.addEventListener('online', onOnline);
+
+    let channel: BroadcastChannel | null = null;
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        channel = new BroadcastChannel(WALLET_BROADCAST_CHANNEL);
+        channel.onmessage = (event: MessageEvent) => {
+          if (isValidWalletInvalidationMessage(event.data, uid, tabIdRef.current)) {
+            triggerLifecycleRefresh('cross_tab', true);
+          }
+        };
+      }
+    } catch {
+      channel = null;
+    }
+
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== WALLET_INVALIDATION_STORAGE_KEY || !event.newValue) return;
+      try {
+        const parsed = JSON.parse(event.newValue);
+        if (isValidWalletInvalidationMessage(parsed, uid, tabIdRef.current)) {
+          triggerLifecycleRefresh('cross_tab', true);
+        }
+      } catch {
+        // Ignore malformed cross-tab messages
+      }
+    };
+    window.addEventListener('storage', onStorage);
+
+    // Reuse the normal guarded wallet read. A pending order bypasses the
+    // idle freshness window, even if checkout disappeared before its callback.
+    let lastCheck = 0;
+    const startPendingCheck = () => {
+      if (authUserRef.current?.id !== uid) return false;
+      if (reconcileAbortRef.current) return true;
+      const refs = loadPendingPaymentRefs(uid).filter(r => r.paymentId || r.orderId);
+      if (!refs.length || Date.now() - lastCheck < 2000) return false;
+      const controller = new AbortController();
+      reconcileAbortRef.current = controller;
+      const active = () => !controller.signal.aborted && authUserRef.current?.id === uid;
+      setPendingPaymentChecking(true);
+      void (async () => {
+        try {
+          await reconcileWalletOrders({
+            uid, signal:controller.signal,
+            pending: () => active() ? loadPendingPaymentRefs(uid).filter(r => r.paymentId || r.orderId) : [],
+            read: async () => {
+              const read = await loadWalletForUser(authUser, {reason:'reconcile_payment', force:true});
+              return active() && read?.accepted ? read.data : undefined;
+            },
+            confirmed: item => {
+              removePendingPaymentRef(uid, {paymentId:item.paymentId,orderId:item.orderId});
+              broadcastWalletInvalidation(uid, 'reconcile_payment', tabIdRef.current);
+            },
+          });
+        } finally {
+          if (reconcileAbortRef.current === controller) {
+            reconcileAbortRef.current = null;
+            lastCheck = Date.now();
+            setPendingPaymentChecking(false);
+          }
+        }
+      })();
+      return true;
+    };
+    window.addEventListener('dt:verify-wallet', startPendingCheck);
+    startPendingCheck();
+
+    return () => {
+      window.removeEventListener('dt:verify-wallet', startPendingCheck);
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pageshow', onPageShow);
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('storage', onStorage);
+      channel?.close();
+      reconcileAbortRef.current?.abort();
+      reconcileAbortRef.current = null;
+      setPendingPaymentChecking(false);
+    };
+  }, [authUser, loadWalletForUser]);
 
   // Flush any offline-queued listening progress through the shared serialized writer
   useEffect(() => {
@@ -1809,51 +2178,65 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const claimDailyUnlock = useCallback(
     async (storyId: string, episodeId: string): Promise<DailyUnlockEntry | undefined> => {
       if (!economySettings.dailyFreeEnabled) return undefined;
-      const targetEp =
-        episodesRef.current.find((e) => e.id === episodeId) ??
-        (await ensureEpisodeLoaded(episodeId));
-      const targetStory =
-        storiesRef.current.find((s) => s.id === storyId) ??
-        (await ensureStoryLoaded(storyId));
-      if (targetEp && resolveEffectiveEpisodePrice(targetEp, targetStory ?? undefined) === 0) {
+      const uid = authUserRef.current?.id ?? 'guest';
+      const trimmedEpId = episodeId.trim();
+      const flightKey = `${uid}|${trimmedEpId}`;
+
+      // Do not consume a daily allowance for an already purchased or already daily-unlocked episode
+      const existingDaily = activityRef.current.dailyUnlocks.find(
+        (u) => u.episodeId.trim() === trimmedEpId
+      );
+      if (existingDaily) return existingDaily;
+      if (episodeUnlocksRef.current.some((u) => u.episodeId.trim() === trimmedEpId)) {
+        return undefined;
+      }
+      if (dailyUnlockInFlightRef.current.has(flightKey)) {
         return undefined;
       }
 
-      const remaining = getRemainingDailyUnlocks(
-        activityRef.current.dailyUnlocks,
-        economySettings
-      );
-      if (remaining <= 0) return undefined;
-
-      const uid = authUser?.id ?? 'guest';
-      const unlockDate = getTodayDateKey();
-      const id = `${uid}_${episodeId}`.slice(0, 128);
-      const localEntry: DailyUnlockEntry = {
-        id,
-        userId: uid,
-        storyId,
-        episodeId,
-        unlockDate,
-        createdAt: Date.now(),
-      };
-
-      const nextUnlocks = [
-        localEntry,
-        ...activityRef.current.dailyUnlocks.filter((u) => u.episodeId !== episodeId),
-      ];
-      syncGuest({ dailyUnlocks: nextUnlocks });
-
-      if (authUser) {
-        try {
-          await recordDailyUnlock(authUser.id, storyId, episodeId, unlockDate);
-        } catch (err) {
-          console.warn('Could not persist daily unlock:', err);
+      dailyUnlockInFlightRef.current.add(flightKey);
+      try {
+        const targetEp =
+          episodesRef.current.find((e) => e.id === episodeId) ??
+          (await ensureEpisodeLoaded(episodeId));
+        const targetStory =
+          storiesRef.current.find((s) => s.id === storyId) ??
+          (await ensureStoryLoaded(storyId));
+        if (targetEp && resolveEffectiveEpisodePrice(targetEp, targetStory ?? undefined) === 0) {
+          return undefined;
         }
-      }
 
-      return localEntry;
+        const remaining = getRemainingDailyUnlocks(
+          activityRef.current.dailyUnlocks,
+          economySettings
+        );
+        if (remaining <= 0) return undefined;
+
+        const unlockDate = getTodayDateKey();
+        const id = `${uid}_${episodeId}`.slice(0, 128);
+        const localEntry: DailyUnlockEntry = {
+          id,
+          userId: uid,
+          storyId,
+          episodeId,
+          unlockDate,
+          createdAt: Date.now(),
+        };
+
+        // Only the server can grant an authenticated daily entitlement.
+        if (authUserRef.current) {
+          const granted = await recordDailyUnlock(uid, storyId, episodeId, unlockDate);
+          if (!granted || authUserRef.current?.id !== uid) return undefined;
+          Object.assign(localEntry, granted);
+        }
+        syncGuest({dailyUnlocks:[localEntry,
+          ...activityRef.current.dailyUnlocks.filter(u => u.episodeId !== episodeId)]});
+        return localEntry;
+      } finally {
+        dailyUnlockInFlightRef.current.delete(flightKey);
+      }
     },
-    [authUser, economySettings, ensureEpisodeLoaded, ensureStoryLoaded, syncGuest]
+    [economySettings, ensureEpisodeLoaded, ensureStoryLoaded, syncGuest]
   );
 
   const recordUserChoice = useCallback(
@@ -1951,9 +2334,14 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [authUser, profile]
   );
 
+  const refreshVersion = useRef(0);
   const refreshProfileAndRequest = useCallback(async () => {
+    const version = ++refreshVersion.current;
+    const generation = authSeqRef.current;
     const current = authUserRef.current;
     if (!current) return;
+    const stillCurrent = () => generation === authSeqRef.current &&
+      version === refreshVersion.current && authUserRef.current?.id === current.id;
     const [syncResult, req] = await Promise.all([
       syncUserProfileDetailed(current, langRef.current).catch((err) => ({
         profile: buildFallbackUserProfile(current, langRef.current),
@@ -1963,13 +2351,15 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
       fetchMyCreatorRequest(current.id).catch(() => null),
     ]);
 
+    if (!stillCurrent()) return;
     let resolvedProfile = syncResult.profile;
-    let nextSyncError: string | null = syncResult.fromFallback ? (syncResult.error ?? null) : null;
+    let nextSyncError: string | null = syncResult.fromFallback ? (syncResult.error || "Profile verification pending") : null;
 
     if (syncResult.fromFallback) {
       const regResult = await registerDeviceSession(current, { forceNewSessionId: false }).catch(
         () => null
       );
+      if (!stillCurrent()) return;
       if (regResult?.status === 'banned') {
         triggerBannedNotice(regResult.reason, regResult.warningCount ?? 3, current.id);
         return;
@@ -2042,6 +2432,8 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
         profile,
         profileSyncError,
         authReady,
+        recoveryUid,
+        finishRecovery: () => { clearPendingRecovery(); setRecoveryUid(null); },
         isVerifiedUser,
         creatorRequest,
         deviceWarning,
@@ -2085,6 +2477,8 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
         economySettings,
         walletLoading,
         walletMode,
+        walletSyncError,
+        pendingPaymentChecking,
         refreshWallet,
         applyWalletUpdate,
         buyCoinPackageWithRazorpay,

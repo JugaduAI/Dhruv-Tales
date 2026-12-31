@@ -1,3 +1,4 @@
+import { sanitizePublicErrorMessage } from '../_lib/adminCmsCore.js';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { requireCreator, sendAuthErrorResponse } from '../_lib/auth.js';
 import { applyCorsHeaders } from '../_lib/cors.js';
@@ -76,7 +77,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
   } catch (err) {
     res.status(502).json({
       code: 'upload_failed',
-      error: err instanceof Error ? err.message : 'Could not upload cover image.',
+      error: sanitizePublicErrorMessage(err, 'Could not upload cover image.'),
     });
   }
 }

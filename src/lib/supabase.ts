@@ -54,3 +54,15 @@ export function getSupabaseConfigStatus(): {
     url: isSupabaseConfigured ? rawUrl : '',
   };
 }
+
+// A recovery redirect can finish before the React provider subscribes.
+// Retain only the authenticated UID for this page lifetime.
+let pendingRecovery: string | null = null;
+if (isSupabaseConfigured && typeof window !== 'undefined') {
+  supabase.auth.onAuthStateChange((event, session) => {
+    if (event === 'PASSWORD_RECOVERY') pendingRecovery = session?.user.id ?? null;
+    else if (event === 'SIGNED_OUT' || (session && session.user.id !== pendingRecovery)) pendingRecovery = null;
+  });
+}
+export function pendingRecoveryUid() { return pendingRecovery; }
+export function clearPendingRecovery() { pendingRecovery = null; }

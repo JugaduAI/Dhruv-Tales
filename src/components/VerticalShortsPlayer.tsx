@@ -207,6 +207,7 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
   const [isScrubbing, setIsScrubbing] = useState(false);
   const [isIdle, setIsIdle] = useState(false);
   const [unlockBusyEpId, setUnlockBusyEpId] = useState<string | null>(null);
+  const [quote, setQuote] = useState<{id:string;price:number}|null>(null);
   const [unlockError, setUnlockError] = useState<string | null>(null);
   const [adWatchedToday, setAdWatchedToday] = useState<number>(() =>
     getLocalAdWatchedCountToday(authUser?.id)
@@ -704,7 +705,12 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
     setUnlockBusyEpId(ep.id);
     setUnlockError(null);
     try {
-      const res = await unlockEpisodeWithCoins(ep, currentStory);
+      const res = await unlockEpisodeWithCoins(ep, currentStory, quote?.id === ep.id ? quote.price : undefined);
+      if (res.priceChanged && typeof res.serverPrice === 'number') {
+        setQuote({id:ep.id,price:res.serverPrice});
+        setUnlockError(lang === 'hi' ? 'नई कीमत देखकर फिर पुष्टि करें।' : 'Price changed. Review and confirm again.');
+        return;
+      }
       if (res.unlocked) {
         const keepFormat = activeFormat === 'video' ? 'video' : undefined;
         await playEpisode(currentStory, ep, 0, undefined, keepFormat, res.unlock, {
@@ -729,6 +735,7 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
     setUnlockError(null);
     try {
       const unlockedEntry = await claimDailyUnlock(currentStory.id, ep.id);
+      if (!unlockedEntry) throw new Error(lang === 'hi' ? 'आज का फ़्री अनलॉक उपलब्ध नहीं है।' : 'Daily unlock unavailable. Refresh the story.');
       const keepFormat = activeFormat === 'video' ? 'video' : undefined;
       await playEpisode(currentStory, ep, 0, unlockedEntry, keepFormat, undefined, {
         autoExpand: true,
@@ -819,7 +826,7 @@ export const VerticalShortsPlayer: React.FC<VerticalShortsPlayerProps> = ({ isEx
           const epDesc = lang === 'hi' ? ep.descriptionHi : ep.description;
           const epFormats = getEpisodeFormats(ep);
           const access = checkEpisodeAccess(ep);
-          const effectivePrice = resolveEffectiveEpisodePrice(ep, currentStory);
+          const effectivePrice = quote?.id === ep.id ? quote.price : resolveEffectiveEpisodePrice(ep, currentStory);
           const isCurrentEp = ep.id === currentEpisode.id;
           const isFocusedSlide = idx === focusedIndex;
           const isActiveVideoSlide = isCurrentEp && activeFormat === 'video' && access.allowed;

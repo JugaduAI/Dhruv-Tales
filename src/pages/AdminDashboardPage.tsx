@@ -1,3 +1,4 @@
+import { ActionGate, RequestScope } from '../utils/requestScope';
 import {PaymentRecoveryPanel} from '../components/PaymentRecoveryPanel';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
@@ -263,14 +264,20 @@ export const AdminDashboardPage: React.FC = () => {
   const { translatingTarget: modalTranslating, scheduleTranslation: scheduleModalTranslation } =
     useBilingualAutoTranslate();
 
+  const bundleScope = React.useRef(new RequestScope());
+  const mutationGate = React.useRef(new ActionGate());
+  const currentTab = React.useRef(activeTab);
+  currentTab.current = activeTab;
   const loadBundle = useCallback(async (options?: { silent?: boolean }) => {
+    const current = bundleScope.current.begin();
+    const tab = currentTab.current;
     const silent = Boolean(options?.silent);
     if (!silent) {
       setLoading(true);
     }
     try {
       const [data, countsOutcome] = await Promise.all([
-        fetchAdminDashboardBundle({ activeTab }),
+        fetchAdminDashboardBundle({ activeTab: tab }),
         fetchAdminDashboardCounts()
           .then((counts) => ({ ok: true as const, counts }))
           .catch((err) => ({
@@ -278,6 +285,7 @@ export const AdminDashboardPage: React.FC = () => {
             error: getSafeErrorMessage(err, 'Unable to load authoritative counts.'),
           })),
       ]);
+      if (!current() || currentTab.current !== tab) return;
       setBundle(data);
       if (countsOutcome.ok) {
         setServerCounts(countsOutcome.counts);
@@ -293,22 +301,24 @@ export const AdminDashboardPage: React.FC = () => {
       setAdjTargetUid((prev) => prev || data.users[0]?.uid || '');
       setPresenceNowMs(Date.now());
     } catch (err) {
-      if (!silent) {
+      if (current() && !silent) {
         setFeedback({
           type: 'error',
           text: getSafeErrorMessage(err, 'Unable to load Admin Dashboard data.'),
         });
       }
     } finally {
-      if (!silent) {
+      if (current()) {
         setLoading(false);
       }
     }
-  }, [activeTab]);
+  }, []);
 
   useEffect(() => {
+    const scope = bundleScope.current;
     void loadBundle();
-  }, [loadBundle]);
+    return () => scope.invalidate();
+  }, [loadBundle, activeTab]);
 
   // Targeted Admin Live Presence: patch individual Realtime row updates directly into state
   // (0 extra DB queries per event) + lightweight 60s single-query session fallback poll (60 queries/hr vs 4,950/hr!)
@@ -411,10 +421,14 @@ export const AdminDashboardPage: React.FC = () => {
       : null;
 
     // Lightweight presence-only fallback (1 query/60s = 60 queries/idle hr, <300/hr target)
+    let watching = true;
+    let polling = false;
     const presencePoll = window.setInterval(() => {
-      if (document.visibilityState !== 'visible') return;
+      if (document.visibilityState !== 'visible' || polling) return;
+      polling = true;
       void fetchAdminSessionsSnapshot()
         .then((sessionByUid) => {
+          if (!watching) return;
           setBundle((prev) => {
             if (!prev) return prev;
             return {
@@ -464,7 +478,7 @@ export const AdminDashboardPage: React.FC = () => {
         })
         .catch(() => {
           // Ignore transient background presence refresh failure
-        });
+        }).finally(() => { polling = false; });
     }, 60_000);
 
     const clockInterval = window.setInterval(() => {
@@ -474,6 +488,7 @@ export const AdminDashboardPage: React.FC = () => {
     }, 30_000);
 
     return () => {
+      watching = false;
       window.clearInterval(presencePoll);
       window.clearInterval(clockInterval);
       if (channel) {
@@ -566,6 +581,7 @@ export const AdminDashboardPage: React.FC = () => {
     fn: () => Promise<{ summary: string }>,
     syncPublicCatalog = false
   ) => {
+    if (!mutationGate.current.enter(key)) return;
     setBusyId(key);
     setFeedback(null);
     try {
@@ -581,7 +597,8 @@ export const AdminDashboardPage: React.FC = () => {
         text: getSafeErrorMessage(err, 'Admin action failed.'),
       });
     } finally {
-      setBusyId(null);
+      mutationGate.current.leave(key);
+      setBusyId(prev => prev === key ? null : prev);
     }
   };
 
@@ -627,6 +644,7 @@ export const AdminDashboardPage: React.FC = () => {
     options?: { warningCount?: number; reason?: string }
   ) => {
     if (!firebaseUser || !profile) return;
+    if (!mutationGate.current.enter(`session-${action}-${target.uid}`)) return;
     setBusyId(`session-${action}-${target.uid}`);
     setFeedback(null);
     try {
@@ -653,7 +671,8 @@ export const AdminDashboardPage: React.FC = () => {
         text: getSafeErrorMessage(err, 'Session enforcement action failed.'),
       });
     } finally {
-      setBusyId(null);
+      mutationGate.current.leave(`session-${action}-${target.uid}`);
+      setBusyId(prev => prev === `session-${action}-${target.uid}` ? null : prev);
     }
   };
 
@@ -945,6 +964,7 @@ export const AdminDashboardPage: React.FC = () => {
     const effectiveType: Extract<CoinTransactionType, 'admin_adjust' | 'bonus' | 'refund'> =
       adjMode === 'deduct' ? 'admin_adjust' : adjType;
 
+    if (!mutationGate.current.enter('wallet-adjust')) return;
     setBusyId('wallet-adjust');
     setFeedback(null);
     try {
@@ -971,7 +991,8 @@ export const AdminDashboardPage: React.FC = () => {
         text: getSafeErrorMessage(err, 'Star adjustment failed.'),
       });
     } finally {
-      setBusyId(null);
+      mutationGate.current.leave('wallet-adjust');
+      setBusyId(prev => prev === 'wallet-adjust' ? null : prev);
     }
   };
 

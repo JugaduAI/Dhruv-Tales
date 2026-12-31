@@ -1,3 +1,4 @@
+import { containsDiagnostic } from './publicDiagnostics.js';
 /**
  * Zero-Node-built-in Admin CMS validation, sanitization, ID generation,
  * and role-tier permission helpers shared between Cloudflare Workers
@@ -591,6 +592,7 @@ export function sanitizePublicErrorMessage(err: unknown, fallback: string): stri
   const msg = err.message.trim();
   if (!msg) return fallback;
   const lower = msg.toLowerCase();
+  if (containsDiagnostic(msg)) return fallback;
   if (
     lower.includes('sql') ||
     lower.includes('postgres') ||

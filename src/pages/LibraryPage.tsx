@@ -76,17 +76,23 @@ export const LibraryPage: React.FC = () => {
     missingStoryIds.forEach((id) => attemptedStoryIdsRef.current.add(id));
     missingEpisodeIds.forEach((id) => attemptedEpisodeIdsRef.current.add(id));
 
-    let cancelled = false;
+    let cancelled = false, completed = false;
+    const release = () => {
+      missingStoryIds.forEach(id => attemptedStoryIdsRef.current.delete(id));
+      missingEpisodeIds.forEach(id => attemptedEpisodeIdsRef.current.delete(id));
+    };
     void Promise.all([
       missingStoryIds.length > 0 ? fetchStoriesByIds(missingStoryIds) : Promise.resolve([]),
       missingEpisodeIds.length > 0 ? fetchEpisodesByIds(missingEpisodeIds) : Promise.resolve([]),
     ]).then(([fetchedStories, fetchedEpisodes]) => {
+      completed = true;
       if (cancelled) return;
       if (fetchedStories.length > 0) upsertStories(fetchedStories);
       if (fetchedEpisodes.length > 0) upsertEpisodes(fetchedEpisodes);
-    });
+    }).catch(() => { if (!cancelled) release(); });
 
     return () => {
+      if (!completed) release();
       cancelled = true;
     };
   }, [bookmarks, dailyUnlocks, episodeUnlocks, episodes, history, stories, upsertEpisodes, upsertStories]);
@@ -101,11 +107,16 @@ export const LibraryPage: React.FC = () => {
     );
     if (missingFromLoadedEps.length === 0) return;
     missingFromLoadedEps.forEach((id) => attemptedStoryIdsRef.current.add(id));
-    let cancelled = false;
+    let cancelled = false, completed = false;
+    const release = () => {
+      missingFromLoadedEps.forEach(id => attemptedStoryIdsRef.current.delete(id));
+    };
     void fetchStoriesByIds(missingFromLoadedEps).then((fetchedStories) => {
+      completed = true;
       if (!cancelled && fetchedStories.length > 0) upsertStories(fetchedStories);
-    });
+    }).catch(() => { if (!cancelled) release(); });
     return () => {
+      if (!completed) release();
       cancelled = true;
     };
   }, [episodes, stories, upsertStories]);

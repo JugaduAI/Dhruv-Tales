@@ -23,6 +23,7 @@ import {
 } from '../services/ads/rewardedAdService';
 import { formatInr, type CoinCheckoutReceipt } from '../services/payments/PaymentProvider';
 import { hasPendingCheckout, RazorpayCheckoutCancelledError } from '../services/payments/razorpayClient';
+import { WALLET_PAGE_OPEN_STALE_MS } from '../services/coins/walletSync';
 import { canWatchRewardedAd, sanitizeRewardedAdConfig } from '../utils/retentionLogic';
 import { collectMissingReferenceIds } from '../services/player/episodeWindow';
 import { fetchEpisodesByIds, fetchStoriesByIds } from '../services/supabase/catalogService';
@@ -62,12 +63,23 @@ export const WalletPage: React.FC = () => {
     coinPackages,
     economySettings,
     siteSettings,
+    walletSyncError,
+    pendingPaymentChecking,
+    refreshWallet,
     buyCoinPackageWithRazorpay,
     upsertStories,
     upsertEpisodes,
   } = useAppData();
   const attemptedStoryIdsRef = useRef<Set<string>>(new Set());
   const attemptedEpisodeIdsRef = useRef<Set<string>>(new Set());
+  const purchasingRef = useRef(false);
+
+  // Refresh wallet on Wallet page open using freshness throttling so webhook-only credits appear
+  // promptly without duplicating requests fired by boot or lifecycle listeners.
+  useEffect(() => {
+    if (!firebaseUser) return;
+    void refreshWallet({ reason: 'wallet_open', staleAfterMs: WALLET_PAGE_OPEN_STALE_MS });
+  }, [firebaseUser, refreshWallet]);
 
   useEffect(() => {
     const candidateStoryIds = [
@@ -142,7 +154,7 @@ export const WalletPage: React.FC = () => {
 
   const rechecking = !!firebaseUser && !!selectedPkg && hasPendingCheckout(firebaseUser.id, selectedPkg.id);
   const handleRazorpayCheckout = async () => {
-    if (!selectedPkg) return;
+    if (!selectedPkg || purchasingRef.current) return;
     if (!firebaseUser) {
       setPurchaseError(
         lang === 'hi'
@@ -151,6 +163,7 @@ export const WalletPage: React.FC = () => {
       );
       return;
     }
+    purchasingRef.current = true;
     setPurchasing(true);
     setPurchaseError(null);
     try {
@@ -166,6 +179,7 @@ export const WalletPage: React.FC = () => {
         setPurchaseError(err instanceof Error ? err.message : t('wallet.purchaseError'));
       }
     } finally {
+      purchasingRef.current = false;
       setPurchasing(false);
     }
   };
@@ -237,6 +251,35 @@ export const WalletPage: React.FC = () => {
               {t('wallet.returnToStory')}
             </Link>
           )}
+        </div>
+      )}
+
+      {/* Wallet Sync / Pending Payment Status Notices */}
+      {pendingPaymentChecking && (
+        <div
+          role="status"
+          data-testid="wallet-pending-reconcile-banner"
+          className="rounded-xl bg-[#E5A93C]/10 border border-[#E5A93C]/30 px-4 py-3 text-xs text-[#F3C669]"
+        >
+          {lang === 'hi'
+            ? 'आपके पिछले भुगतान की पुष्टि की जाँच चल रही है। कृपया दोबारा भुगतान न करें।'
+            : 'Checking confirmation for your recent payment. Please do not pay again.'}
+        </div>
+      )}
+      {walletSyncError && (
+        <div
+          role="status"
+          data-testid="wallet-sync-error-banner"
+          className="rounded-xl bg-[#B85D43]/12 border border-[#B85D43]/30 px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-[#F5C2B4]"
+        >
+          <span>{walletSyncError}</span>
+          <button
+            type="button"
+            onClick={() => void refreshWallet({ reason: 'manual', force: true })}
+            className="underline font-medium text-[#F5F3EE] hover:text-[#F3C669]"
+          >
+            {lang === 'hi' ? 'फिर से जाँचें' : 'Retry'}
+          </button>
         </div>
       )}
 

@@ -17,6 +17,10 @@ import { fetchApiJson } from '../api/apiClient';
 import { CACHE_TTLS, publicAppCache } from '../cache/appCache';
 import { DEFAULT_COIN_PACKAGES } from '../payments/PaymentProvider';
 import { clearConfirmedCheckout, runRazorpayCheckout } from '../payments/razorpayClient';
+import {
+  isUncertainUnlockOutcome,
+  removePendingPaymentRef,
+} from './walletSync';
 
 export type CoinRuntimeMode = 'server' | 'supabase';
 
@@ -24,6 +28,8 @@ export interface WalletBundle {
   wallet: CoinWallet;
   transactions: CoinTransaction[];
   unlocks: EpisodeUnlockRecord[];
+  walletOk?: boolean;
+  transactionsOk?: boolean;
   unlocksOk?: boolean;
   packages: CoinPackage[];
   economySettings: EconomySettings;
@@ -47,6 +53,11 @@ export interface UnlockResult {
   alreadyUnlocked?: boolean;
   freeEpisode?: boolean;
   insufficientBalance?: boolean;
+  priceChanged?: boolean;
+  pendingVerification?: boolean;
+  reconciled?: boolean;
+  unreachable?: boolean;
+  serverPrice?: number;
   requiredCoins?: number;
   currentBalance?: number;
   shortfall?: number;
@@ -92,7 +103,7 @@ function normalizeUnlockRecord(
 
 const WALLET_COLUMNS = 'user_id,stars,lifetime_purchased,lifetime_spent,updated_at';
 const TRANSACTION_COLUMNS =
-  'id,user_id,type,stars,balance_after,amount_inr,episode_id,story_id,creator_id,note,created_at';
+  'id,user_id,type,stars,balance_after,razorpay_order_id,amount_inr,episode_id,story_id,creator_id,note,created_at';
 const UNLOCK_COLUMNS =
   'id,user_id,episode_id,story_id,creator_id,price_paid_stars,transaction_id,unlocked_at';
 const COIN_PACKAGE_COLUMNS =
@@ -251,6 +262,8 @@ export async function fetchWalletBundle(user: User | null): Promise<WalletBundle
       wallet: createEmptyWallet(user?.id ?? 'guest'),
       transactions: [],
       unlocks: [],
+      walletOk: true,
+      transactionsOk: true,
       unlocksOk: true,
       packages: publicConfig.packages,
       economySettings: publicConfig.economySettings,
@@ -311,6 +324,8 @@ export async function fetchWalletBundle(user: User | null): Promise<WalletBundle
         wallet: apiRes.data.wallet,
         transactions,
         unlocks,
+        walletOk: apiRes.data.wallet.uid === user.id,
+        transactionsOk: Array.isArray(apiRes.data.transactions),
         unlocksOk,
         packages,
         economySettings,
@@ -335,6 +350,8 @@ export async function fetchWalletBundle(user: User | null): Promise<WalletBundle
       fetchDirectUnlocksForUser(user.id),
     ]);
 
+    const walletOk = !walletRes.error;
+    const transactionsOk = !txRes.error;
     const rawW = walletRes.data;
     const wallet: CoinWallet = rawW
       ? {
@@ -349,6 +366,7 @@ export async function fetchWalletBundle(user: User | null): Promise<WalletBundle
     const transactions: CoinTransaction[] = (txRes.data ?? []).map((raw) => ({
       id: String(raw.id),
       uid: String(raw.user_id ?? user.id),
+      orderId: typeof raw.razorpay_order_id === 'string' ? raw.razorpay_order_id : undefined,
       type: (raw.type as CoinTransactionType) ?? 'purchase',
       amount: Number(raw.stars ?? 0),
       balanceAfter: Number(raw.balance_after ?? 0),
@@ -363,6 +381,8 @@ export async function fetchWalletBundle(user: User | null): Promise<WalletBundle
       wallet,
       transactions,
       unlocks: directUnlocks.unlocks,
+      walletOk,
+      transactionsOk,
       unlocksOk: directUnlocks.ok,
       packages: publicConfig.packages,
       economySettings: publicConfig.economySettings,
@@ -373,6 +393,8 @@ export async function fetchWalletBundle(user: User | null): Promise<WalletBundle
       wallet: createEmptyWallet(user.id),
       transactions: [],
       unlocks: [],
+      walletOk: false,
+      transactionsOk: false,
       unlocksOk: false,
       packages: publicConfig.packages,
       economySettings: publicConfig.economySettings,
@@ -409,8 +431,9 @@ export async function purchaseCoinPackageWithRazorpay(
         const matchingTx = refreshed.transactions.find(tx =>
           matchingPurchase(tx, user.id, paymentId, coinPackage.coins + coinPackage.bonusCoins)
         );
-        if (matchingTx && refreshed.wallet.uid === user.id) {
+        if (matchingTx && refreshed.wallet.uid === user.id && refreshed.walletOk !== false) {
           clearConfirmedCheckout(user.id, coinPackage.id, paymentId);
+          removePendingPaymentRef(user.id, { paymentId, packageId: coinPackage.id });
           return {
             ok: true,
             mode: refreshed.mode,
@@ -449,9 +472,16 @@ export async function purchaseCoinPackageWithRazorpay(
 export async function unlockEpisodeWithCoinsApi(
   user: User | null,
   episode: Episode,
-  story?: Story | null
+  story?: Story | null,
+  options?: { expectedPriceCoins?: number }
 ): Promise<UnlockResult> {
   const effectivePrice = resolveEffectiveEpisodePrice(episode, story);
+  const expectedPriceCoins =
+    typeof options?.expectedPriceCoins === 'number' &&
+    Number.isSafeInteger(options.expectedPriceCoins) &&
+    options.expectedPriceCoins >= 0
+      ? options.expectedPriceCoins
+      : effectivePrice;
 
   if (!user) {
     return {
@@ -476,6 +506,7 @@ export async function unlockEpisodeWithCoinsApi(
     unlocked?: boolean;
     alreadyUnlocked?: boolean;
     freeEpisode?: boolean;
+    effectivePrice?: number;
     requiredCoins?: number;
     currentBalance?: number;
     shortfall?: number;
@@ -485,16 +516,23 @@ export async function unlockEpisodeWithCoinsApi(
   }>('/api/coins/unlock', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ episodeId: episode.id }),
+    body: JSON.stringify({
+      episodeId: episode.id,
+      expectedPrice: expectedPriceCoins,
+    }),
   });
 
-  if (res.unreachable) {
+  if (res.code === 'price_changed') {
+    const serverPrice = res.data?.effectivePrice ?? res.data?.requiredCoins ?? effectivePrice;
     return {
       ok: false,
       mode: 'server',
+      priceChanged: true,
+      serverPrice,
+      requiredCoins: serverPrice,
       error:
         res.error ||
-        'Unlock server (/api/coins/unlock) is unreachable. Deploy with the API server enabled and check your Supabase environment variables.',
+        `Episode price updated to ${serverPrice} Stars. Please review and confirm before unlocking.`,
     };
   }
 
@@ -503,10 +541,22 @@ export async function unlockEpisodeWithCoinsApi(
       ok: false,
       mode: 'server',
       insufficientBalance: true,
-      requiredCoins: res.data?.requiredCoins ?? effectivePrice,
+      requiredCoins: res.data?.requiredCoins ?? res.data?.effectivePrice ?? effectivePrice,
       currentBalance: res.data?.currentBalance ?? 0,
       shortfall: res.data?.shortfall ?? effectivePrice,
       error: res.error || 'Not enough stars.',
+    };
+  }
+
+  if (isUncertainUnlockOutcome(res)) {
+    return {
+      ok: false,
+      mode: 'server',
+      unreachable: Boolean(res.unreachable),
+      pendingVerification: true,
+      error:
+        res.error ||
+        'Connection interrupted while confirming unlock. Checking your wallet before retrying.',
     };
   }
 

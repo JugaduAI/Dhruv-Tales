@@ -1179,9 +1179,9 @@ export const StoryDetailsPage: React.FC = () => {
           dailyFreeEnabled={economySettings.dailyFreeEnabled}
           remainingDailyFree={remainingDaily}
           dailyFreeLimit={economySettings.dailyFreeLimit}
-          onUnlockWithCoins={async () => {
+          onUnlockWithCoins={async (price) => {
             const target = unlockModalEpisode;
-            const res = await unlockEpisodeWithCoins(target, story);
+            const res = await unlockEpisodeWithCoins(target, story, price);
             if (res.unlocked) {
               setUnlockModalEpisode(null);
               setFeedbackMsg({
@@ -1197,11 +1197,16 @@ export const StoryDetailsPage: React.FC = () => {
               ok: false,
               error: res.error,
               insufficientBalance: res.insufficientBalance,
+              shortfall: res.shortfall,
+              priceChanged: res.priceChanged,
+              serverPrice: res.serverPrice,
+              pendingVerification: res.pendingVerification,
             };
           }}
           onUseDailyFree={async () => {
             const target = unlockModalEpisode;
             const unlockedEntry = await claimDailyUnlock(story.id, target.id);
+            if (!unlockedEntry) throw new Error(lang === 'hi' ? 'आज का फ़्री अनलॉक उपलब्ध नहीं है।' : 'Daily unlock unavailable. Refresh the story.');
             setUnlockModalEpisode(null);
             setFeedbackMsg({ type: 'info', text: t('story.unlockSuccess') });
             await playEpisode(story, target, undefined, unlockedEntry);

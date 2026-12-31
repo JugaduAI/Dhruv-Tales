@@ -13,7 +13,7 @@ import { DEFAULT_COIN_PACKAGES } from '../_lib/defaultCoinPackages.js';
 
 const WALLET_COLUMNS = 'user_id,stars,lifetime_purchased,lifetime_spent,updated_at';
 const TRANSACTION_COLUMNS =
-  'id,user_id,type,stars,balance_after,episode_id,story_id,creator_id,note,created_at';
+  'id,user_id,type,stars,balance_after,razorpay_order_id,episode_id,story_id,creator_id,note,created_at';
 const UNLOCK_COLUMNS =
   'id,user_id,episode_id,story_id,creator_id,price_paid_stars,transaction_id,unlocked_at';
 const COIN_PACKAGE_COLUMNS =
@@ -60,6 +60,15 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
         .eq('id', 'economy')
         .maybeSingle(),
     ]);
+
+    if (walletRes.error || txRes.error) {
+      console.error('[api/coins/wallet] Failed to query wallet or transactions:', walletRes.error ?? txRes.error);
+      res.status(500).json({
+        code: 'wallet_read_failed',
+        error: 'Unable to load Star wallet right now.',
+      });
+      return;
+    }
 
     const wallet = mapWalletRow(uid, (walletRes.data as DbRow | null) ?? null);
     const transactions = ((txRes.data as DbRow[] | null) ?? []).map(mapTransactionRow);

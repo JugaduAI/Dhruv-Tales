@@ -1,3 +1,4 @@
+import { ActionGate } from '../utils/requestScope';
 import { useStudioPage, useStudioSearch } from '../hooks/useStudioPage';
 import { editSet, invalidateStudio, nextNumber, PAGE_SIZE, studioRead } from '../services/studio/studioPages';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -216,6 +217,7 @@ const StudioWorkspace: React.FC = () => {
       { displayName: string; email: string; phoneNumber?: string | null; userCode?: string | null }
     >
   >({});
+  const formGate = useRef(new ActionGate());
   const [busy, setBusy] = useState(false);
   const [banner, setBanner] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
@@ -356,7 +358,7 @@ const StudioWorkspace: React.FC = () => {
   useEffect(() => {
     setOwnerProfilesById({});
     if (!directoryMode || !directory.data || !isSupabaseConfigured) return;
-    const ids = directory.data.items.map(c=>c.ownerUid).filter(Boolean);
+    const ids = [...new Set(directory.data.items.map(c=>c.ownerUid).filter(Boolean))];
     if (!ids.length) return;
     let active = true;
     void supabase
@@ -389,7 +391,7 @@ const StudioWorkspace: React.FC = () => {
   useEffect(() => {
     if (!storyModalOpen && !episodeModalOpen && !deleteStoryTarget) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !busy) {
         if (deleteStoryTarget) setDeleteStoryTarget(null);
         else if (episodeModalOpen) setEpisodeModalOpen(false);
         else if (storyModalOpen) setStoryModalOpen(false);
@@ -397,7 +399,7 @@ const StudioWorkspace: React.FC = () => {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [storyModalOpen, episodeModalOpen, deleteStoryTarget]);
+  }, [storyModalOpen, episodeModalOpen, deleteStoryTarget, busy]);
 
   const myCreatorProfile = useMemo<Creator>(() => {
     if (!profile) {
@@ -481,6 +483,7 @@ const StudioWorkspace: React.FC = () => {
   }, [activeTab,storyKey,uid]);
   const prepareEditor = async (ep?: Episode) => {
     if (!selectedStory || busy) return;
+    if (!formGate.current.enter()) return;
     setBusy(true);
     try {
       const all = await fullEpisodes(selectedStory.id);
@@ -494,7 +497,7 @@ const StudioWorkspace: React.FC = () => {
       } else openCreateEpisode(nextNumber(all));
     } catch {
       setBanner({type:'error',text:lang==='hi'?'एपिसोड फिर से लोड करें।':'Refresh the episode list and retry.'});
-    } finally { setBusy(false); }
+    } finally { formGate.current.leave(); setBusy(false); }
   };
   // --- Story CRUD Handlers ---
   const openCreateStory = () => {
@@ -548,6 +551,7 @@ const StudioWorkspace: React.FC = () => {
       return;
     }
 
+    if (!formGate.current.enter()) return;
     setBusy(true);
     setBanner(null);
     try {
@@ -574,12 +578,13 @@ const StudioWorkspace: React.FC = () => {
         text: getSafeErrorMessage(err, 'Unable to save story.'),
       });
     } finally {
-      setBusy(false);
+      formGate.current.leave(); setBusy(false);
     }
   };
 
   const handleDeleteStory = async () => {
     if (!deleteStoryTarget) return;
+    if (!formGate.current.enter()) return;
     setBusy(true);
     setBanner(null);
     try {
@@ -600,7 +605,7 @@ const StudioWorkspace: React.FC = () => {
         text: getSafeErrorMessage(err, 'Unable to delete story.'),
       });
     } finally {
-      setBusy(false);
+      formGate.current.leave(); setBusy(false);
     }
   };
 
@@ -834,6 +839,7 @@ const StudioWorkspace: React.FC = () => {
       }
     }
 
+    if (!formGate.current.enter()) return;
     setBusy(true);
     setBanner(null);
     setEpisodeSaveConflict(null);
@@ -875,12 +881,10 @@ const StudioWorkspace: React.FC = () => {
 
       if (mode === 'update' && updateAudioSlot && typeof episodeForm.expectedAudioRevision !== 'number') {
         setEpisodeModalError('Unable to verify the current audio media revision. Click Refresh Latest before saving.');
-        setBusy(false);
         return;
       }
       if (mode === 'update' && updateVideoSlot && typeof episodeForm.expectedVideoRevision !== 'number') {
         setEpisodeModalError('Unable to verify the current video media revision. Click Refresh Latest before saving.');
-        setBusy(false);
         return;
       }
 
@@ -1084,12 +1088,13 @@ const StudioWorkspace: React.FC = () => {
         setBanner({ type: 'error', text: msg });
       }
     } finally {
-      setBusy(false);
+      formGate.current.leave(); setBusy(false);
     }
   };
 
   const handleRefreshLatestEpisode = async () => {
-    if (!episodeForm?.id) return;
+    if (!episodeForm?.id || !formGate.current.enter()) return;
+    setBusy(true);
     setRefreshingLatestEp(true);
     setEpisodeModalError(null);
     try {
@@ -1109,12 +1114,15 @@ const StudioWorkspace: React.FC = () => {
     } catch (err) {
       setEpisodeModalError(getSafeErrorMessage(err, 'Failed to refresh the latest episode version.'));
     } finally {
+      formGate.current.leave();
+      setBusy(false);
       setRefreshingLatestEp(false);
     }
   };
 
   const handleReorderEpisode = async (episodeId: string, direction: 'up' | 'down') => {
     if (!selectedStory) return;
+    if (!formGate.current.enter()) return;
     setBusy(true);
     setBanner(null);
     try {
@@ -1131,12 +1139,13 @@ const StudioWorkspace: React.FC = () => {
         text: getSafeErrorMessage(err, 'Unable to reorder episodes.'),
       });
     } finally {
-      setBusy(false);
+      formGate.current.leave(); setBusy(false);
     }
   };
 
   const handleDeleteEpisode = async (ep: Episode) => {
     if (!selectedStory) return;
+    if (!formGate.current.enter()) return;
     setBusy(true);
     setBanner(null);
     try {
@@ -1161,7 +1170,7 @@ const StudioWorkspace: React.FC = () => {
         text: getSafeErrorMessage(err, 'Unable to delete episode.'),
       });
     } finally {
-      setBusy(false);
+      formGate.current.leave(); setBusy(false);
     }
   };
 

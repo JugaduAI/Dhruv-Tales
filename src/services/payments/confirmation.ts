@@ -1,4 +1,4 @@
-import type {CoinTransaction} from '../../types';
+import type {CoinTransaction} from '../../types/index.js';
 
 export function matchingPurchase(tx: CoinTransaction, uid:string, paymentId:string, stars:number) {
   return /^[a-zA-Z0-9_-]+$/.test(paymentId) && tx.id === 'rzp_' + paymentId &&

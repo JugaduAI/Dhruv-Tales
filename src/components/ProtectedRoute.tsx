@@ -74,14 +74,14 @@ export const ProtectedRoute: React.FC<ProtectedRouteProps> = ({ allowedRoles, ch
                 ? ('disabled' as const)
                 : ('role' as const),
         };
-  if (check.allowed) {
-    return <>{children}</>;
+  if (check.allowed && authUser && authUser.id === profile?.uid && !profileSyncError) {
+    return <React.Fragment key={authUser.id}>{children}</React.Fragment>;
   }
 
   // If the user is offline (or lost connection during profile sync), show an honest Offline state
   // instead of a false "Access Restricted" role error.
 
-  if (isOfflineBlock) {
+  if (isOfflineBlock || profileSyncError || (authUser && profile && authUser.id !== profile.uid)) {
     const handleRetry = async () => {
       setRetrying(true);
       try {
@@ -103,12 +103,13 @@ export const ProtectedRoute: React.FC<ProtectedRouteProps> = ({ allowedRoles, ch
             </div>
             <div className="space-y-1.5">
               <h1 className="font-display text-2xl sm:text-3xl font-semibold text-[#F5F3EE]">
-                {lang === 'hi' ? 'आप अभी ऑफ़लाइन हैं' : "You're Currently Offline"}
+                {isOfflineBlock ? (lang === 'hi' ? 'आप अभी ऑफ़लाइन हैं' : "You're Currently Offline")
+                  : (lang === 'hi' ? 'खाते की पुष्टि नहीं हुई' : 'Account verification pending')}
               </h1>
               <p className="text-sm text-[#A39E93] leading-relaxed">
                 {lang === 'hi'
-                  ? 'इंटरनेट कनेक्शन न होने के कारण आपकी भूमिका सत्यापित नहीं हो सकी। इंटरनेट वापस आते ही यह पेज अपने-आप खुल जाएगा।'
-                  : 'We could not verify your account access because your device is offline. Reconnect to the internet and this section will unlock automatically.'}
+                  ? 'आपकी भूमिका की पुष्टि नहीं हुई। कनेक्शन जाँचकर दोबारा कोशिश करें।'
+                  : 'We could not verify your account access. Check your connection and retry.'}
               </p>
             </div>
           </div>

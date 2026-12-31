@@ -1,3 +1,4 @@
+import { batchStories } from '../cache/batchStories';
 import { isSupabaseConfigured, supabase } from '../../lib/supabase';
 import type { Category, Creator, Episode, SiteSettings, Story } from '../../types';
 import {
@@ -444,8 +445,8 @@ export async function fetchStoriesPage(
       }
     },
     {
-      forceRefresh: options?.forceRefresh,
-      shouldCache: (res) => !res.error,
+      forceRefresh: options?.forceRefresh || filters.includeNonPublished,
+      shouldCache: (res) => !res.error && !filters.includeNonPublished,
     }
   );
 }
@@ -511,11 +512,6 @@ export async function fetchEpisodesPage(params: {
       }
 
       const episodes = (Array.isArray(data) ? (data as DbRow[]) : []).map(mapEpisodeRow);
-      if (!params.includeDeleted) {
-        for (const ep of episodes) {
-          cacheEpisodeRecord(ep);
-        }
-      }
       const totalCount = typeof count === 'number' ? count : episodes.length;
       return {
         episodes,
@@ -526,8 +522,9 @@ export async function fetchEpisodesPage(params: {
       };
     },
     {
-      forceRefresh: params.forceRefresh,
-      shouldCache: (res) => !res.error,
+      forceRefresh: params.forceRefresh || params.includeDeleted,
+      shouldCache: (res) => !res.error && !params.includeDeleted,
+      onCommit: res => { for (const ep of res.episodes) cacheEpisodeRecord(ep); },
     }
   );
 }
@@ -637,13 +634,10 @@ export async function fetchEpisodeByNumber(
           .maybeSingle()
       );
       if (error || !data) return null;
-      const ep = mapEpisodeRow(data as DbRow);
-      if (!ep.isDeleted) {
-        publicAppCache.set(`catalog:episode:${ep.id}`, ep, CACHE_TTLS.EPISODE_META_MS);
-      }
-      return ep;
+      return mapEpisodeRow(data as DbRow);
     },
-    { shouldCache: (val) => val !== null && !val.isDeleted }
+    { shouldCache: (val) => val !== null && !val.isDeleted,
+      onCommit: ep => { if (ep) cacheEpisodeRecord(ep); } }
   );
 }
 
@@ -685,13 +679,12 @@ export async function fetchNearestEpisode(
         return query.order('id', { ascending: true }).limit(1).maybeSingle();
       });
       if (error || !data) return null;
-      const ep = mapEpisodeRow(data as DbRow);
-      cacheEpisodeRecord(ep);
-      return ep;
+      return mapEpisodeRow(data as DbRow);
     },
     {
       forceRefresh: options?.forceRefresh,
       shouldCache: (val) => val !== null && !val.isDeleted,
+      onCommit: ep => { if (ep) cacheEpisodeRecord(ep); },
     }
   );
 }
@@ -778,36 +771,11 @@ export async function fetchStoriesByIds(
   ).slice(0, cap);
   if (uniqueIds.length === 0) return [];
 
-  const results: Story[] = [];
-  const missing: string[] = [];
-
-  for (const id of uniqueIds) {
-    if (!options?.forceRefresh) {
-      const cached = publicAppCache.get<Story>(`catalog:story:${id}`);
-      if (cached) {
-        results.push(cached);
-        continue;
-      }
-    }
-    missing.push(id);
-  }
-
-  for (let i = 0; i < missing.length; i += 25) {
-    const chunk = missing.slice(i, i + 25);
-    const { data, error } = await supabase
-      .from('stories')
-      .select(STORY_COLUMNS)
-      .in('id', chunk)
-      .eq('is_deleted', false);
-    if (error || !data) continue;
-    for (const row of data as DbRow[]) {
-      const story = mapStoryRow(row);
-      publicAppCache.set(`catalog:story:${story.id}`, story, CACHE_TTLS.STORY_META_MS);
-      results.push(story);
-    }
-  }
-
-  return results;
+  return batchStories(uniqueIds, async chunk => {
+    const { data, error } = await supabase.from('stories').select(STORY_COLUMNS)
+      .in('id', chunk).eq('is_deleted', false);
+    return error || !data ? [] : (data as DbRow[]).map(mapStoryRow);
+  }, Boolean(options?.forceRefresh));
 }
 
 /**
@@ -1003,9 +971,6 @@ export async function fetchHomepageCatalogBundle(
         const addRows = (rows: unknown[] | null) => {
           if (!rows) return;
           const mapped = (rows as DbRow[]).map(mapStoryRow);
-          for (const st of mapped) {
-            publicAppCache.set(`catalog:story:${st.id}`, st, CACHE_TTLS.STORY_META_MS);
-          }
           merged = mergeUniqueStories(merged, mapped);
         };
 
@@ -1038,6 +1003,9 @@ export async function fetchHomepageCatalogBundle(
     {
       forceRefresh: options?.forceRefresh,
       shouldCache: (bundle) => !bundle.error,
+      onCommit: bundle => {
+        for (const story of bundle.stories) publicAppCache.set(`catalog:story:${story.id}`, story, CACHE_TTLS.STORY_META_MS);
+      },
     }
   );
 }

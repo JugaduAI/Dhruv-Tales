@@ -371,6 +371,7 @@ export function mapTransactionRow(row: DbRow): CoinTransaction {
   return {
     id: String(row.id ?? ''),
     uid: String(row.user_id ?? ''),
+    ...(typeof row.razorpay_order_id === 'string' ? { orderId: row.razorpay_order_id } : {}),
     type,
     amount: typeof row.stars === 'number' ? Math.trunc(row.stars) : 0,
     balanceAfter:

@@ -1,3 +1,6 @@
+import { PasswordRecovery } from '../components/PasswordRecovery';
+import { supabase, isSupabaseConfigured } from '../lib/supabase';
+import { ActionGate } from '../utils/requestScope';
 import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
@@ -43,7 +46,7 @@ export const ProfilePage: React.FC = () => {
     firebaseUser,
     profile,
     profileSyncError,
-    authReady,
+    authReady, recoveryUid, finishRecovery,
     isVerifiedUser,
     preferredFormat,
     wallet,
@@ -133,21 +136,44 @@ export const ProfilePage: React.FC = () => {
   useEffect(() => {
     if (!confirmDeleteOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setConfirmDeleteOpen(false);
+      if (e.key === 'Escape' && !deleteBusy) setConfirmDeleteOpen(false);
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [confirmDeleteOpen]);
+  }, [confirmDeleteOpen, deleteBusy]);
 
+  const formGate = React.useRef(new ActionGate());
+  const [passwordUpdatedFor,setPasswordUpdatedFor] = useState('');
+  const sendReset = async () => {
+    if (!formGate.current.enter()) return;
+    setAuthBusy(true);
+    setAuthInfo(null);
+    setAuthError(null);
+    try {
+      if (!isSupabaseConfigured || !email.trim()) throw Error();
+      const {error} = await supabase.auth.resetPasswordForEmail(email.trim(), {
+        redirectTo: window.location.origin + '/',
+      });
+      if (error) throw error;
+      setAuthInfo(lang === 'hi' ? 'यदि खाता मौजूद है तो ईमेल में पासवर्ड लिंक देखें।' : 'If this account exists, check your email for a password reset link.');
+    } catch {
+      setAuthError(lang === 'hi' ? 'ईमेल जाँचें और कुछ देर बाद फिर कोशिश करें।' : 'Check your email address and try again later.');
+    } finally {
+      formGate.current.leave();
+      setAuthBusy(false);
+    }
+  };
   const handleGoogleSignIn = async () => {
     setAuthError(null);
     setAuthInfo(null);
+    if (!formGate.current.enter()) return;
     setAuthBusy(true);
     try {
       await loginWithGoogle();
     } catch (err) {
       setAuthError(getSafeErrorMessage(err, 'Google sign-in failed.'));
     } finally {
+      formGate.current.leave();
       setAuthBusy(false);
     }
   };
@@ -165,6 +191,7 @@ export const ProfilePage: React.FC = () => {
       return;
     }
 
+    if (!formGate.current.enter()) return;
     setAuthBusy(true);
     try {
       if (authMode === 'login') {
@@ -187,6 +214,7 @@ export const ProfilePage: React.FC = () => {
         setAuthError(getSafeErrorMessage(err, 'Authentication failed.'));
       }
     } finally {
+      formGate.current.leave();
       setAuthBusy(false);
     }
   };
@@ -242,6 +270,7 @@ export const ProfilePage: React.FC = () => {
   };
 
   const handleConfirmDelete = async () => {
+    if (!formGate.current.enter()) return;
     setDeleteBusy(true);
     setDeleteError(null);
     try {
@@ -254,9 +283,10 @@ export const ProfilePage: React.FC = () => {
           'For security, please sign out and sign back in right before deleting your account.'
         );
       } else {
-        setDeleteError(getSafeErrorMessage(err, 'Account deletion failed.'));
+        setDeleteError(getSafeErrorMessage(err, 'Could not finish clearing activity.'));
       }
     } finally {
+      formGate.current.leave();
       setDeleteBusy(false);
     }
   };
@@ -446,6 +476,10 @@ export const ProfilePage: React.FC = () => {
               </div>
             </div>
 
+            {authMode === 'login' && <button type="button" disabled={authBusy} onClick={sendReset}
+              className="min-h-11 text-sm text-[#E5A93C]">
+              {lang === 'hi' ? 'पासवर्ड भूल गए? ईमेल लिंक भेजें' : 'Forgot password? Email a reset link'}
+            </button>}
             {authInfo && (
               <p
                 role="status"
@@ -479,6 +513,12 @@ export const ProfilePage: React.FC = () => {
         </section>
       ) : (
         <div className="space-y-8">
+          {firebaseUser && recoveryUid === firebaseUser.id ?
+            <PasswordRecovery key={firebaseUser.id} uid={firebaseUser.id} onDone={()=>{
+              setPasswordUpdatedFor(firebaseUser.id);
+              finishRecovery();
+            }}/> : firebaseUser && passwordUpdatedFor === firebaseUser.id ?
+            <p role="status">{lang === 'hi' ? 'पासवर्ड बदल गया।' : 'Password updated.'}</p> : null}
           {/* Email verification notice if unverified */}
           {!isVerifiedUser && (
             <div className="rounded-2xl bg-[#1C1C22] border border-[#E5A93C]/40 p-5 space-y-3">

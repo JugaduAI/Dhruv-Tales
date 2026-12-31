@@ -494,7 +494,6 @@ export async function deleteAccountAndData(user: User): Promise<void> {
     supabase.from('listening_history').delete().eq('user_id', uid),
     supabase.from('bookmarks').delete().eq('user_id', uid),
     supabase.from('story_choices').delete().eq('user_id', uid),
-    supabase.from('daily_unlocks').delete().eq('user_id', uid),
     supabase.from('creator_requests').delete().eq('user_id', uid),
   ]);
 

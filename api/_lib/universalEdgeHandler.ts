@@ -1052,7 +1052,7 @@ async function handleCoinsWalletEdge(
         { headers }
       ),
       fetch(
-        `${supabaseUrl}/rest/v1/transactions?user_id=eq.${encUid}&select=id,user_id,type,stars,balance_after,episode_id,story_id,creator_id,note,created_at&order=created_at.desc&limit=200`,
+        `${supabaseUrl}/rest/v1/transactions?user_id=eq.${encUid}&select=id,user_id,type,stars,balance_after,episode_id,story_id,creator_id,note,created_at,razorpay_order_id&order=created_at.desc&limit=200`,
         { headers }
       ),
       fetch(
@@ -1069,8 +1069,23 @@ async function handleCoinsWalletEdge(
       ),
     ]);
 
-    const walletRows = walletResp.ok ? ((await walletResp.json()) as DbRow[]) : [];
-    const txRows = txResp.ok ? ((await txResp.json()) as DbRow[]) : [];
+    if (!walletResp.ok || !txResp.ok) {
+      return jsonResponse(
+        { code: 'wallet_read_failed', error: 'Unable to load Star wallet right now.' },
+        500,
+        cors
+      );
+    }
+
+    const walletRows = (await walletResp.json().catch(() => null)) as DbRow[] | null;
+    const txRows = (await txResp.json().catch(() => null)) as DbRow[] | null;
+    if (!Array.isArray(walletRows) || !Array.isArray(txRows)) {
+      return jsonResponse(
+        { code: 'wallet_read_failed', error: 'Unable to load Star wallet right now.' },
+        500,
+        cors
+      );
+    }
 
     let unlockRows: DbRow[] = [];
     let unlocksOk = unlocksResp.ok;
@@ -1306,7 +1321,67 @@ async function handleCoinsUnlockEdge(
   }
 
   try {
-    const rpcResp = await fetch(`${authCheck.supabaseUrl}/rest/v1/rpc/unlock_episode`, {
+    const rawExpectedPrice = body.expectedPrice;
+    const hasExpectedPrice =
+      typeof rawExpectedPrice === 'number' &&
+      Number.isSafeInteger(rawExpectedPrice) &&
+      rawExpectedPrice >= 0;
+
+    if (!hasExpectedPrice) { return jsonResponse({code:'price_required',error:'Refresh the episode price.'}, 400, cors); }
+    {
+      const hdrs = supabaseServiceHeaders(authCheck.serviceRoleKey);
+      const encUid = encodeURIComponent(authCheck.uid);
+      const encEp = encodeURIComponent(episodeId);
+      const [epResp, unlockResp] = await Promise.all([
+        fetch(
+          `${authCheck.supabaseUrl}/rest/v1/episodes?id=eq.${encEp}&select=id,story_id,price_stars,is_deleted&limit=1`,
+          { headers: hdrs }
+        ),
+        fetch(
+          `${authCheck.supabaseUrl}/rest/v1/unlocks?user_id=eq.${encUid}&episode_id=eq.${encEp}&select=id&limit=1`,
+          { headers: hdrs }
+        ),
+      ]);
+      if (!epResp.ok || !unlockResp.ok) throw new Error('Price check unavailable');
+      const epRows = await epResp.json() as DbRow[];
+      const unlockRows = await unlockResp.json() as DbRow[];
+      if (!Array.isArray(epRows) || !Array.isArray(unlockRows)) throw new Error('Invalid price check');
+      const epRow = epRows[0];
+      if (!epRow || epRow.is_deleted !== false) { return jsonResponse({code:'episode_not_found',error:'Episode unavailable.'}, 404, cors); }
+      if (!epRow.story_id || !Number.isSafeInteger(epRow.price_stars)) throw new Error('Invalid episode');
+      if (unlockRows.length === 0) {
+        const storyId = typeof epRow.story_id === 'string' ? epRow.story_id : '';
+        let serverPrice = Math.max(0, Number(epRow.price_stars ?? 0));
+        if (storyId) {
+          const storyResp = await fetch(
+            `${authCheck.supabaseUrl}/rest/v1/stories?id=eq.${encodeURIComponent(storyId)}&select=price_override_coins&limit=1`,
+            { headers: hdrs }
+          );
+          const storyRows = storyResp.ok ? ((await storyResp.json().catch(() => [])) as DbRow[]) : [];
+          if (!Array.isArray(storyRows) || !storyRows[0]) throw new Error('Story unavailable');
+          const override = storyRows[0].price_override_coins;
+          if (override !== null && !Number.isSafeInteger(override)) throw new Error('Invalid price');
+          if (typeof override === 'number' && Number.isFinite(override) && override >= 0) {
+            serverPrice = Math.floor(override);
+          }
+        }
+        if (serverPrice > rawExpectedPrice) {
+          return jsonResponse(
+            {
+              code: 'price_changed',
+              error: `Episode price updated to ${serverPrice} Stars. Please review and confirm before unlocking.`,
+              effectivePrice: serverPrice,
+              requiredCoins: serverPrice,
+              expectedPrice: rawExpectedPrice,
+            },
+            409,
+            cors
+          );
+        }
+      }
+    }
+
+    const rpcResp = await fetch(`${authCheck.supabaseUrl}/rest/v1/rpc/unlock_episode_checked`, {
       method: 'POST',
       headers: supabaseServiceHeaders(authCheck.serviceRoleKey, {
         'Content-Type': 'application/json',
@@ -1314,6 +1389,7 @@ async function handleCoinsUnlockEdge(
       body: JSON.stringify({
         p_user: authCheck.uid,
         p_episode: episodeId,
+        p_max_price: rawExpectedPrice,
       }),
     });
 
@@ -1326,6 +1402,13 @@ async function handleCoinsUnlockEdge(
       );
     }
 
+    if (result.status === 'price_changed' && typeof result.effectivePrice === 'number' &&
+        Number.isSafeInteger(result.effectivePrice) && result.effectivePrice > rawExpectedPrice) {
+      return jsonResponse({code:'price_changed',error:'Review the updated price.',effectivePrice:result.effectivePrice}, 409, cors);
+    }
+    if (result.status === 'daily_access') {
+      return jsonResponse({code:'daily_access',error:'Already unlocked. Refresh this story.'}, 409, cors);
+    }
     if (!validUnlockResult(result, authCheck.uid, episodeId)) {
       throw new Error('Unconfirmed unlock result');
     }

@@ -258,12 +258,12 @@
     "reqStatusRejected": "Application Needs Revision",
     "walletHeading": "Star Wallet",
     "walletDesc": "Buy star packages, inspect your immutable star ledger, and view permanently unlocked episodes.",
-    "dangerZone": "Delete Account",
-    "dangerDesc": "Permanently remove your profile, listening history, interactive choices, bookmarks, daily unlocks, and Dhruv Tales account.",
-    "deleteBtn": "Delete My Account",
-    "confirmDeleteTitle": "Permanently delete account?",
-    "confirmDeleteBody": "This action cannot be undone. All your profile data, interactive story paths, bookmarks, and playback progress will be deleted.",
-    "confirmDeleteBtn": "Yes, Delete Account"
+    "dangerZone": "Clear account activity",
+    "dangerDesc": "Remove saved activity and your creator request, then sign out. Your login, profile, Stars and unlocks remain.",
+    "deleteBtn": "Clear activity",
+    "confirmDeleteTitle": "Clear activity and sign out?",
+    "confirmDeleteBody": "This removes synced history, bookmarks, choices and creator requests where permitted. It cannot be undone. Your account remains active.",
+    "confirmDeleteBtn": "Clear and sign out"
   },
   "wallet": {
     "title": "Star Wallet",

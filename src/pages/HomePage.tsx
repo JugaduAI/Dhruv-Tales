@@ -117,7 +117,7 @@ export const HomePage: React.FC = () => {
       return;
     }
     const timer = window.setInterval(() => {
-      setSlideIndex((prev) => getNextSlideIndex(prev, heroSlides.length, 1));
+      if (!document.hidden) setSlideIndex((prev) => getNextSlideIndex(prev, heroSlides.length, 1));
     }, 5000);
     return () => window.clearInterval(timer);
   }, [heroSlides.length]);
@@ -135,13 +135,18 @@ export const HomePage: React.FC = () => {
     );
     if (missingIds.length === 0) return;
     missingIds.forEach((id) => attemptedHistoryStoryIdsRef.current.add(id));
-    let cancelled = false;
+    let cancelled = false, completed = false;
+    const release = () => {
+      missingIds.forEach(id => attemptedHistoryStoryIdsRef.current.delete(id));
+    };
     void fetchStoriesByIds(missingIds).then((fetched) => {
+      completed = true;
       if (!cancelled && fetched.length > 0) {
         upsertStories(fetched);
       }
-    });
+    }).catch(() => { if (!cancelled) release(); });
     return () => {
+      if (!completed) release();
       cancelled = true;
     };
   }, [history, stories, upsertStories]);
