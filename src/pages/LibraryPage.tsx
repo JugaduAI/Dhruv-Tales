@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Play, Trash2, UserCheck } from 'lucide-react';
+import { Play, RotateCcw, Trash2, UserCheck } from 'lucide-react';
 import { StoryArtwork } from '../components/StoryArtwork';
 import { StoryCard } from '../components/StoryCard';
 import { useAudioPlayer } from '../hooks/useAudioPlayer';
@@ -270,11 +270,20 @@ export const LibraryPage: React.FC = () => {
                   </div>
                   <button
                     type="button"
-                    onClick={() => void playEpisode(story, ep)}
+                    onClick={() => void playEpisode(story, ep, item.completed ? 0 : undefined)}
                     className="min-h-[44px] px-4 rounded-xl bg-[#E5A93C] text-[#0B0B0E] text-xs font-semibold hover:bg-[#F3C669] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
                   >
-                    <Play className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
-                    {t('library.resumeLabel')}
+                    {item.completed ? (
+                      <>
+                        <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                        {lang === 'hi' ? 'पुनः चलाएँ' : 'Replay'}
+                      </>
+                    ) : (
+                      <>
+                        <Play className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
+                        {t('library.resumeLabel')}
+                      </>
+                    )}
                   </button>
                 </div>
               );

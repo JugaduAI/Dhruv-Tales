@@ -16,7 +16,10 @@ import type {
 } from '../../types';
 import { slugify } from '../studio/studioAnalytics';
 import { invalidatePlaybackUrlCache } from '../media';
-import { invalidateCatalogCaches } from '../cache/appCache';
+import {
+  getPrivateCache,
+  invalidateCatalogCaches,
+} from '../cache/appCache';
 import {
   DUPLICATE_CREATOR_ERROR,
   formatCreatorHandle,
@@ -214,16 +217,139 @@ export async function fetchCreatorOwnStories(ownerUid: string): Promise<Story[]>
   return (data ?? []).map((row) => mapStoryRow(row as DbRow));
 }
 
-export async function fetchStudioWorkspaceData(
-  ownerUid: string,
-  isAdmin: boolean
-): Promise<{
+export interface StudioWorkspaceData {
   stories: Story[];
   episodes: Episode[];
   history: ListeningHistoryEntry[];
-}> {
+  truncated: {
+    stories: boolean;
+    episodes: boolean;
+    history: boolean;
+  };
+}
+
+export const STUDIO_STORIES_LIMIT = 500;
+export const STUDIO_EPISODES_LIMIT = 2000;
+export const STUDIO_HISTORY_LIMIT = 500;
+export const STUDIO_SUMMARY_CACHE_TTL_MS = 60_000;
+
+export interface CreatorStudioSummary {
+  scopeOwnerUid: string | null;
+  totalStories: number;
+  publishedStories: number;
+  draftStories: number;
+  archivedStories: number;
+  totalEpisodes: number;
+  totalPlays: number;
+  uniqueListeners: number;
+  completedListens: number;
+}
+
+function toSafeNonNegInt(value: unknown): number | null {
+  const num = typeof value === 'number' ? value : typeof value === 'string' && value.trim() !== '' ? Number(value) : NaN;
+  if (!Number.isFinite(num) || num < 0) return null;
+  return Math.floor(num);
+}
+
+/**
+ * Strictly validates the JSON payload returned by public.get_creator_studio_summary.
+ * Returns null if the payload is missing or malformed so callers never show fabricated zeros.
+ */
+export function parseCreatorStudioSummary(raw: unknown): CreatorStudioSummary | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const row = raw as Record<string, unknown>;
+
+  const totalStories = toSafeNonNegInt(row.totalStories);
+  const publishedStories = toSafeNonNegInt(row.publishedStories);
+  const draftStories = toSafeNonNegInt(row.draftStories);
+  const archivedStories = toSafeNonNegInt(row.archivedStories);
+  const totalEpisodes = toSafeNonNegInt(row.totalEpisodes);
+  const totalPlays = toSafeNonNegInt(row.totalPlays);
+  const uniqueListeners = toSafeNonNegInt(row.uniqueListeners);
+  const completedListens = toSafeNonNegInt(row.completedListens);
+
+  if (
+    totalStories === null ||
+    publishedStories === null ||
+    draftStories === null ||
+    archivedStories === null ||
+    totalEpisodes === null ||
+    totalPlays === null ||
+    uniqueListeners === null ||
+    completedListens === null
+  ) {
+    return null;
+  }
+
+  const scopeOwnerUid =
+    row.scopeOwnerUid === null || row.scopeOwnerUid === undefined
+      ? null
+      : typeof row.scopeOwnerUid === 'string' && row.scopeOwnerUid.trim()
+        ? row.scopeOwnerUid.trim()
+        : null;
+
+  return {
+    scopeOwnerUid,
+    totalStories,
+    publishedStories,
+    draftStories,
+    archivedStories,
+    totalEpisodes,
+    totalPlays,
+    uniqueListeners,
+    completedListens,
+  };
+}
+
+export function invalidateCreatorStudioSummaryCache(callerScopeUid: string): void {
+  if (!callerScopeUid) return;
+  getPrivateCache(callerScopeUid).invalidatePrefix('studio:summary:');
+}
+
+export async function fetchCreatorStudioSummary(
+  ownerUid: string | null,
+  callerScopeUid: string,
+  options?: { forceRefresh?: boolean }
+): Promise<CreatorStudioSummary | null> {
+  if (!callerScopeUid || !isSupabaseConfigured) return null;
+  const normalizedOwner =
+    typeof ownerUid === 'string' && UUID_REGEX.test(ownerUid.trim()) ? ownerUid.trim() : null;
+  if (ownerUid !== null && normalizedOwner === null) {
+    return null;
+  }
+
+  const cacheKey = `studio:summary:${normalizedOwner ?? 'platform'}`;
+  const privateCache = getPrivateCache(callerScopeUid);
+  return privateCache.getOrLoad<CreatorStudioSummary | null>(
+    cacheKey,
+    STUDIO_SUMMARY_CACHE_TTL_MS,
+    async () => {
+      const { data, error } = await supabase.rpc('get_creator_studio_summary', {
+        p_owner_uid: normalizedOwner,
+      });
+      if (error || !data) {
+        return null;
+      }
+      return parseCreatorStudioSummary(data);
+    },
+    {
+      forceRefresh: options?.forceRefresh,
+      shouldCache: (val) => val !== null,
+    }
+  );
+}
+
+export async function fetchStudioWorkspaceData(
+  ownerUid: string,
+  isAdmin: boolean
+): Promise<StudioWorkspaceData> {
   if (!ownerUid || !isSupabaseConfigured) {
-    return { stories: [], episodes: [], history: [] };
+    return {
+      stories: [],
+      episodes: [],
+      history: [],
+      truncated: { stories: false, episodes: false, history: false },
+    };
   }
 
   const storiesQuery = isAdmin
@@ -232,14 +358,14 @@ export async function fetchStudioWorkspaceData(
         .select(STORY_COLUMNS)
         .eq('is_deleted', false)
         .order('updated_at', { ascending: false })
-        .limit(500)
+        .limit(STUDIO_STORIES_LIMIT)
     : supabase
         .from('stories')
         .select(STORY_COLUMNS)
         .eq('creator_owner_uid', ownerUid)
         .eq('is_deleted', false)
         .order('updated_at', { ascending: false })
-        .limit(500);
+        .limit(STUDIO_STORIES_LIMIT);
 
   const episodesPromise = runWithEpisodeColumnsFallback((cols) =>
     isAdmin
@@ -248,14 +374,14 @@ export async function fetchStudioWorkspaceData(
           .select(cols)
           .eq('is_deleted', false)
           .order('episode_number', { ascending: true })
-          .limit(2000)
+          .limit(STUDIO_EPISODES_LIMIT)
       : supabase
           .from('episodes')
           .select(cols)
           .eq('creator_owner_uid', ownerUid)
           .eq('is_deleted', false)
           .order('episode_number', { ascending: true })
-          .limit(2000)
+          .limit(STUDIO_EPISODES_LIMIT)
   );
 
   const historyQuery = isAdmin
@@ -263,13 +389,13 @@ export async function fetchStudioWorkspaceData(
         .from('listening_history')
         .select(STUDIO_HISTORY_COLUMNS)
         .order('updated_at', { ascending: false })
-        .limit(500)
+        .limit(STUDIO_HISTORY_LIMIT)
     : supabase
         .from('listening_history')
         .select(STUDIO_HISTORY_COLUMNS)
         .eq('story_owner_uid', ownerUid)
         .order('updated_at', { ascending: false })
-        .limit(500);
+        .limit(STUDIO_HISTORY_LIMIT);
 
   const [storiesRes, episodesRes, historyRes] = await Promise.all([
     storiesQuery,
@@ -284,14 +410,19 @@ export async function fetchStudioWorkspaceData(
     throw new Error(episodesRes.error.message);
   }
 
+  const storiesRows = storiesRes.data ?? [];
+  const episodesRows = Array.isArray(episodesRes.data) ? episodesRes.data : [];
+  const historyRows = historyRes.error ? [] : (historyRes.data ?? []);
+
   return {
-    stories: (storiesRes.data ?? []).map((row) => mapStoryRow(row as DbRow)),
-    episodes: (Array.isArray(episodesRes.data) ? episodesRes.data : []).map((row) =>
-      mapEpisodeRow(row as DbRow)
-    ),
-    history: historyRes.error
-      ? []
-      : (historyRes.data ?? []).map((row) => mapListeningHistoryRow(row as DbRow)),
+    stories: storiesRows.map((row) => mapStoryRow(row as DbRow)),
+    episodes: episodesRows.map((row) => mapEpisodeRow(row as DbRow)),
+    history: historyRows.map((row) => mapListeningHistoryRow(row as DbRow)),
+    truncated: {
+      stories: storiesRows.length >= STUDIO_STORIES_LIMIT,
+      episodes: episodesRows.length >= STUDIO_EPISODES_LIMIT,
+      history: !historyRes.error && historyRows.length >= STUDIO_HISTORY_LIMIT,
+    },
   };
 }
 

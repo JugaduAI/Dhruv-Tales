@@ -100,7 +100,7 @@ export const AdminHealthDiagnosticsCard: React.FC = () => {
         </div>
 
         <div className="rounded-lg bg-[#0E0E12] border border-white/[0.07] p-3">
-          <p className="text-[11px] text-[#9B968B]">Cache Hit Rate</p>
+          <p className="text-[11px] text-[#9B968B]">Public Catalog Cache</p>
           <p className="mt-1 text-lg font-semibold text-[#F5F3EE] tabular-nums">
             {publicCache.hits + publicCache.misses > 0 ? `${publicCache.hitRatePct}%` : '—'}
           </p>
@@ -110,15 +110,22 @@ export const AdminHealthDiagnosticsCard: React.FC = () => {
         </div>
 
         <div className="rounded-lg bg-[#0E0E12] border border-white/[0.07] p-3">
-          <p className="text-[11px] text-[#9B968B]">Coalesced / Size</p>
+          <p className="text-[11px] text-[#9B968B]">Catalog Coalesced</p>
           <p className="mt-1 text-lg font-semibold text-[#F5F3EE] tabular-nums">
             {publicCache.coalesced}
           </p>
           <p className="text-[11px] text-[#7E796F] tabular-nums">
-            {publicCache.size} cached entries
+            {publicCache.size} cached keys
           </p>
         </div>
       </div>
+
+      <p className="text-[11px] text-[#8A857B]">
+        API Requests tracks <code className="text-[#B8B2A6]">/api/*</code> worker calls only.
+        Public Catalog Cache tracks shared Supabase metadata reads (categories, stories, episodes,
+        site settings); cold single-pass navigation (e.g. Home &rarr; Wallet &rarr; Admin) records
+        initial misses until catalog keys are queried again or served from React state.
+      </p>
 
       <div className="rounded-lg bg-[#0E0E12] border border-white/[0.07] overflow-hidden">
         <div className="px-3 py-2 border-b border-white/[0.07] flex items-center justify-between">

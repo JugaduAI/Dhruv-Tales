@@ -15,6 +15,7 @@ import {
   resolveSectionStories,
 } from '../services/siteSettings/siteSettingsPure';
 import { collectMissingReferenceIds } from '../services/player/episodeWindow';
+import { resolveStoryContinueEntry } from '../services/player/progressSync';
 import {
   fetchEpisodeById,
   fetchEpisodeByNumber,
@@ -82,9 +83,11 @@ export const HomePage: React.FC = () => {
 
   const progressByStoryId = useMemo(() => {
     const map: Record<string, ListeningHistoryEntry> = {};
-    for (const item of history) {
-      if (!map[item.storyId]) {
-        map[item.storyId] = item;
+    const storyIds = new Set(history.map((item) => item.storyId));
+    for (const storyId of storyIds) {
+      const entry = resolveStoryContinueEntry(history, storyId);
+      if (entry) {
+        map[storyId] = entry;
       }
     }
     return map;
@@ -148,6 +151,8 @@ export const HomePage: React.FC = () => {
     const list: Story[] = [];
     for (const item of history) {
       if (seen.has(item.storyId)) continue;
+      const inProgress = progressByStoryId[item.storyId];
+      if (!inProgress) continue;
       const story = storiesById.get(item.storyId);
       if (story) {
         seen.add(story.id);
@@ -155,7 +160,7 @@ export const HomePage: React.FC = () => {
       }
     }
     return list;
-  }, [history, storiesById]);
+  }, [history, progressByStoryId, storiesById]);
 
   const orderedSections = useMemo(
     () =>

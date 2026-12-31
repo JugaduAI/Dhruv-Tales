@@ -614,7 +614,8 @@ export const StoryDetailsPage: React.FC = () => {
       economySettings,
     });
     if (access.allowed) {
-      await playEpisode(story, ep);
+      const priorEntry = history.find((h) => h.episodeId === ep.id);
+      await playEpisode(story, ep, priorEntry?.completed ? 0 : undefined);
       return;
     }
 
@@ -749,7 +750,9 @@ export const StoryDetailsPage: React.FC = () => {
                 <>
                   <Play className="w-4 h-4 fill-current" aria-hidden="true" />
                   {latestStoryProgress
-                    ? `${t('story.resumeEpisode')} ${latestStoryProgress.episodeNumber}`
+                    ? latestStoryProgress.completed
+                      ? `${lang === 'hi' ? 'पुनः चलाएँ Ep.' : 'Replay Ep.'} ${latestStoryProgress.episodeNumber}`
+                      : `${t('story.resumeEpisode')} ${latestStoryProgress.episodeNumber}`
                     : t('story.playFirst')}
                 </>
               )}

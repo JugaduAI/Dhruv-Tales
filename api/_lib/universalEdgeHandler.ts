@@ -219,6 +219,7 @@ async function verifySupabaseJwtEdge(
       uid: string;
       email: string;
       profile: ReturnType<typeof mapProfileRow> | null;
+      sessionRow: DbRow | null;
       supabaseUrl: string;
       serviceRoleKey: string;
     }
@@ -287,6 +288,7 @@ async function verifySupabaseJwtEdge(
   }
 
   let profile: ReturnType<typeof mapProfileRow> | null = null;
+  let sessionRow: DbRow | null = null;
   if (cfg.serviceRoleKey) {
     try {
       const [profileResp, sessionResp] = await Promise.all([
@@ -301,8 +303,9 @@ async function verifySupabaseJwtEdge(
       ]);
       const profileRows = profileResp.ok ? ((await profileResp.json()) as DbRow[]) : [];
       const sessionRows = sessionResp.ok ? ((await sessionResp.json()) as DbRow[]) : [];
+      sessionRow = Array.isArray(sessionRows) ? (sessionRows[0] ?? null) : null;
       if (Array.isArray(profileRows) && profileRows[0]) {
-        profile = mapProfileRow(profileRows[0], sessionRows[0] ?? null);
+        profile = mapProfileRow(profileRows[0], sessionRow);
         if (profile.banned || profile.isDisabled) {
           return {
             ok: false,
@@ -325,6 +328,7 @@ async function verifySupabaseJwtEdge(
     uid: user.id,
     email: typeof user.email === 'string' ? user.email : '',
     profile,
+    sessionRow,
     supabaseUrl: cfg.url,
     serviceRoleKey: cfg.serviceRoleKey,
   };
@@ -1441,20 +1445,11 @@ async function handleSessionRegisterEdge(
   const nowIso = new Date(nowMs).toISOString();
 
   try {
-    const [existingRes, settingsRes] = await Promise.all([
-      fetch(
-        `${authCheck.supabaseUrl}/rest/v1/sessions?user_id=eq.${encodeURIComponent(authCheck.uid)}&select=session_id,device_info,updated_at&limit=1`,
-        { headers: supabaseServiceHeaders(authCheck.serviceRoleKey) }
-      ),
-      fetch(
-        `${authCheck.supabaseUrl}/rest/v1/site_settings?id=eq.main&select=branding&limit=1`,
-        { headers: supabaseServiceHeaders(authCheck.serviceRoleKey) }
-      ),
-    ]);
-    const existingRows = existingRes.ok
-      ? ((await existingRes.json()) as Array<Record<string, unknown>>)
-      : [];
-    const existingSession = existingRows[0] ?? null;
+    const existingSession = authCheck.sessionRow ?? null;
+    const settingsRes = await fetch(
+      `${authCheck.supabaseUrl}/rest/v1/site_settings?id=eq.main&select=branding&limit=1`,
+      { headers: supabaseServiceHeaders(authCheck.serviceRoleKey) }
+    );
 
     const settingsRows = settingsRes.ok
       ? ((await settingsRes.json()) as Array<Record<string, unknown>>)
@@ -1791,20 +1786,11 @@ async function handleSessionHeartbeatEdge(
   }
 
   try {
-    const [existingRes, settingsRes] = await Promise.all([
-      fetch(
-        `${authCheck.supabaseUrl}/rest/v1/sessions?user_id=eq.${encodeURIComponent(authCheck.uid)}&select=session_id,device_info,updated_at&limit=1`,
-        { headers: supabaseServiceHeaders(authCheck.serviceRoleKey) }
-      ),
-      fetch(
-        `${authCheck.supabaseUrl}/rest/v1/site_settings?id=eq.main&select=branding&limit=1`,
-        { headers: supabaseServiceHeaders(authCheck.serviceRoleKey) }
-      ),
-    ]);
-    const rows = existingRes.ok
-      ? ((await existingRes.json()) as Array<Record<string, unknown>>)
-      : [];
-    const existing = rows[0] ?? null;
+    const existing = authCheck.sessionRow ?? null;
+    const settingsRes = await fetch(
+      `${authCheck.supabaseUrl}/rest/v1/site_settings?id=eq.main&select=branding&limit=1`,
+      { headers: supabaseServiceHeaders(authCheck.serviceRoleKey) }
+    );
     const settingsRows = settingsRes.ok
       ? ((await settingsRes.json()) as Array<Record<string, unknown>>)
       : [];

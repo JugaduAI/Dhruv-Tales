@@ -220,6 +220,24 @@ export async function fetchBookmarksPage(
   return { items, totalCount, hasMore: from + items.length < totalCount };
 }
 
+/** Read only pending episodes, independently of the paginated history UI. */
+export async function readPendingHistory(uid: string, episodeIds: string[]) {
+  if (!uid || !isSupabaseConfigured) throw new Error('History unavailable');
+  const { data, error, count } = await supabase
+    .from('listening_history')
+    .select(LISTENING_HISTORY_COLUMNS, { count: 'exact' })
+    .eq('user_id', uid)
+    .in('episode_id', episodeIds);
+  // Only a complete successful lookup can establish that a row is absent.
+  if (error || !data || count !== data.length) throw new Error('Incomplete history lookup');
+  return (data as DbRow[]).map(row => {
+    if (row.user_id !== uid || !episodeIds.includes(String(row.episode_id)) ||
+        !Number.isFinite(Date.parse(String(row.updated_at))) ||
+        typeof row.completed !== 'boolean') throw new Error('Invalid history row');
+    return mapListeningHistoryRow(row);
+  });
+}
+
 export async function saveListeningProgress(
   uid: string,
   entry: {

@@ -46,6 +46,7 @@ import {
 } from '../utils/retentionLogic';
 import {
   buildProgressScopeId,
+  getResumeStartPosition,
   normalizeProgressSnapshot,
   PlaybackProgressCoordinator,
   SEEK_SYNC_DEBOUNCE_MS,
@@ -468,7 +469,16 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
       const episode = currentEpisodeRef.current;
       if (!story || !episode) return;
 
+      // Never fabricate completion when media duration is unknown/invalid
+      if (reason === 'completed' && !(Number.isFinite(durSec) && durSec > 0 && durSec <= 86_400)) {
+        return;
+      }
+
       const scopeId = buildProgressScopeId(profileUidRef.current);
+      const effectiveCompletedInput =
+        reason === 'replay_start'
+          ? false
+          : completed || progressCoordinatorRef.current.isEpisodeCompleted(scopeId, episode.id);
       const snapshot = normalizeProgressSnapshot({
         scopeId,
         storyId: story.id,
@@ -483,7 +493,8 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
                 episode,
                 format: activeFormatRef.current === 'video' ? 'video' : 'audio',
               }),
-        completed,
+        completed: effectiveCompletedInput,
+        attemptId: progressCoordinatorRef.current.getAttemptId(episode.id),
       });
 
       const decision = progressCoordinatorRef.current.evaluate(snapshot, reason);
@@ -500,9 +511,15 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
           episodeNumber: snapshot.episodeNumber,
           positionSec: snapshot.positionSec,
           durationSec: snapshot.durationSec,
-          completed: snapshot.completed,
+          completed: decision.effectiveCompleted,
         },
-        { syncCloud: decision.syncCloud }
+        {
+          syncCloud: decision.syncCloud,
+          attemptId: decision.attemptId,
+          writeSeq: seq,
+          scopeId,
+          isReplay: reason === 'replay_start',
+        }
       ).then((cloudOk) => {
         if (decision.syncCloud && !cloudOk) {
           progressCoordinatorRef.current.markCloudFailed(decision.snapshotKey);
@@ -515,8 +532,25 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
 
   // Reset progress coordinator whenever signed-in user changes
   useEffect(() => {
-    progressCoordinatorRef.current.setScope(buildProgressScopeId(profile?.uid));
+    const scopeId = buildProgressScopeId(profile?.uid);
+    progressCoordinatorRef.current.setScope(scopeId);
   }, [profile?.uid]);
+
+  // Seed hydrated completion state into the coordinator without issuing any write
+  // (only for episodes not already promoted to an explicit replay attempt in this session)
+  useEffect(() => {
+    const scopeId = buildProgressScopeId(profile?.uid);
+    for (const item of history) {
+      if (item.completed && progressCoordinatorRef.current.getAttemptId(item.episodeId) === 1) {
+        progressCoordinatorRef.current.seedEpisodeCompleted(
+          scopeId,
+          item.episodeId,
+          item.durationSec,
+          item.updatedAt
+        );
+      }
+    }
+  }, [history, profile?.uid]);
 
   // Clear pending seek debounce timer on unmount
   useEffect(() => {
@@ -945,17 +979,25 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
       }
 
       const prior = history.find((h) => h.episodeId === episode.id);
-      const resumeAt =
-        typeof customStartSec === 'number'
-          ? customStartSec
-          : prior && !prior.completed && prior.positionSec > 2
-            ? prior.positionSec
-            : 0;
+      const resumeAt = getResumeStartPosition(prior, customStartSec);
       const initialDurationSec = resolveInitialPlaybackDurationSec({
         episode,
         format: resolvedFormat,
         priorHistory: prior,
       });
+
+      // Establish a new monotonic playback attempt ONLY for intentional replay of a completed episode
+      const scopeId = buildProgressScopeId(profileUidRef.current);
+      const wasCompleted =
+        Boolean(prior?.completed) ||
+        progressCoordinatorRef.current.isEpisodeCompleted(scopeId, episode.id);
+      const isIntentionalReplay =
+        wasCompleted &&
+        (customStartSec === 0 || resumeAt === 0 || (typeof customStartSec === 'number' && customStartSec < Math.max(1, initialDurationSec - 1)));
+      if (isIntentionalReplay) {
+        lastSavedSecRef.current = resumeAt;
+        persistProgress(resumeAt, initialDurationSec || 1, false, 'replay_start');
+      }
 
       try {
         await loadMediaForEpisode(
@@ -981,6 +1023,7 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
       preferredFormat,
       history,
       loadMediaForEpisode,
+      persistProgress,
     ]
   );
 
@@ -1082,7 +1125,10 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
     const el = getActiveMediaElement();
     if (el && !el.paused) {
       el.pause();
-      persistProgress(el.currentTime, el.duration || durationRef.current, false);
+      const scopeId = buildProgressScopeId(profileUidRef.current);
+      const ep = currentEpisodeRef.current;
+      const isCompleted = ep ? progressCoordinatorRef.current.isEpisodeCompleted(scopeId, ep.id) : false;
+      persistProgress(el.currentTime, el.duration || durationRef.current, isCompleted, 'pause');
     }
     audioElRef.current?.pause();
     videoElRef.current?.pause();
@@ -1097,7 +1143,12 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
     if (!el.paused) {
       el.pause();
       setIsPlaying(false);
-      persistProgress(el.currentTime, el.duration || durationRef.current, false);
+      const scopeId = buildProgressScopeId(profileUidRef.current);
+      const isCompleted = progressCoordinatorRef.current.isEpisodeCompleted(
+        scopeId,
+        currentEpisodeRef.current.id
+      );
+      persistProgress(el.currentTime, el.duration || durationRef.current, isCompleted, 'pause');
     } else {
       if (isSignedUrlExpiringSoon()) {
         await refreshSignedStreamIfNeeded({
@@ -1146,10 +1197,16 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
         el && Number.isFinite(el.duration) && el.duration > 0 ? el.duration : durationRef.current;
       const clamped = Math.max(0, Math.min(maxDur || 0, seconds));
 
+      const scopeId = buildProgressScopeId(profileUidRef.current);
+      const activeEp = currentEpisodeRef.current;
+      const isEpCompleted = activeEp
+        ? progressCoordinatorRef.current.isEpisodeCompleted(scopeId, activeEp.id)
+        : false;
+
       if (isSignedUrlExpiringSoon(5_000)) {
         setCurrentTime(clamped);
         lastSavedSecRef.current = clamped;
-        persistProgress(clamped, maxDur, false);
+        persistProgress(clamped, maxDur, isEpCompleted, 'seek');
         void refreshSignedStreamIfNeeded({
           force: false,
           targetPos: clamped,
@@ -1167,19 +1224,21 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
       }
       setCurrentTime(clamped);
       lastSavedSecRef.current = clamped;
-      // Save local immediately, debounce cloud sync across rapid scrubbing/seeks
-      if (currentStoryRef.current && currentEpisodeRef.current) {
+      // Save local immediately, debounce cloud sync across rapid scrubbing/seeks (never downgrade completed)
+      if (currentStoryRef.current && activeEp && !isEpCompleted) {
+        const attemptId = progressCoordinatorRef.current.getAttemptId(activeEp.id);
+        const seq = progressCoordinatorRef.current.nextWriteSeq();
         void saveProgress(
           {
             storyId: currentStoryRef.current.id,
             storyOwnerUid: currentStoryRef.current.creatorOwnerUid,
-            episodeId: currentEpisodeRef.current.id,
-            episodeNumber: currentEpisodeRef.current.episodeNumber,
+            episodeId: activeEp.id,
+            episodeNumber: activeEp.episodeNumber,
             positionSec: Math.round(clamped),
-            durationSec: Math.max(1, Math.round(maxDur || currentEpisodeRef.current.durationSec || 1)),
+            durationSec: Math.max(1, Math.round(maxDur || activeEp.durationSec || 1)),
             completed: false,
           },
-          { syncCloud: false }
+          { syncCloud: false, attemptId, writeSeq: seq, scopeId }
         );
       }
       if (seekSyncTimerRef.current !== null) {
@@ -1187,7 +1246,14 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
       }
       seekSyncTimerRef.current = window.setTimeout(() => {
         seekSyncTimerRef.current = null;
-        persistProgress(clamped, maxDur, false, 'seek');
+        const latestEp = currentEpisodeRef.current;
+        const latestCompleted = latestEp
+          ? progressCoordinatorRef.current.isEpisodeCompleted(
+              buildProgressScopeId(profileUidRef.current),
+              latestEp.id
+            )
+          : false;
+        persistProgress(clamped, maxDur, latestCompleted, 'seek');
       }, SEEK_SYNC_DEBOUNCE_MS);
 
       // Check if seeking directly into/past a choice point should open it
@@ -1278,7 +1344,7 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
           episode,
           format: activeFormatRef.current === 'video' ? 'video' : 'audio',
         });
-      persistProgress(branchDur, branchDur, true);
+      persistProgress(branchDur, branchDur, true, 'completed');
       setActiveChoicePoint(null);
 
       let nextEp = episodes.find(
@@ -1435,12 +1501,21 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
 
   const closePlayer = useCallback(() => {
     cancelAutoPlay();
+    if (seekSyncTimerRef.current !== null) {
+      window.clearTimeout(seekSyncTimerRef.current);
+      seekSyncTimerRef.current = null;
+    }
     fallbackCandidatesRef.current = [];
     candidateIdxRef.current = 0;
     const el = getActiveMediaElement();
+    const ep = currentEpisodeRef.current;
+    const scopeId = buildProgressScopeId(profileUidRef.current);
+    const isCompleted = ep ? progressCoordinatorRef.current.isEpisodeCompleted(scopeId, ep.id) : false;
     if (el) {
       el.pause();
-      persistProgress(el.currentTime, el.duration || durationRef.current, false);
+      if (ep) {
+        persistProgress(el.currentTime, el.duration || durationRef.current, isCompleted, 'close');
+      }
     }
     audioElRef.current?.pause();
     videoElRef.current?.pause();
@@ -1582,7 +1657,14 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
         // Hybrid sync: coordinator saves local every ~5s and syncs Supabase every ~30s
         if (Math.abs(t - lastSavedSecRef.current) >= 5) {
           lastSavedSecRef.current = t;
-          persistProgress(t, d, false, 'tick');
+          const activeEp = currentEpisodeRef.current;
+          const isCompleted = activeEp
+            ? progressCoordinatorRef.current.isEpisodeCompleted(
+                buildProgressScopeId(profileUidRef.current),
+                activeEp.id
+              )
+            : false;
+          persistProgress(t, d, isCompleted, 'tick');
         }
 
         // Check interactive choicePoint trigger
@@ -1595,9 +1677,12 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
       };
 
       const onEnded = () => {
-        if (!isCurrentFormat()) return;
+        if (!isCurrentFormat() || !isCurrentSourceUrl()) return;
         setIsPlaying(false);
-        const d = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : durationRef.current;
+        const d =
+          Number.isFinite(el.duration) && el.duration > 0 && el.duration <= 86_400
+            ? el.duration
+            : durationRef.current;
         const ep = currentEpisodeRef.current;
 
         if (ep?.choicePoint && !triggeredChoicesRef.current.has(ep.choicePoint.id)) {
@@ -1605,7 +1690,11 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
           return;
         }
 
-        persistProgress(d, d, true);
+        if (seekSyncTimerRef.current !== null) {
+          window.clearTimeout(seekSyncTimerRef.current);
+          seekSyncTimerRef.current = null;
+        }
+        persistProgress(d, d, true, 'completed');
 
         const storyNow = currentStoryRef.current;
         if (ep && storyNow) {
@@ -1646,11 +1735,16 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
       };
 
       const onPause = () => {
-        if (!isCurrentFormat()) return;
+        if (!isCurrentFormat() || !isCurrentSourceUrl()) return;
         setIsPlaying(false);
-        if (el.currentTime > 0) {
+        const ep = currentEpisodeRef.current;
+        if (ep && el.currentTime > 0) {
           lastSavedSecRef.current = el.currentTime;
-          persistProgress(el.currentTime, el.duration || durationRef.current, false);
+          const isCompleted = progressCoordinatorRef.current.isEpisodeCompleted(
+            buildProgressScopeId(profileUidRef.current),
+            ep.id
+          );
+          persistProgress(el.currentTime, el.duration || durationRef.current, isCompleted, 'pause');
         }
       };
 
@@ -1755,8 +1849,13 @@ export const AudioPlayerProvider: React.FC<{ children: React.ReactNode }> = ({ c
         seekSyncTimerRef.current = null;
       }
       const el = getActiveMediaElement();
-      if (el && currentEpisodeRef.current) {
-        persistProgress(el.currentTime, el.duration || durationRef.current, false, reason);
+      const ep = currentEpisodeRef.current;
+      if (el && ep) {
+        const isCompleted = progressCoordinatorRef.current.isEpisodeCompleted(
+          buildProgressScopeId(profileUidRef.current),
+          ep.id
+        );
+        persistProgress(el.currentTime, el.duration || durationRef.current, isCompleted, reason);
       }
     };
     const handlePageExit = () => flushOnReason('pagehide');

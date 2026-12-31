@@ -65,11 +65,14 @@ import {
 import { invalidatePlaybackUrlCache } from '../services/media';
 import {
   buildProgressScopeId,
-  enqueuePendingProgress,
+  createProgressSnapshotId,
+  mergeHydratedHistoryWithPending,
   normalizeProgressSnapshot,
+  PlaybackWriteTracker,
   readPendingProgressQueue,
   writePendingProgressQueue,
 } from '../services/player/progressSync';
+import { SerializedProgressWriter } from '../services/player/progressWriteQueue';
 import {
   broadcastHeartbeatEvent,
   createTabId,
@@ -126,6 +129,7 @@ import {
   loadLocalActivityForUser,
   recordDailyUnlock,
   saveGuestActivity,
+  readPendingHistory,
   saveListeningProgress,
   saveLocalActivityForUser,
   saveUserChoice,
@@ -301,7 +305,13 @@ interface AppDataContextValue {
   dailyUnlocksRemaining: number;
   saveProgress: (
     entry: Omit<ListeningHistoryEntry, 'id' | 'userId' | 'updatedAt'>,
-    options?: { syncCloud?: boolean }
+    options?: {
+      syncCloud?: boolean;
+      attemptId?: number;
+      writeSeq?: number;
+      scopeId?: string;
+      isReplay?: boolean;
+    }
   ) => Promise<boolean>;
   toggleBookmark: (targetType: BookmarkTargetType, targetId: string) => Promise<boolean>;
   isBookmarked: (targetType: BookmarkTargetType, targetId: string) => boolean;
@@ -390,6 +400,27 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const hydratingForUidRef = useRef<string | null>(null);
   const authSeqRef = useRef(0);
   const hasObservedAuthEventRef = useRef(false);
+  const writeTrackerRef = useRef<PlaybackWriteTracker>(new PlaybackWriteTracker());
+  const progressWriterRef = useRef<SerializedProgressWriter | null>(null);
+  if (!progressWriterRef.current) {
+    progressWriterRef.current = new SerializedProgressWriter({
+      readRemote: readPendingHistory,
+      persist: (uid, snapshot) =>
+        saveListeningProgress(uid, {
+          storyId: snapshot.storyId,
+          storyOwnerUid: snapshot.storyOwnerUid,
+          episodeId: snapshot.episodeId,
+          episodeNumber: snapshot.episodeNumber,
+          positionSec: snapshot.positionSec,
+          durationSec: snapshot.durationSec,
+          completed: snapshot.completed,
+        }),
+      pendingStore: {
+        read: readPendingProgressQueue,
+        write: writePendingProgressQueue,
+      },
+    });
+  }
 
   const isVerifiedUser = isAccountVerified(authUser);
 
@@ -406,6 +437,8 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
     clearActiveSessionId();
     invalidatePlaybackUrlCache();
     clearAllPrivateCaches();
+    writeTrackerRef.current.clearScope();
+    progressWriterRef.current?.invalidateScope();
     try {
       await signOutAccount();
     } catch {
@@ -929,12 +962,18 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }
 
         const localCache = loadLocalActivityForUser(user.id);
+        const userScopeId = buildProgressScopeId(user.id);
+        const pendingQueue = readPendingProgressQueue(userScopeId);
         if (remoteActivity) {
+          const baseHistory =
+            remoteActivity.history.length > 0 || !remoteActivity.failedCollections.includes('listeningHistory')
+              ? remoteActivity.history
+              : localCache.history;
           const merged: UserActivityState = {
             history:
-              remoteActivity.history.length > 0 || !remoteActivity.failedCollections.includes('listeningHistory')
-                ? remoteActivity.history
-                : localCache.history,
+              pendingQueue.length > 0
+                ? mergeHydratedHistoryWithPending(userScopeId, baseHistory, pendingQueue)
+                : baseHistory,
             bookmarks:
               remoteActivity.bookmarks.length > 0 || !remoteActivity.failedCollections.includes('bookmarks')
                 ? remoteActivity.bookmarks
@@ -954,6 +993,10 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
         } else {
           setActivity({
             ...localCache,
+            history:
+              pendingQueue.length > 0
+                ? mergeHydratedHistoryWithPending(userScopeId, localCache.history, pendingQueue)
+                : localCache.history,
             preferredFormat: resolvedProfile.preferredFormat ?? localCache.preferredFormat ?? 'audio',
           });
         }
@@ -983,6 +1026,8 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
       sessionRegisteredForUidRef.current = null;
       invalidatePlaybackUrlCache();
       clearAllPrivateCaches();
+      writeTrackerRef.current.clearScope();
+      progressWriterRef.current?.invalidateScope();
       setAuthUser(null);
       setProfile(null);
       setProfileSyncError(null);
@@ -1003,7 +1048,10 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
     ) => {
       const prevUid = authUserRef.current?.id ?? null;
       if (prevUid && prevUid !== nextUser.id) {
+        const prevScope = buildProgressScopeId(prevUid);
         invalidatePlaybackUrlCache();
+        writeTrackerRef.current.clearScope(prevScope);
+        progressWriterRef.current?.invalidateScope(prevScope);
       }
       authUserRef.current = nextUser;
       setAuthUser(nextUser);
@@ -1589,34 +1637,17 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [episodeUnlocks]
   );
 
-  // Flush any offline-queued listening progress when network reconnects
+  // Flush any offline-queued listening progress through the shared serialized writer
   useEffect(() => {
     if (!authUser || typeof window === 'undefined') return;
     const scopeId = buildProgressScopeId(authUser.id);
-    const flushPendingQueue = async () => {
-      const pending = readPendingProgressQueue(scopeId);
-      if (pending.length === 0) return;
-      const remaining: typeof pending = [];
-      for (const item of pending) {
-        try {
-          await saveListeningProgress(authUser.id, {
-            storyId: item.storyId,
-            storyOwnerUid: item.storyOwnerUid,
-            episodeId: item.episodeId,
-            episodeNumber: item.episodeNumber,
-            positionSec: item.positionSec,
-            durationSec: item.durationSec,
-            completed: item.completed,
-          });
-        } catch {
-          remaining.push(item);
-        }
-      }
-      writePendingProgressQueue(scopeId, remaining);
+    const flushPendingQueue = () => {
+      if (!progressWriterRef.current) return;
+      void progressWriterRef.current.flushPending(scopeId, authUser.id);
     };
-    void flushPendingQueue();
+    flushPendingQueue();
     const onOnline = () => {
-      void flushPendingQueue();
+      flushPendingQueue();
     };
     window.addEventListener('online', onOnline);
     return () => window.removeEventListener('online', onOnline);
@@ -1625,13 +1656,49 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const saveProgress = useCallback(
     async (
       entry: Omit<ListeningHistoryEntry, 'id' | 'userId' | 'updatedAt'>,
-      options?: { syncCloud?: boolean }
+      options?: {
+        syncCloud?: boolean;
+        attemptId?: number;
+        writeSeq?: number;
+        scopeId?: string;
+        isReplay?: boolean;
+      }
     ): Promise<boolean> => {
-      const uid = authUser?.id ?? 'guest';
+      const activeUser = authUserRef.current;
+      const uid = activeUser?.id ?? 'guest';
+      const currentScopeId = buildProgressScopeId(activeUser?.id ?? null);
+      const scopeId = options?.scopeId || currentScopeId;
+      // Drop stale writes targeting a previous account after sign-out/account switch
+      if (scopeId !== currentScopeId) {
+        return false;
+      }
+
       const now = Date.now();
+      const attemptId =
+        typeof options?.attemptId === 'number' && options.attemptId > 0
+          ? Math.floor(options.attemptId)
+          : 1;
+      const writeSeq =
+        typeof options?.writeSeq === 'number' && options.writeSeq > 0
+          ? Math.floor(options.writeSeq)
+          : 0;
+
+      const accepted = writeTrackerRef.current.register({
+        scopeId,
+        episodeId: entry.episodeId,
+        attemptId,
+        seq: writeSeq,
+        updatedAt: now,
+        completed: Boolean(entry.completed),
+      });
+      if (!accepted) {
+        return true;
+      }
+
       const id = `${uid}_${entry.episodeId}`.slice(0, 128);
       const localEntry: ListeningHistoryEntry = {
         ...entry,
+        completed: Boolean(entry.completed),
         id,
         userId: uid,
         updatedAt: now,
@@ -1645,45 +1712,39 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
       syncGuest({ history: nextHistory });
 
       const shouldSyncCloud = options?.syncCloud !== false;
-      if (authUser && shouldSyncCloud) {
-        const scopeId = buildProgressScopeId(authUser.id);
-        try {
-          await saveListeningProgress(authUser.id, {
-            ...entry,
-            storyOwnerUid: entry.storyOwnerUid,
-          });
-          // Clear any queued older entry for this episode once cloud sync succeeds
-          const pending = readPendingProgressQueue(scopeId);
-          if (pending.some((p) => p.episodeId === entry.episodeId)) {
-            writePendingProgressQueue(
-              scopeId,
-              pending.filter((p) => p.episodeId !== entry.episodeId)
-            );
-          }
-          return true;
-        } catch (err) {
-          console.warn('Could not persist listening progress (queued for retry):', err);
-          const snap = normalizeProgressSnapshot({
-            scopeId,
-            storyId: entry.storyId,
-            storyOwnerUid: entry.storyOwnerUid,
-            episodeId: entry.episodeId,
-            episodeNumber: entry.episodeNumber,
-            positionSec: entry.positionSec,
-            durationSec: entry.durationSec,
-            completed: entry.completed,
-            updatedAt: now,
-          });
-          writePendingProgressQueue(
-            scopeId,
-            enqueuePendingProgress(readPendingProgressQueue(scopeId), snap)
-          );
+      if (activeUser && shouldSyncCloud && progressWriterRef.current) {
+        const snap = normalizeProgressSnapshot({
+          scopeId,
+          storyId: entry.storyId,
+          storyOwnerUid: entry.storyOwnerUid,
+          episodeId: entry.episodeId,
+          episodeNumber: entry.episodeNumber,
+          positionSec: entry.positionSec,
+          durationSec: entry.durationSec,
+          completed: Boolean(entry.completed),
+          updatedAt: now,
+          attemptId,
+          seq: writeSeq > 0 ? writeSeq : undefined,
+          snapshotId: createProgressSnapshotId(),
+          sessionEpoch: progressWriterRef.current.sessionEpoch,
+          isReplay: Boolean(options?.isReplay),
+        });
+
+        const result = await progressWriterRef.current.enqueue({
+          userId: activeUser.id,
+          snapshot: snap,
+          source: 'live',
+        });
+
+        if (!result.ok && result.status === 'failed') {
+          console.warn('Could not persist listening progress (queued for retry):', result.error);
           return false;
         }
+        return result.ok;
       }
       return true;
     },
-    [authUser, syncGuest]
+    [syncGuest]
   );
 
   const toggleBookmark = useCallback(

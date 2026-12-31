@@ -56,10 +56,16 @@ import { formatPlayCount } from '../services/access/episodeAccess';
 import {
   deleteCreatorEpisodeFromFirestore,
   deleteCreatorStoryFromFirestore,
+  fetchCreatorStudioSummary,
   fetchStudioWorkspaceData,
+  invalidateCreatorStudioSummaryCache,
   persistReorderedEpisodesToFirestore,
   saveCreatorEpisodeToFirestore,
   saveCreatorStoryToFirestore,
+  STUDIO_EPISODES_LIMIT,
+  STUDIO_HISTORY_LIMIT,
+  STUDIO_STORIES_LIMIT,
+  type CreatorStudioSummary,
 } from '../services/supabase/studioService';
 import {
   formatRealDuration,
@@ -184,6 +190,13 @@ export const CreatorStudioPage: React.FC = () => {
   const [ownStories, setOwnStories] = useState<Story[]>([]);
   const [studioEpisodes, setStudioEpisodes] = useState<Episode[]>([]);
   const [analyticsHistory, setAnalyticsHistory] = useState<ListeningHistoryEntry[]>([]);
+  const [studioSummary, setStudioSummary] = useState<CreatorStudioSummary | null>(null);
+  const [studioSummaryUnavailable, setStudioSummaryUnavailable] = useState(false);
+  const [studioTruncated, setStudioTruncated] = useState({
+    stories: false,
+    episodes: false,
+    history: false,
+  });
   const [loadingStudio, setLoadingStudio] = useState(true);
   const [selectedCreatorId, setSelectedCreatorId] = useState<string | null>(null);
   const [selectedStoryId, setSelectedStoryId] = useState<string>('');
@@ -331,6 +344,7 @@ export const CreatorStudioPage: React.FC = () => {
       setOwnStories(realStories);
       setStudioEpisodes(realEpisodes);
       setAnalyticsHistory(workspace.history);
+      setStudioTruncated(workspace.truncated);
       setSelectedStoryId((prev) =>
         prev && realStoryIds.has(prev) ? prev : realStories[0]?.id ?? ''
       );
@@ -483,6 +497,43 @@ export const CreatorStudioPage: React.FC = () => {
     [studioEpisodes, ownStoryIds]
   );
 
+  const loadStudioSummary = useCallback(
+    async (forceRefresh = false) => {
+      if (!profile?.uid) {
+        setStudioSummary(null);
+        setStudioSummaryUnavailable(false);
+        return;
+      }
+      // Owner Level 1 => platform summary (null); Owner Level 2 => selected creator; Creator => own uid
+      if (isOwnerStudioView && activeCreator && !activeCreator.ownerUid) {
+        setStudioSummary(null);
+        setStudioSummaryUnavailable(false);
+        return;
+      }
+      const targetOwnerUid = isOwnerStudioView
+        ? activeCreator?.ownerUid || null
+        : profile.uid;
+      try {
+        if (forceRefresh) {
+          invalidateCreatorStudioSummaryCache(profile.uid);
+        }
+        const summary = await fetchCreatorStudioSummary(targetOwnerUid, profile.uid, {
+          forceRefresh,
+        });
+        setStudioSummary(summary);
+        setStudioSummaryUnavailable(summary === null);
+      } catch {
+        setStudioSummary(null);
+        setStudioSummaryUnavailable(true);
+      }
+    },
+    [profile?.uid, isOwnerStudioView, activeCreator]
+  );
+
+  useEffect(() => {
+    void loadStudioSummary(false);
+  }, [loadStudioSummary]);
+
   const stats = useMemo(() => {
     if (isOwnerStudioView && !activeCreator) {
       return computeCreatorStats(ownStories, ownEpisodes, 0);
@@ -501,6 +552,20 @@ export const CreatorStudioPage: React.FC = () => {
     visibleEpisodes,
     effectiveCreatorForMutations.followersCount,
   ]);
+
+  const displayStats = useMemo(() => {
+    if (!studioSummary) {
+      return stats;
+    }
+    return {
+      ...stats,
+      totalStories: studioSummary.totalStories,
+      publishedStories: studioSummary.publishedStories,
+      draftStories: studioSummary.draftStories,
+      totalEpisodes: studioSummary.totalEpisodes,
+      totalPlays: studioSummary.totalPlays,
+    };
+  }, [stats, studioSummary]);
 
   const selectedStory = useMemo(
     () => visibleStories.find((s) => s.id === selectedStoryId) ?? visibleStories[0] ?? null,
@@ -597,7 +662,7 @@ export const CreatorStudioPage: React.FC = () => {
       setStoryModalOpen(false);
       setSelectedStoryId(saved.id);
       await refreshCatalog();
-      await loadStudioData();
+      await Promise.all([loadStudioData(), loadStudioSummary(true)]);
       setBanner({
         type: 'success',
         text: storyForm.id
@@ -625,7 +690,7 @@ export const CreatorStudioPage: React.FC = () => {
       await deleteCreatorStoryFromFirestore(deleteStoryTarget.id, epIds);
       setDeleteStoryTarget(null);
       await refreshCatalog();
-      await loadStudioData();
+      await Promise.all([loadStudioData(), loadStudioSummary(true)]);
       setBanner({
         type: 'success',
         text: `Deleted "${deleteStoryTarget.title}" and ${epIds.length} episodes.`,
@@ -1094,7 +1159,7 @@ export const CreatorStudioPage: React.FC = () => {
       syncEpisodeMediaUpdate(finalSavedEp);
       setEpisodeModalOpen(false);
       await refreshCatalog();
-      await loadStudioData();
+      await Promise.all([loadStudioData(), loadStudioSummary(true)]);
       setBanner({
         type: 'success',
         text: `Saved Episode ${episodeForm.episodeNumber} ("${episodeForm.title}").`,
@@ -1174,7 +1239,7 @@ export const CreatorStudioPage: React.FC = () => {
         profile?.uid
       );
       await refreshCatalog();
-      await loadStudioData();
+      await Promise.all([loadStudioData(), loadStudioSummary(true)]);
       setBanner({
         type: 'success',
         text: `Episode ${ep.episodeNumber} removed from your studio and sent to Admin review (_dot).`,
@@ -1332,9 +1397,9 @@ export const CreatorStudioPage: React.FC = () => {
               </span>
               <BookOpen className="w-4 h-4 text-[#E5A93C]" aria-hidden="true" />
             </div>
-            <p className="font-display text-3xl font-semibold text-[#F5F3EE]">{stats.totalStories}</p>
+            <p className="font-display text-3xl font-semibold text-[#F5F3EE]">{displayStats.totalStories}</p>
             <p className="text-[11px] text-[#8A857B]">
-              {stats.publishedStories} {t('common.published')} · {stats.draftStories} {t('common.draft')}
+              {displayStats.publishedStories} {t('common.published')} · {displayStats.draftStories} {t('common.draft')}
             </p>
           </div>
         )}
@@ -1351,11 +1416,11 @@ export const CreatorStudioPage: React.FC = () => {
             <Layers className="w-4 h-4 text-[#E5A93C]" aria-hidden="true" />
           </div>
           <p className="font-display text-3xl font-semibold text-[#F5F3EE]">
-            {isOwnerStudioView && !activeCreator ? stats.totalStories : stats.totalEpisodes}
+            {isOwnerStudioView && !activeCreator ? displayStats.totalStories : displayStats.totalEpisodes}
           </p>
           <p className="text-[11px] text-[#8A857B]">
             {isOwnerStudioView && !activeCreator
-              ? `${stats.publishedStories} ${t('common.published')} · ${stats.draftStories} ${t('common.draft')}`
+              ? `${displayStats.publishedStories} ${t('common.published')} · ${displayStats.draftStories} ${t('common.draft')}`
               : lang === 'hi'
                 ? 'ऑडियो और वीडियो तैयार'
                 : 'Audio & Video Ready'}
@@ -1373,8 +1438,8 @@ export const CreatorStudioPage: React.FC = () => {
           </div>
           <p className="font-display text-3xl font-semibold text-[#F5F3EE]">
             {isOwnerStudioView && !activeCreator
-              ? stats.totalEpisodes
-              : formatPlayCount(stats.totalPlays)}
+              ? displayStats.totalEpisodes
+              : formatPlayCount(displayStats.totalPlays)}
           </p>
           <p className="text-[11px] text-[#8A857B]">
             {isOwnerStudioView && !activeCreator ? 'Audio & Video Ready' : 'Catalog plays'}
@@ -1392,8 +1457,8 @@ export const CreatorStudioPage: React.FC = () => {
           </div>
           <p className="font-display text-3xl font-semibold text-[#F5F3EE]">
             {isOwnerStudioView && !activeCreator
-              ? formatPlayCount(stats.totalPlays)
-              : formatPlayCount(stats.followers)}
+              ? formatPlayCount(displayStats.totalPlays)
+              : formatPlayCount(displayStats.followers)}
           </p>
           <p className="text-[11px] text-[#8A857B]">
             {isOwnerStudioView && !activeCreator
@@ -1402,6 +1467,20 @@ export const CreatorStudioPage: React.FC = () => {
           </p>
         </div>
       </section>
+
+      {(studioTruncated.stories || studioTruncated.episodes || studioTruncated.history) && (
+        <div
+          role="status"
+          className="rounded-xl bg-amber-500/10 border border-amber-400/25 px-4 py-2.5 text-xs text-amber-200 flex flex-wrap items-center gap-2"
+        >
+          <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+          <span>
+            {lang === 'hi'
+              ? 'सूची प्रदर्शन सीमा पर है; ऊपर के आँकड़े पूर्ण डेटाबेस सारांश दिखाते हैं।'
+              : `Workspace lists are capped at ${STUDIO_STORIES_LIMIT} stories / ${STUDIO_EPISODES_LIMIT} episodes / ${STUDIO_HISTORY_LIMIT} history rows. Top-level counts reflect the live database summary${studioSummaryUnavailable ? ' (summary RPC unavailable — showing loaded-list totals).' : '.'}`}
+          </span>
+        </div>
+      )}
 
       {/* OWNER STUDIO LEVEL 1: CREATORS DIRECTORY */}
       {isOwnerStudioView && !activeCreator && (
@@ -1965,6 +2044,35 @@ export const CreatorStudioPage: React.FC = () => {
               ))}
             </select>
           </div>
+
+          {studioSummary && (
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 tabular-nums">
+              <div className="rounded-2xl bg-[#141418] border border-white/[0.08] p-4 space-y-1">
+                <p className="text-[11px] text-[#A39E93]">
+                  {lang === 'hi' ? 'अद्वितीय श्रोता (संपूर्ण)' : 'Unique Listeners (All Stories)'}
+                </p>
+                <p className="font-display text-2xl font-semibold text-[#F5F3EE]">
+                  {studioSummary.uniqueListeners}
+                </p>
+              </div>
+              <div className="rounded-2xl bg-[#141418] border border-white/[0.08] p-4 space-y-1">
+                <p className="text-[11px] text-[#A39E93]">
+                  {lang === 'hi' ? 'पूर्ण किए गए प्ले (संपूर्ण)' : 'Completed Listens (All Stories)'}
+                </p>
+                <p className="font-display text-2xl font-semibold text-emerald-400">
+                  {studioSummary.completedListens}
+                </p>
+              </div>
+              <div className="rounded-2xl bg-[#141418] border border-white/[0.08] p-4 space-y-1">
+                <p className="text-[11px] text-[#A39E93]">
+                  {lang === 'hi' ? 'संग्रहित कहानियाँ' : 'Archived Stories'}
+                </p>
+                <p className="font-display text-2xl font-semibold text-[#A39E93]">
+                  {studioSummary.archivedStories}
+                </p>
+              </div>
+            </div>
+          )}
 
           {storyAnalytics && (
             <>
