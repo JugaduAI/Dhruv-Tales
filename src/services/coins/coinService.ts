@@ -1,3 +1,4 @@
+import {recordWalletRead} from '../diagnostics/perfDiagnostics';
 import {matchingPurchase} from '../payments/confirmation';
 import type { User } from '@supabase/supabase-js';
 import { createEmptyWallet } from '../../../api/_lib/coinEngine';
@@ -16,7 +17,7 @@ import { DEFAULT_ECONOMY_SETTINGS, resolveEffectiveEpisodePrice } from '../acces
 import { fetchApiJson } from '../api/apiClient';
 import { CACHE_TTLS, publicAppCache } from '../cache/appCache';
 import { DEFAULT_COIN_PACKAGES } from '../payments/PaymentProvider';
-import { clearConfirmedCheckout, runRazorpayCheckout } from '../payments/razorpayClient';
+import { checkoutGateway } from '../payments/checkoutGateway';
 import {
   isUncertainUnlockOutcome,
   removePendingPaymentRef,
@@ -407,7 +408,7 @@ export async function fetchWalletBundle(user: User | null): Promise<WalletBundle
  * Runs Razorpay Standard Checkout and credits Stars via server-verified `/api/verify-payment`.
  * Clients can NEVER write to wallets or transactions directly (enforced by Postgres RLS).
  */
-export async function purchaseCoinPackageWithRazorpay(
+export async function purchaseStarPack(
   user: User | null,
   coinPackage: CoinPackage,
   prefill?: { name?: string; email?: string },
@@ -417,7 +418,7 @@ export async function purchaseCoinPackageWithRazorpay(
     return { ok: false, mode: 'server', error: 'Sign in first to purchase stars.' };
   }
 
-  const checkout = await runRazorpayCheckout(user, coinPackage, prefill, recheckOnly);
+  const checkout = await checkoutGateway.checkout(user, coinPackage, prefill, recheckOnly);
 
   if (checkout.cancelled) {
     return { ok: false, mode: 'server', cancelled: true };
@@ -426,13 +427,14 @@ export async function purchaseCoinPackageWithRazorpay(
   if (!checkout.ok) {
     if (checkout.paymentId) {
       try {
+        recordWalletRead('verification_fallback');
         const refreshed = await fetchWalletBundle(user);
         const paymentId = checkout.paymentId;
         const matchingTx = refreshed.transactions.find(tx =>
           matchingPurchase(tx, user.id, paymentId, coinPackage.coins + coinPackage.bonusCoins)
         );
         if (matchingTx && refreshed.wallet.uid === user.id && refreshed.walletOk !== false) {
-          clearConfirmedCheckout(user.id, coinPackage.id, paymentId);
+          checkoutGateway.clear(user.id, coinPackage.id, paymentId);
           removePendingPaymentRef(user.id, { paymentId, packageId: coinPackage.id });
           return {
             ok: true,

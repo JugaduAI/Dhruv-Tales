@@ -38,6 +38,9 @@ export interface SessionPerfSnapshot {
   failed: number;
   timedOut: number;
   unreachable: number;
+  walletReads: Record<string,number>;
+  playbackOutcomes: Record<string,number>;
+  cancelled: number;
   avgLatencyMs: number;
   p95LatencyMs: number;
   slowEndpoints: EndpointSummaryRow[];
@@ -63,6 +66,13 @@ let succeeded = 0;
 let failed = 0;
 let timedOut = 0;
 let unreachable = 0;
+let cancelled = 0;
+const walletReads = new Map<string,number>();
+const playbackOutcomes = new Map<string,number>();
+export function recordWalletRead(reason: string) {
+  if (!/^(init|manual|wallet_open|focus|visibility|pageshow|online|cross_tab|post_checkout|post_unlock|post_adjust|reconcile_payment|verification_fallback)$/.test(reason)) return;
+  walletReads.set(reason,(walletReads.get(reason) ?? 0)+1);
+}
 const latencyWindow: number[] = [];
 const recentSamples: EndpointMetricSample[] = [];
 const endpointBuckets = new Map<string, EndpointBucket>();
@@ -114,13 +124,22 @@ export function recordApiRequestMetric(input: {
   durationMs: number;
   timedOut?: boolean;
   unreachable?: boolean;
+  cancelled?: boolean;
+  invalidResponse?: boolean;
 }): void {
   const endpoint = normalizeEndpointCategory(input.path);
   const method = (input.method || 'GET').toUpperCase().slice(0, 10);
   const durationMs = Math.max(0, Math.round(Number.isFinite(input.durationMs) ? input.durationMs : 0));
   const nowMs = Date.now();
   const isTimedOut = Boolean(input.timedOut);
-  const isUnreachable = Boolean(input.unreachable);
+  const aborted = !isTimedOut && !!input.cancelled;
+  const isUnreachable = Boolean(input.unreachable && !aborted && !isTimedOut && !input.status && !input.invalidResponse);
+  if (aborted) cancelled++;
+  if (endpoint === '/api/storage/playback-url') {
+    const key = input.ok ? 'success' : isTimedOut ? 'timeout' : aborted ? 'cancelled'
+      : input.status >= 400 ? 'HTTP ' + input.status : input.invalidResponse || input.status ? 'invalid response' : 'transport';
+    playbackOutcomes.set(key,(playbackOutcomes.get(key) ?? 0)+1);
+  }
 
   totalRequests += 1;
   lastUpdatedAtMs = nowMs;
@@ -212,6 +231,9 @@ export function getSessionPerfSnapshot(): SessionPerfSnapshot {
     failed,
     timedOut,
     unreachable,
+    cancelled,
+    walletReads: Object.fromEntries(walletReads),
+    playbackOutcomes: Object.fromEntries(playbackOutcomes),
     avgLatencyMs,
     p95LatencyMs,
     slowEndpoints,
@@ -231,6 +253,9 @@ export function resetSessionPerfDiagnostics(): void {
   failed = 0;
   timedOut = 0;
   unreachable = 0;
+  cancelled = 0;
+  walletReads.clear();
+  playbackOutcomes.clear();
   latencyWindow.length = 0;
   recentSamples.length = 0;
   endpointBuckets.clear();

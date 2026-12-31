@@ -4,6 +4,7 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
+    "qa:paid": "node --import tsx --test api/_lib/phase17PaidQA.test.ts api/_lib/phase71Checkout.test.ts api/_lib/phase10Guards.test.ts",
     "dev": "tsx server.ts",
     "build": "vite build",
     "start": "tsx server.ts --prod",

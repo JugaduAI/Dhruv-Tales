@@ -81,8 +81,10 @@ test('createProxyStreamToken encrypts target URL with AES-256-GCM and rejects ta
     assert.equal(verified.payload.format, 'audio');
   }
 
-  // Flip a character in the ciphertext and verify GCM rejects it
-  const lastChar = token[token.length - 1];
-  const tampered = token.slice(0, -1) + (lastChar === 'A' ? 'B' : 'A');
+  // Ensure the negative fixture has different decoded bytes on every run.
+  const edited = Buffer.from(token.slice(3), 'base64url');
+  edited[edited.length - 1] ^= 1;
+  const tampered = 'v1.' + edited.toString('base64url');
+  assert.notEqual(tampered, token);
   assert.equal(verifyProxyStreamToken(tampered).valid, false);
 });

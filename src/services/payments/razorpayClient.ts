@@ -334,9 +334,6 @@ async function openCheckout(
     paymentId: paymentPayload.razorpay_payment_id,
     expectedStars: totalCoins,
   });
-  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof Event === 'function') {
-    window.dispatchEvent(new Event('dt:verify-wallet'));
-  }
   pending.set(keyFor(user.id,coinPackage.id),paymentPayload);
   return verifyCallback(user,coinPackage,paymentPayload);
 }

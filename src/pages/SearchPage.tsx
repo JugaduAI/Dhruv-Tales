@@ -345,7 +345,7 @@ export const SearchPage: React.FC = () => {
             </>
           )}
         </p>
-        {hasActiveFilters && (
+        {hasActiveFilters && (results.length > 0 || remoteError || catalogLoading) && (
           <button
             type="button"
             onClick={resetFilters}

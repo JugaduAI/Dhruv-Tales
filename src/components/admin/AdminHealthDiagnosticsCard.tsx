@@ -79,7 +79,7 @@ export const AdminHealthDiagnosticsCard: React.FC = () => {
             {snapshot.timedOut + snapshot.unreachable}
           </p>
           <p className="text-[11px] text-[#7E796F] tabular-nums">
-            {snapshot.timedOut} timeout · {snapshot.unreachable} net
+            {snapshot.timedOut} timeout · {snapshot.unreachable} net · {snapshot.cancelled} cancelled
           </p>
         </div>
 
@@ -120,6 +120,12 @@ export const AdminHealthDiagnosticsCard: React.FC = () => {
         </div>
       </div>
 
+      {([['Wallet reads by reason', snapshot.walletReads], ['Playback URL outcomes', snapshot.playbackOutcomes]] as const).map(([title, counts]) =>
+        Object.keys(counts).length > 0 && <div key={title} className="text-xs text-[#B8B2A6]">
+          <strong>{title}</strong>
+          <div className="mt-1 flex flex-wrap gap-3">{Object.entries(counts).map(([key,count]) =>
+            <span key={key}>{key.replaceAll('_',' ')} · {count}</span>)}</div>
+        </div>)}
       <p className="text-[11px] text-[#8A857B]">
         API Requests tracks <code className="text-[#B8B2A6]">/api/*</code> worker calls only.
         Public Catalog Cache tracks shared Supabase metadata reads (categories, stories, episodes,

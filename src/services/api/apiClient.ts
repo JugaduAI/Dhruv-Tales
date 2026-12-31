@@ -230,6 +230,7 @@ export async function fetchApiJson<T = Record<string, unknown>>(
     }, effectiveTimeoutMs);
   }
 
+  let receivedStatus = 0;
   try {
     const headers = await getSupabaseAuthHeaders(fetchRest.headers);
     const response = await fetch(targetUrl, {
@@ -238,6 +239,7 @@ export async function fetchApiJson<T = Record<string, unknown>>(
       signal: controller ? controller.signal : callerSignal,
     });
     const elapsedMs = nowPerfMs() - startMs;
+    receivedStatus = response.status;
     const contentType = response.headers.get('content-type') ?? '';
     if (!contentType.includes('application/json')) {
       recordApiRequestMetric({
@@ -341,7 +343,9 @@ export async function fetchApiJson<T = Record<string, unknown>>(
     recordApiRequestMetric({
       path,
       method,
-      status: 0,
+      status: receivedStatus,
+      cancelled: !!callerSignal?.aborted,
+      invalidResponse: !!receivedStatus,
       ok: false,
       durationMs: elapsedMs,
       timedOut,

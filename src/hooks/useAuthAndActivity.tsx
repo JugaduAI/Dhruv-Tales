@@ -33,7 +33,7 @@ import {
   clearLegacyDemoWalletStorage,
   fetchPublicEconomyConfig,
   fetchWalletBundle,
-  purchaseCoinPackageWithRazorpay,
+  purchaseStarPack,
   unlockEpisodeWithCoinsApi,
   type CoinRuntimeMode,
 } from '../services/coins/coinService';
@@ -54,7 +54,9 @@ import {
   DEFAULT_COIN_PACKAGES,
   type CoinCheckoutReceipt,
 } from '../services/payments/PaymentProvider';
-import { RazorpayCheckoutCancelledError } from '../services/payments/razorpayClient';
+import { CheckoutCancelled, checkoutGateway } from '../services/payments/checkoutGateway';
+import { withCheckout, isCheckingOut } from '../services/payments/checkoutScope';
+import { recordWalletRead } from '../services/diagnostics/perfDiagnostics';
 import {
   checkAccountBanStatus,
   clearPendingBannedNotice,
@@ -297,7 +299,7 @@ interface AppDataContextValue {
     force?: boolean;
   }) => Promise<void>;
   applyWalletUpdate: (nextWallet: CoinWallet, nextTransaction?: CoinTransaction) => void;
-  buyCoinPackageWithRazorpay: (
+  buyStarPack: (
     pkg: CoinPackage, recheckOnly?: boolean
   ) => Promise<{
     receipt: CoinCheckoutReceipt;
@@ -827,7 +829,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
         return await walletSyncRef.current.runFetch(
           user.id,
           reason,
-          () => fetchWalletBundle(user),
+          () => { recordWalletRead(reason); return fetchWalletBundle(user); },
           {
             staleAfterMs,
             force,
@@ -1695,19 +1697,23 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setEpisodeUnlocks([]);
   }, []);
 
-  const buyCoinPackageWithRazorpay = useCallback(
+  const buyStarPack = useCallback(
     async (coinPackage: CoinPackage, recheckOnly = false) => {
       const requestUser = authUserRef.current ?? authUser;
-      const result = await purchaseCoinPackageWithRazorpay(requestUser, coinPackage, {
+      if (!requestUser) throw new Error('Sign in before checkout.');
+      const result = await withCheckout(requestUser.id, () => purchaseStarPack(requestUser, coinPackage, {
         name: profile?.displayName,
         email: profile?.email ?? requestUser?.email ?? undefined,
-      }, recheckOnly);
+      }, recheckOnly), () => {
+        if (authUserRef.current?.id === requestUser.id && loadPendingPaymentRefs(requestUser.id).length)
+          window.dispatchEvent(new Event('dt:verify-wallet'));
+      });
       if (!requestUser || authUserRef.current?.id !== requestUser.id ||
           (result.wallet && result.wallet.uid !== requestUser.id)) {
         throw new Error('Account changed. Check the original wallet before paying again.');
       }
       if (result.cancelled) {
-        throw new RazorpayCheckoutCancelledError();
+        throw new CheckoutCancelled();
       }
       if (!result.ok || !result.wallet) {
         throw new Error(result.error ?? 'Payment verification failed.');
@@ -1734,8 +1740,8 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const bonusCoins = Math.max(0, Math.floor(coinPackage.bonusCoins));
       const totalCoins = baseCoins + bonusCoins;
       const receipt: CoinCheckoutReceipt = {
-        provider: 'razorpay',
-        receiptId: result.paymentId ?? result.transaction?.id ?? `rzp_${Date.now()}`,
+        provider: checkoutGateway.id,
+        receiptId: result.paymentId ?? result.transaction?.id ?? `receipt_${Date.now()}`,
         packageId: coinPackage.id,
         packageName: coinPackage.name,
         baseCoins,
@@ -1913,6 +1919,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     const triggerLifecycleRefresh = (reason: WalletRefreshReason, force = false) => {
       if (authUserRef.current?.id !== uid) return;
+      if (!force && isCheckingOut(uid)) return;
       if (startPendingCheck()) return;
       void loadWalletForUser(authUserRef.current, {
         reason,
@@ -1967,7 +1974,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
     let lastCheck = 0;
     const startPendingCheck = () => {
       if (authUserRef.current?.id !== uid) return false;
-      if (reconcileAbortRef.current) return true;
+      if (isCheckingOut(uid) || reconcileAbortRef.current) return true;
       const refs = loadPendingPaymentRefs(uid).filter(r => r.paymentId || r.orderId);
       if (!refs.length || Date.now() - lastCheck < 2000) return false;
       const controller = new AbortController();
@@ -2481,7 +2488,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
         pendingPaymentChecking,
         refreshWallet,
         applyWalletUpdate,
-        buyCoinPackageWithRazorpay,
+        buyStarPack,
         unlockEpisodeWithCoins,
         isEpisodeCoinUnlocked,
         history: activity.history,

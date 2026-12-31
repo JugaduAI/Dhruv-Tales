@@ -1,3 +1,4 @@
+import { availableHistory } from '../utils/availableHistory';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Play, RotateCcw, Trash2, UserCheck } from 'lucide-react';
@@ -8,8 +9,7 @@ import { useAppData } from '../hooks/useAuthAndActivity';
 import { useLanguage } from '../hooks/useLanguage';
 import { formatDuration } from '../services/access/episodeAccess';
 import {
-  formatEpisodeDurationOrUnknown,
-  resolveDisplayEpisodeDurationSec,
+  episodeTimeLabel,
 } from '../services/media/durationHelper';
 import { collectMissingReferenceIds } from '../services/player/episodeWindow';
 import { fetchEpisodesByIds, fetchStoriesByIds } from '../services/supabase/catalogService';
@@ -170,8 +170,11 @@ export const LibraryPage: React.FC = () => {
     return creators.filter((c) => ids.has(c.id));
   }, [bookmarks, creators]);
 
+  const visibleHistory = useMemo(() => availableHistory(history, stories, episodes),
+    [history, stories, episodes]);
+
   const tabs: { id: LibraryTab; label: string; count: number }[] = [
-    { id: 'history', label: t('library.tabHistory'), count: history.length },
+    { id: 'history', label: t('library.tabHistory'), count: visibleHistory.length },
     {
       id: 'bookmarks',
       label: t('library.tabBookmarks'),
@@ -237,11 +240,11 @@ export const LibraryPage: React.FC = () => {
 
       {/* Tab Content */}
       {activeTab === 'history' && (
-        history.length === 0 ? (
+        visibleHistory.length === 0 ? (
           <EmptyState message={t('library.emptyHistory')} cta={t('library.browseCta')} />
         ) : (
           <div className="space-y-3">
-            {history.map((item) => {
+            {visibleHistory.map((item) => {
               const story = stories.find((s) => s.id === item.storyId);
               const ep = episodes.find((e) => e.id === item.episodeId);
               if (!story || !ep) return null;
@@ -328,10 +331,7 @@ export const LibraryPage: React.FC = () => {
                           </p>
                           <p className="text-xs text-[#A39E93] truncate">
                             {lang === 'hi' ? ep.titleHi : ep.title} ·{' '}
-                            {formatEpisodeDurationOrUnknown(
-                              resolveDisplayEpisodeDurationSec(ep),
-                              formatDuration
-                            )}
+                            {episodeTimeLabel(ep, formatDuration, lang)}
                           </p>
                         </div>
                         <button
@@ -384,10 +384,7 @@ export const LibraryPage: React.FC = () => {
                           </p>
                           <p className="text-xs text-[#A39E93] truncate">
                             {lang === 'hi' ? ep.titleHi : ep.title} ·{' '}
-                            {formatEpisodeDurationOrUnknown(
-                              resolveDisplayEpisodeDurationSec(ep),
-                              formatDuration
-                            )}
+                            {episodeTimeLabel(ep, formatDuration, lang)}
                           </p>
                         </div>
                         <button

@@ -18,3 +18,13 @@ export async function confirmWithRetry<T extends {status:number; unreachable:boo
   }
   return result;
 }
+
+// Keep historical Razorpay identifiers scoped to this provider. Future
+// gateways must use their own exact order and payment matchers.
+export function validGatewayOrder(id: string) {
+  return id.startsWith('order_');
+}
+export function matchingOrder(tx: CoinTransaction, uid: string, orderId: string, stars: number) {
+  return validGatewayOrder(orderId) && tx.orderId === orderId && tx.uid === uid &&
+    tx.type === 'purchase' && tx.amount === stars && /^rzp_pay_[A-Za-z0-9]+$/.test(tx.id);
+}

@@ -196,3 +196,18 @@ export function applyEpisodeMediaVersionUpdate(
   }
   return base;
 }
+
+export function episodeTimeLabel(ep: Parameters<typeof resolveDisplayEpisodeDurationSec>[0],
+  format: (sec: number) => string, lang: string): string {
+  const audio = hasAssignedRef(ep.audioRef) || (hasAssignedRef(ep.mediaRef) && ep.mediaRef?.type !== 'video');
+  const video = hasAssignedRef(ep.videoMediaRef) || (hasAssignedRef(ep.mediaRef) && ep.mediaRef?.type === 'video');
+  if (audio && video) {
+    const a = resolveInitialPlaybackDurationSec({episode: ep, format: 'audio'});
+    const v = resolveInitialPlaybackDurationSec({episode: ep, format: 'video'});
+    if (a !== v) {
+      const label = (n: number) => formatEpisodeDurationOrUnknown(n, format);
+      return lang === 'hi' ? `ऑडियो ${label(a)} · वीडियो ${label(v)}` : `Audio ${label(a)} · Video ${label(v)}`;
+    }
+  }
+  return formatEpisodeDurationOrUnknown(resolveDisplayEpisodeDurationSec(ep), format);
+}

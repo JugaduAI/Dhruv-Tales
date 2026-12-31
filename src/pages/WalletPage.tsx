@@ -22,7 +22,7 @@ import {
   REWARDED_AD_UPDATED_EVENT,
 } from '../services/ads/rewardedAdService';
 import { formatInr, type CoinCheckoutReceipt } from '../services/payments/PaymentProvider';
-import { hasPendingCheckout, RazorpayCheckoutCancelledError } from '../services/payments/razorpayClient';
+import { checkoutGateway, CheckoutCancelled } from '../services/payments/checkoutGateway';
 import { WALLET_PAGE_OPEN_STALE_MS } from '../services/coins/walletSync';
 import { canWatchRewardedAd, sanitizeRewardedAdConfig } from '../utils/retentionLogic';
 import { collectMissingReferenceIds } from '../services/player/episodeWindow';
@@ -47,6 +47,11 @@ function formatTxDate(ms: number): string {
 }
 
 export const WalletPage: React.FC = () => {
+  const {firebaseUser} = useAppData();
+  return <AccountWallet key={firebaseUser?.id ?? 'guest'} />;
+};
+
+const AccountWallet: React.FC = () => {
   const { lang, t } = useLanguage();
   const [searchParams] = useSearchParams();
   const returnTo = searchParams.get('returnTo');
@@ -66,7 +71,7 @@ export const WalletPage: React.FC = () => {
     walletSyncError,
     pendingPaymentChecking,
     refreshWallet,
-    buyCoinPackageWithRazorpay,
+    buyStarPack,
     upsertStories,
     upsertEpisodes,
   } = useAppData();
@@ -152,8 +157,8 @@ export const WalletPage: React.FC = () => {
     });
   }, [coinTransactions, filter]);
 
-  const rechecking = !!firebaseUser && !!selectedPkg && hasPendingCheckout(firebaseUser.id, selectedPkg.id);
-  const handleRazorpayCheckout = async () => {
+  const rechecking = !!firebaseUser && !!selectedPkg && checkoutGateway.hasPending(firebaseUser.id, selectedPkg.id);
+  const handleCheckout = async () => {
     if (!selectedPkg || purchasingRef.current) return;
     if (!firebaseUser) {
       setPurchaseError(
@@ -164,14 +169,15 @@ export const WalletPage: React.FC = () => {
       return;
     }
     purchasingRef.current = true;
+    setLatestReceipt(null);
     setPurchasing(true);
     setPurchaseError(null);
     try {
-      const result = await buyCoinPackageWithRazorpay(selectedPkg, rechecking);
+      const result = await buyStarPack(selectedPkg, rechecking);
       setLatestReceipt(result.receipt);
       setSelectedPkg(null);
     } catch (err) {
-      if (err instanceof RazorpayCheckoutCancelledError) {
+      if (err instanceof CheckoutCancelled) {
         setPurchaseError(lang === 'hi'
           ? 'चेकआउट बंद हुआ। दोबारा भुगतान से पहले अपना वॉलेट और बैंक रिकॉर्ड जाँचें।'
           : 'Checkout closed. Check your wallet and bank activity before paying again.');
@@ -466,11 +472,12 @@ export const WalletPage: React.FC = () => {
                     data-testid={`buy-package-btn-${pkg.id}`}
                     onClick={() => {
                       setPurchaseError(null);
+                      setLatestReceipt(null);
                       setSelectedPkg(pkg);
                     }}
                     className="w-full min-h-[44px] rounded-xl bg-[#E5A93C] text-[#0B0B0E] text-sm font-semibold hover:bg-[#F3C669] transition-colors tabular-nums"
                   >
-                    {firebaseUser && hasPendingCheckout(firebaseUser.id, pkg.id)
+                    {firebaseUser && checkoutGateway.hasPending(firebaseUser.id, pkg.id)
                       ? (lang === 'hi' ? 'भुगतान फिर से जाँचें' : 'Recheck payment')
                       : t('wallet.buyForPrice', { price: formatInr(pkg.priceInr) })}
                   </button>
@@ -682,7 +689,7 @@ export const WalletPage: React.FC = () => {
                   type="button"
                   data-testid="pay-with-razorpay-btn"
                   disabled={purchasing}
-                  onClick={() => void handleRazorpayCheckout()}
+                  onClick={() => void handleCheckout()}
                   className="w-full min-h-[46px] rounded-xl bg-[#E5A93C] text-[#0B0B0E] text-sm font-semibold hover:bg-[#F3C669] disabled:opacity-60 transition-colors inline-flex items-center justify-center gap-2"
                 >
                   <CreditCard className="w-4 h-4" aria-hidden="true" />

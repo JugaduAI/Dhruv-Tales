@@ -1,5 +1,5 @@
 import type { CoinTransaction, CoinWallet, EpisodeUnlockRecord } from '../../types/index.js';
-import { matchingPurchase } from '../payments/confirmation.js';
+import { matchingPurchase, validGatewayOrder, matchingOrder } from '../payments/confirmation.js';
 
 export const WALLET_BROADCAST_CHANNEL = 'dhruv_tales_wallet_sync_v1';
 export const WALLET_INVALIDATION_STORAGE_KEY = 'dhruv_tales_wallet_invalidation_v1';
@@ -476,7 +476,7 @@ export async function reconcilePendingPayment(params: {
 }): Promise<ReconcilePaymentResult> {
   const { ref, fetchWallet, isActive, signal } = params;
   if (ref.paymentId ? !isValidSafeRefId(ref.paymentId) :
-      !isValidSafeRefId(ref.orderId) || !ref.orderId.startsWith('order_')) {
+      !isValidSafeRefId(ref.orderId) || !validGatewayOrder(ref.orderId)) {
     return { status: 'exhausted', attempts: 0 };
   }
   const delays = params.delaysMs ?? PAYMENT_RECONCILE_DELAYS_MS;
@@ -637,9 +637,7 @@ const waitForRead = (ms: number, abortSignal?: AbortSignal) =>
 
 function matchesPending(tx: CoinTransaction, ref: PendingPaymentRef) {
   if (ref.paymentId) return matchingPurchase(tx, ref.uid, ref.paymentId, ref.expectedStars);
-  return isValidSafeRefId(ref.orderId) && ref.orderId.startsWith('order_') &&
-    tx.orderId === ref.orderId && tx.uid === ref.uid && tx.type === 'purchase' &&
-    tx.amount === ref.expectedStars && /^rzp_pay_[A-Za-z0-9]+$/.test(tx.id);
+  return isValidSafeRefId(ref.orderId) && matchingOrder(tx, ref.uid, ref.orderId, ref.expectedStars);
 }
 
 // One read per attempt for every unresolved order together. No payment writes.
