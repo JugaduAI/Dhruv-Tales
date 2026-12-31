@@ -277,7 +277,7 @@ interface AppDataContextValue {
   refreshWallet: () => Promise<void>;
   applyWalletUpdate: (nextWallet: CoinWallet, nextTransaction?: CoinTransaction) => void;
   buyCoinPackageWithRazorpay: (
-    pkg: CoinPackage
+    pkg: CoinPackage, recheckOnly?: boolean
   ) => Promise<{
     receipt: CoinCheckoutReceipt;
     wallet: CoinWallet;
@@ -1531,11 +1531,11 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, []);
 
   const buyCoinPackageWithRazorpay = useCallback(
-    async (coinPackage: CoinPackage) => {
+    async (coinPackage: CoinPackage, recheckOnly = false) => {
       const result = await purchaseCoinPackageWithRazorpay(authUser, coinPackage, {
         name: profile?.displayName,
         email: profile?.email ?? authUser?.email ?? undefined,
-      });
+      }, recheckOnly);
       if (!authUser || authUserRef.current?.id !== authUser.id ||
           (result.wallet && result.wallet.uid !== authUser.id)) {
         throw new Error('Account changed. Check the original wallet before paying again.');

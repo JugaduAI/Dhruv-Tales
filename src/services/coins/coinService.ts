@@ -16,7 +16,7 @@ import { DEFAULT_ECONOMY_SETTINGS, resolveEffectiveEpisodePrice } from '../acces
 import { fetchApiJson } from '../api/apiClient';
 import { CACHE_TTLS, publicAppCache } from '../cache/appCache';
 import { DEFAULT_COIN_PACKAGES } from '../payments/PaymentProvider';
-import { runRazorpayCheckout } from '../payments/razorpayClient';
+import { clearConfirmedCheckout, runRazorpayCheckout } from '../payments/razorpayClient';
 
 export type CoinRuntimeMode = 'server' | 'supabase';
 
@@ -388,13 +388,14 @@ export async function fetchWalletBundle(user: User | null): Promise<WalletBundle
 export async function purchaseCoinPackageWithRazorpay(
   user: User | null,
   coinPackage: CoinPackage,
-  prefill?: { name?: string; email?: string }
+  prefill?: { name?: string; email?: string },
+  recheckOnly = false
 ): Promise<PurchaseResult> {
   if (!user) {
     return { ok: false, mode: 'server', error: 'Sign in first to purchase stars.' };
   }
 
-  const checkout = await runRazorpayCheckout(user, coinPackage, prefill);
+  const checkout = await runRazorpayCheckout(user, coinPackage, prefill, recheckOnly);
 
   if (checkout.cancelled) {
     return { ok: false, mode: 'server', cancelled: true };
@@ -409,6 +410,7 @@ export async function purchaseCoinPackageWithRazorpay(
           matchingPurchase(tx, user.id, paymentId, coinPackage.coins + coinPackage.bonusCoins)
         );
         if (matchingTx && refreshed.wallet.uid === user.id) {
+          clearConfirmedCheckout(user.id, coinPackage.id, paymentId);
           return {
             ok: true,
             mode: refreshed.mode,

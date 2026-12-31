@@ -317,29 +317,40 @@ export async function verifyRazorpayOrderMatchesPackage(
   fetchImpl:typeof fetch = fetch
 ):Promise<void> {
   const {orderId,paymentId,expectedAmountPaise:amount} = params;
-  const pending = () => new RazorpayApiError('razorpay_api_error',503,
-    'Payment confirmation pending. Check your wallet before paying again.');
+  const pending = (stage:string, reason:string, httpStatus?:number) => {
+    // No provider payloads, IDs, credentials or error strings in telemetry.
+    console.warn('payment_confirmation_pending', {stage, reason, httpStatus});
+    return new RazorpayApiError('razorpay_api_error',503,
+      'Payment confirmation pending. Check your wallet before paying again.');
+  };
   const mismatch = () => new RazorpayApiError('invalid_signature',400,
     'Payment details do not match this account or Star package.');
   if (![orderId,paymentId].every(id => /^[a-zA-Z0-9_-]{6,80}$/.test(id)) ||
       !Number.isSafeInteger(amount) || amount <= 0 || !params.expectedUid ||
       !Number.isSafeInteger(params.expectedStars) || params.expectedStars <= 0) throw mismatch();
   const creds = await resolveRazorpayCredentials(env);
-  if (!creds) throw pending();
+  if (!creds) throw pending("config","missing_credentials");
   async function lookup(path:string) {
+    const stage = path.startsWith('orders/') ? 'order' : 'payment';
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 8000);
+    let readingBody = false;
     try {
+      // The deployed Worker predates fetch_redirect_error. Do not follow a 3xx.
       const response = await fetchImpl('https://api.razorpay.com/v1/' + path, {
-        method:'GET', redirect:'error', signal:controller.signal,
+        method:'GET', redirect:'manual', signal:controller.signal,
         headers:{Authorization:'Basic ' + btoa(creds!.keyId + ':' + creds!.keySecret), Accept:'application/json'},
       });
-      if (!response.ok) throw pending();
+      if (!response.ok) {
+        throw pending(stage, response.status >= 300 && response.status < 400 ? 'redirect' : 'http', response.status);
+      }
+      readingBody = true;
       const result = await response.json();
-      if (!result || typeof result !== 'object' || Array.isArray(result)) throw pending();
+      if (!result || typeof result !== 'object' || Array.isArray(result)) throw pending(stage,'invalid_shape');
       return result as Record<string,unknown>;
-    } catch {
-      throw pending();
+    } catch (error) {
+      if (error instanceof RazorpayApiError) throw error;
+      throw pending(stage, controller.signal.aborted ? 'timeout' : readingBody ? 'invalid_body' : 'network');
     } finally {
       clearTimeout(timer);
     }
@@ -349,9 +360,9 @@ export async function verifyRazorpayOrderMatchesPackage(
   if (order.id !== orderId || order.currency !== 'INR' || order.amount !== amount ||
       notes?.packageId !== params.expectedPackageId || notes?.buyerUid !== params.expectedUid ||
       notes?.stars !== String(params.expectedStars)) throw mismatch();
-  if (order.status !== 'paid' || order.amount_paid !== amount) throw pending();
+  if (order.status !== 'paid' || order.amount_paid !== amount) throw pending('order','not_fully_paid');
   const payment = await lookup('payments/' + paymentId);
   if (payment.id !== paymentId || payment.order_id !== orderId || payment.currency !== 'INR' ||
       payment.amount !== amount || payment.amount_refunded !== 0 || payment.refund_status !== null) throw mismatch();
-  if (payment.status !== 'captured' || payment.captured !== true) throw pending();
+  if (payment.status !== 'captured' || payment.captured !== true) throw pending('payment','not_captured');
 }

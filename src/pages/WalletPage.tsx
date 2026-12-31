@@ -22,7 +22,7 @@ import {
   REWARDED_AD_UPDATED_EVENT,
 } from '../services/ads/rewardedAdService';
 import { formatInr, type CoinCheckoutReceipt } from '../services/payments/PaymentProvider';
-import { RazorpayCheckoutCancelledError } from '../services/payments/razorpayClient';
+import { hasPendingCheckout, RazorpayCheckoutCancelledError } from '../services/payments/razorpayClient';
 import { canWatchRewardedAd, sanitizeRewardedAdConfig } from '../utils/retentionLogic';
 import { collectMissingReferenceIds } from '../services/player/episodeWindow';
 import { fetchEpisodesByIds, fetchStoriesByIds } from '../services/supabase/catalogService';
@@ -140,6 +140,7 @@ export const WalletPage: React.FC = () => {
     });
   }, [coinTransactions, filter]);
 
+  const rechecking = !!firebaseUser && !!selectedPkg && hasPendingCheckout(firebaseUser.id, selectedPkg.id);
   const handleRazorpayCheckout = async () => {
     if (!selectedPkg) return;
     if (!firebaseUser) {
@@ -153,7 +154,7 @@ export const WalletPage: React.FC = () => {
     setPurchasing(true);
     setPurchaseError(null);
     try {
-      const result = await buyCoinPackageWithRazorpay(selectedPkg);
+      const result = await buyCoinPackageWithRazorpay(selectedPkg, rechecking);
       setLatestReceipt(result.receipt);
       setSelectedPkg(null);
     } catch (err) {
@@ -426,7 +427,9 @@ export const WalletPage: React.FC = () => {
                     }}
                     className="w-full min-h-[44px] rounded-xl bg-[#E5A93C] text-[#0B0B0E] text-sm font-semibold hover:bg-[#F3C669] transition-colors tabular-nums"
                   >
-                    {t('wallet.buyForPrice', { price: formatInr(pkg.priceInr) })}
+                    {firebaseUser && hasPendingCheckout(firebaseUser.id, pkg.id)
+                      ? (lang === 'hi' ? 'भुगतान फिर से जाँचें' : 'Recheck payment')
+                      : t('wallet.buyForPrice', { price: formatInr(pkg.priceInr) })}
                   </button>
                 </div>
               );
@@ -576,7 +579,8 @@ export const WalletPage: React.FC = () => {
                   id="checkout-modal-title"
                   className="font-display text-xl font-semibold text-[#F5F3EE] mt-1"
                 >
-                  {lang === 'hi' ? 'स्टार पैक खरीद की पुष्टि करें' : 'Confirm Star Purchase'}
+                  {rechecking ? (lang === 'hi' ? 'भुगतान की स्थिति' : 'Payment status')
+                    : (lang === 'hi' ? 'स्टार पैक खरीद की पुष्टि करें' : 'Confirm Star Purchase')}
                 </h3>
               </div>
               <button
@@ -641,6 +645,7 @@ export const WalletPage: React.FC = () => {
                   <CreditCard className="w-4 h-4" aria-hidden="true" />
                   {purchasing
                     ? t('wallet.processing')
+                    : rechecking ? (lang === 'hi' ? 'भुगतान फिर से जाँचें' : 'Recheck payment')
                     : lang === 'hi'
                       ? `${formatInr(selectedPkg.priceInr)} का भुगतान करें`
                       : `Pay ${formatInr(selectedPkg.priceInr)}`}

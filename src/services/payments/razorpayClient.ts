@@ -144,6 +144,36 @@ export function loadRazorpayCheckoutScript(): Promise<RazorpayConstructor> {
   return scriptLoadPromise;
 }
 
+// Keep the signed callback only in memory and never expose it to the UI or storage.
+const pending = new Map<string, RazorpaySuccessPayload>();
+const active = new Set<string>();
+const keyFor = (uid:string, pkg:string) => JSON.stringify([uid,pkg]);
+export function hasPendingCheckout(uid:string, pkg:string) {
+  return pending.has(keyFor(uid,pkg));
+}
+export function clearConfirmedCheckout(uid:string,pkg:string,paymentId:string) {
+  const key = keyFor(uid,pkg);
+  if (pending.get(key)?.razorpay_payment_id === paymentId) pending.delete(key);
+}
+
+export async function runRazorpayCheckout(
+  user: User | null, coinPackage: CoinPackage,
+  prefill?: { name?: string; email?: string }, recheckOnly = false
+): Promise<RunRazorpayCheckoutResult> {
+  if (!user) return {ok:false,error:'Sign in before checkout.'};
+  const key = keyFor(user.id,coinPackage.id);
+  if (active.has(user.id)) return {ok:false,error:'A checkout is already open.'};
+  active.add(user.id);
+  try {
+    const existing = pending.get(key);
+    if (existing) return await verifyCallback(user,coinPackage,existing);
+    if (recheckOnly) return {ok:false,error:'Check your wallet history. No new payment was started.'};
+    return await openCheckout(user,coinPackage,prefill);
+  } finally {
+    active.delete(user.id);
+  }
+}
+
 /**
  * Full Razorpay Standard Web Checkout flow (Supabase Bearer auth + X-Session-Id via fetchApiJson):
  * 1. POST /api/create-order (server creates Razorpay order & validates amount >= 100 paise)
@@ -151,8 +181,8 @@ export function loadRazorpayCheckoutScript(): Promise<RazorpayConstructor> {
  * 3. Handle modal dismiss and payment.failed events
  * 4. POST /api/verify-payment (server verifies HMAC-SHA256 & invokes atomic credit_stars RPC)
  */
-export async function runRazorpayCheckout(
-  user: User | null,
+async function openCheckout(
+  user: User,
   coinPackage: CoinPackage,
   prefill?: { name?: string; email?: string }
 ): Promise<RunRazorpayCheckoutResult> {
@@ -233,6 +263,7 @@ export async function runRazorpayCheckout(
   try {
     paymentPayload = await new Promise<RazorpaySuccessPayload>((resolve, reject) => {
       let settled = false;
+      let attemptFailed = false;
 
       const rzp = new RazorpayCtor({
         key: publicKeyId,
@@ -254,27 +285,27 @@ export async function runRazorpayCheckout(
         handler: (response: RazorpaySuccessPayload) => {
           if (settled) return;
           settled = true;
+          if (response.razorpay_order_id !== orderId || !response.razorpay_payment_id || !response.razorpay_signature) {
+            reject(new Error('Checkout details did not match. Contact support before paying again.'));
+            return;
+          }
           resolve(response);
         },
         modal: {
           ondismiss: () => {
             if (settled) return;
             settled = true;
-            reject(new RazorpayCheckoutCancelledError());
+            reject(attemptFailed ? new Error('Payment attempt failed and checkout was closed.')
+              : new RazorpayCheckoutCancelledError());
           },
           escape: true,
           backdropclose: false,
         },
       });
 
-      rzp.on('payment.failed', (failedEvent: RazorpayFailedEvent) => {
-        if (settled) return;
-        settled = true;
-        const reason =
-          failedEvent?.error?.description ||
-          failedEvent?.error?.reason ||
-          'Payment failed. Please try another payment method.';
-        reject(new Error(reason));
+      // Razorpay keeps this checkout open for another attempt on the same order.
+      rzp.on('payment.failed', () => {
+        if (!settled) attemptFailed = true;
       });
 
       rzp.open();
@@ -290,6 +321,12 @@ export async function runRazorpayCheckout(
     };
   }
 
+  pending.set(keyFor(user.id,coinPackage.id),paymentPayload);
+  return verifyCallback(user,coinPackage,paymentPayload);
+}
+
+async function verifyCallback(user:User,coinPackage:CoinPackage,paymentPayload:RazorpaySuccessPayload):
+  Promise<RunRazorpayCheckoutResult> {
   const confirm = () => fetchApiJson<{
     verified?: boolean;
     credited?: boolean;
@@ -346,6 +383,7 @@ export async function runRazorpayCheckout(
     };
   }
 
+  clearConfirmedCheckout(user.id,coinPackage.id,paymentPayload.razorpay_payment_id);
   const tx =
     verifyRes.data.transaction ??
     (Array.isArray(verifyRes.data.transactions) ? verifyRes.data.transactions[0] : undefined);
