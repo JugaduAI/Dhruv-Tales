@@ -104,7 +104,7 @@ export async function paymentRecovery(request:Request, env:RazorpayEnv, cfg:Conf
       const ledger=ids.length?await rows('transactions?select=razorpay_payment_id,type&razorpay_payment_id=in.('+ids.join(',')+')'):[];
       return reply({more:list.items.length>10,items:payments.map(p=>({
         id:p.id,amount:p.amount,currency:p.currency,created:p.created_at,
-        status:p.amount_refunded||p.refund_status?'refund_review':p.status,
+        status:p.status==='refunded'||p.amount_refunded||p.refund_status?'refund_review':p.status,
         recorded:ledger.some(t=>t.razorpay_payment_id===p.id&&t.type==='purchase')
       }))});
     } else if(body.action!=='inspect'&&body.action!=='recover') return fail(400,'Invalid action.');
@@ -127,45 +127,46 @@ export async function paymentRecovery(request:Request, env:RazorpayEnv, cfg:Conf
       if(write) await audit(status);
       return reply({status,stars,recorded:!!tx||status==='credited'||status==='already_processed'});
     };
+    if(event==='refund.failed') return await finish('refund_failed_review');
     if(event.startsWith('refund.')||payment.status==='refunded'||payment.amount_refunded||payment.refund_status)
-      return finish('refund_review');
-    if(payment.status==='failed'||event==='payment.failed') return finish('failed');
+      return await finish('refund_review');
+    if(payment.status==='failed'||event==='payment.failed') return await finish('failed');
     if(payment.status!=='captured'||payment.captured!==true){
       if(webhook&&event==='payment.captured') throw new Error('Wait for capture');
-      return finish('pending');
+      return await finish('pending');
     }
     const oid=payment.order_id;
-    if(typeof oid!=='string'||!/^order_[a-zA-Z0-9]{1,74}$/.test(oid)) return finish('review');
+    if(typeof oid!=='string'||!/^order_[a-zA-Z0-9]{1,74}$/.test(oid)) return await finish('review');
     const order=await provider('orders/'+oid);
     if(!record(order)||order.id!==oid) throw new Error('Order unavailable');
     if(order.status!=='paid'){
       if(webhook) throw new Error('Wait for order');
-      return finish('pending');
+      return await finish('pending');
     }
     const notes=order.notes;
     if(!record(notes)||typeof notes.buyerUid!=='string'||!isValidUuid(notes.buyerUid)||
-      typeof notes.packageId!=='string'||!isValidId(notes.packageId)) return finish('review');
+      typeof notes.packageId!=='string'||!isValidId(notes.packageId)) return await finish('review');
     const uid=notes.buyerUid;
     const pkg=(await rows('coin_packages?select=id,coins,bonus_coins,price_inr,active&id=eq.'+
       encodeURIComponent(notes.packageId)+'&limit=1'))[0];
-    if(!pkg||pkg.id!==notes.packageId||pkg.active!==true) return finish('review');
+    if(!pkg||pkg.id!==notes.packageId||pkg.active!==true) return await finish('review');
     const stars=Number(pkg.coins)+Number(pkg.bonus_coins);
     const amount=Math.round(Number(pkg.price_inr)*100);
     if(!Number.isSafeInteger(stars)||stars<=0||!Number.isSafeInteger(amount)||amount<100||
       notes.stars!==String(stars)||order.amount!==amount||order.amount_paid!==amount||
       payment.amount!==amount||order.currency!=='INR'||payment.currency!=='INR'||
-      payment.amount_refunded!==0||payment.refund_status!==null) return finish('review');
-    if(tx) return finish(tx.user_id===uid&&tx.type==='purchase'&&tx.stars===stars&&
+      payment.amount_refunded!==0||payment.refund_status!==null) return await finish('review');
+    if(tx) return await finish(tx.user_id===uid&&tx.type==='purchase'&&tx.stars===stars&&
       tx.razorpay_order_id===oid&&Math.round(Number(tx.amount_inr)*100)===amount?'already_processed':'review',stars);
     const buyer=(await rows('profiles?select=id,banned,is_disabled&id=eq.'+uid+'&limit=1'))[0];
-    if(buyer?.id!==uid||buyer.banned!==false||buyer.is_disabled!==false) return finish('review');
-    if(!write) return finish('missing',stars);
+    if(buyer?.id!==uid||buyer.banned!==false||buyer.is_disabled!==false) return await finish('review');
+    if(!write) return await finish('missing',stars);
     if(!webhook&&body.confirm!==true) return fail(400,'Confirmation required.');
     // Use the same locked, unique-payment RPC as the checkout. Never increment balances here.
     const credit=await db('rpc/credit_stars',{p_user:uid,p_stars:stars,p_amount_inr:amount/100,
       p_order_id:oid,p_payment_id:pid,p_note:'Razorpay payment '+pid+' (test recovery)'});
     if(!record(credit)||!confirmedCredit(credit,uid,stars,pid)) throw new Error('Unconfirmed credit');
-    return finish(String(credit.status),stars);
+    return await finish(String(credit.status),stars);
   } catch {
     return fail(503,'Payment check unavailable. Recheck the ledger before retrying.');
   }

@@ -39,7 +39,7 @@ export function PaymentRecoveryPanel({hindi}:{hindi:boolean}) {
         setId(paymentId);
         if(data.status==='missing')setChecked(paymentId);
         setMessage(label(data.status||'')+(data.stars?' · '+data.stars+' ★':''));
-        setItems(prev=>prev.map(p=>p.id===paymentId?{...p,recorded:!!data.recorded}:p));
+        setItems(prev=>prev.map(p=>p.id===paymentId?{...p,status:data.status||p.status,recorded:!!data.recorded}:p));
       }
     } catch {
       setMessage(tr('Check unavailable. Refresh before retrying.','अभी जाँच उपलब्ध नहीं है। फिर से जाँचें।'));

@@ -21,11 +21,11 @@ const admin=(action='inspect',confirm=false)=>route(new Request('https://test.in
     stars:999,uid:'untrusted'})}),env);
 async function result(r:Promise<Response|null>){
   const res=await r;assert.ok(res);assert.equal(res.status,200);
-  return await res.json() as {status:string;items?:unknown[]};
+  return await res.json() as {status:string;items?:{status:string}[]};
 }
 
 function fixture(t:import('node:test').TestContext,db?:PGlite){
-  const f={tier:'chief',role:'admin',blocked:false,unavailable:false,credits:0,audits:0,
+  const f={tier:'chief',role:'admin',blocked:false,unavailable:false,credits:0,audits:0,auditDown:false,lastAudit:'',
     order:{id:oid,amount:4900,amount_paid:4900,status:'paid',currency:'INR',
       notes:{packageId:'starter',buyerUid:uid,stars:'50'}},
     payment:{id:pid,order_id:oid,status:'captured',captured:true,amount:4900,currency:'INR',
@@ -45,6 +45,8 @@ function fixture(t:import('node:test').TestContext,db?:PGlite){
     if(path.endsWith('/coin_packages'))return reply([{id:'starter',coins:45,bonus_coins:5,price_inr:49,active:true}]);
     if(path.endsWith('/audit_logs')){
       f.audits++;
+      if(f.auditDown)return new Response(null,{status:503});
+      f.lastAudit=JSON.parse(String(init.body)).details.status;
       assert.doesNotMatch(String(init.body),/fixture-hook|fixture-api|signature|private/);
       return new Response(null,{status:201});
     }
@@ -157,4 +159,38 @@ test('two recovery requests and checkout converge via the actual SQL, then repla
       (select count(*)::int from transactions) entries,(select count(*)::int from unlocks) entitlements
       from wallets`)).rows,[{stars:35,lifetime_purchased:50,lifetime_spent:15,entries:2,entitlements:1}]);
   } finally {await db.close();}
+});
+
+test('failed refund has its own audit outcome and never reverses the purchase',async t=>{
+  const f=fixture(t);
+  await result(hook());
+  for(const name of ['refund.failed','refund.failed','refund.processed']){
+    const status=name==='refund.failed'?'refund_failed_review':'refund_review';
+    assert.equal((await result(hook(name))).status,status);
+    assert.equal(f.lastAudit,status);
+  }
+  assert.equal(f.credits,1);
+});
+test('refunded status alone flags the recent list and blocks recovery',async t=>{
+  const f=fixture(t);
+  f.payment.status='refunded';
+  assert.equal((await result(admin('recent'))).items?.[0]?.status,'refund_review');
+  assert.equal((await result(admin('recover',true))).status,'refund_review');
+  assert.equal(f.credits,0);
+});
+test('audit outage after credit then webhook retry never credits twice',async t=>{
+  const f=fixture(t);
+  f.auditDown=true;
+  assert.equal((await hook())?.status,503);
+  assert.equal(f.credits,1);
+  f.auditDown=false;
+  assert.equal((await result(hook())).status,'already_processed');
+  assert.equal(f.lastAudit,'already_processed');
+  assert.equal(f.credits,1);
+});
+test('failed checkout replay without browser callback cannot create a purchase',async t=>{
+  const f=fixture(t);
+  f.payment.status='failed';f.payment.captured=false;
+  for(let i=0;i<2;i++)assert.equal((await result(hook('payment.failed'))).status,'failed');
+  assert.equal(f.credits,0);
 });
